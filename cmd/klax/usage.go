@@ -15,17 +15,17 @@ import (
 	"github.com/PiDmitrius/klax/internal/timing"
 )
 
-type claudeUsageWindow struct {
+type usageWindow struct {
 	Utilization float64 `json:"utilization"`
 	ResetsAt    string  `json:"resets_at"`
 }
 
-type claudeUsageResp struct {
-	FiveHour *claudeUsageWindow `json:"five_hour"`
-	SevenDay *claudeUsageWindow `json:"seven_day"`
+type usageResp struct {
+	FiveHour *usageWindow `json:"five_hour"`
+	SevenDay *usageWindow `json:"seven_day"`
 }
 
-func fetchClaudeUsage() (*claudeUsageResp, error) {
+func fetchClaudeUsage() (*usageResp, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
@@ -67,14 +67,14 @@ func fetchClaudeUsage() (*claudeUsageResp, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	var u claudeUsageResp
+	var u usageResp
 	if err := json.NewDecoder(resp.Body).Decode(&u); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
 	return &u, nil
 }
 
-func formatUsageWindow(label string, w *claudeUsageWindow) string {
+func formatUsageWindow(label string, w *usageWindow) string {
 	if w == nil {
 		return fmt.Sprintf("%s: —", label)
 	}
@@ -90,12 +90,82 @@ func formatUsageWindow(label string, w *claudeUsageWindow) string {
 	return fmt.Sprintf("%s: <b>%d%%</b> (сброс через <b>%s</b>)", label, pct, fmtutil.Duration(in))
 }
 
-func formatClaudeUsage(u *claudeUsageResp) string {
+func formatUsage(name string, u *usageResp) string {
 	var lines []string
-	lines = append(lines, "📊 Usage (Claude)")
+	lines = append(lines, "📊 Usage ("+name+")")
 	lines = append(lines, formatUsageWindow("⏱ 5ч", u.FiveHour))
 	lines = append(lines, formatUsageWindow("📅 7д", u.SevenDay))
 	return strings.Join(lines, "\n")
+}
+
+func fetchCodexUsage() (*usageResp, error) {
+	path := os.Getenv("CODEX_AUTH_FILE")
+	if path == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		path = filepath.Join(home, ".codex", "auth.json")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read codex auth: %w", err)
+	}
+	var auth struct {
+		Tokens struct {
+			AccessToken string `json:"access_token"`
+			AccountID   string `json:"account_id"`
+		} `json:"tokens"`
+	}
+	if err := json.Unmarshal(data, &auth); err != nil {
+		return nil, fmt.Errorf("parse codex auth: %w", err)
+	}
+	if auth.Tokens.AccessToken == "" || auth.Tokens.AccountID == "" {
+		return nil, errors.New("токен Codex не найден — авторизуйся в codex CLI")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://chatgpt.com/backend-api/wham/usage", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+auth.Tokens.AccessToken)
+	req.Header.Set("ChatGPT-Account-Id", auth.Tokens.AccountID)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "codex-cli")
+
+	client := &http.Client{Timeout: timing.RequestTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, errors.New("токен Codex просрочен — запусти codex CLI чтобы рефрешнуть")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	type window struct {
+		UsedPercent float64 `json:"used_percent"`
+		ResetAt     int64   `json:"reset_at"`
+	}
+	var r struct {
+		RateLimit struct {
+			PrimaryWindow   *window `json:"primary_window"`
+			SecondaryWindow *window `json:"secondary_window"`
+		} `json:"rate_limit"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return nil, fmt.Errorf("parse response: %w", err)
+	}
+	var u usageResp
+	if w := r.RateLimit.PrimaryWindow; w != nil {
+		u.FiveHour = &usageWindow{Utilization: w.UsedPercent, ResetsAt: time.Unix(w.ResetAt, 0).Format(time.RFC3339)}
+	}
+	if w := r.RateLimit.SecondaryWindow; w != nil {
+		u.SevenDay = &usageWindow{Utilization: w.UsedPercent, ResetsAt: time.Unix(w.ResetAt, 0).Format(time.RFC3339)}
+	}
+	return &u, nil
 }
 
 func (d *daemon) handleUsage(chatID, msgID, sk string) {
@@ -105,8 +175,15 @@ func (d *daemon) handleUsage(chatID, msgID, sk string) {
 		return
 	}
 	backend := effectiveBackendName(d.cfg, d.scopeDefaults(sk), sess)
-	if backend != "claude" {
-		d.sendMessage(chatID, msgID, "/usage доступна только для backend claude.")
+	var name string
+	var fetch func() (*usageResp, error)
+	switch backend {
+	case "claude":
+		name, fetch = "Claude", fetchClaudeUsage
+	case "codex":
+		name, fetch = "Codex", fetchCodexUsage
+	default:
+		d.sendMessage(chatID, msgID, "/usage доступна только для backend claude и codex.")
 		return
 	}
 	go func() {
@@ -120,11 +197,11 @@ func (d *daemon) handleUsage(chatID, msgID, sk string) {
 		if err != nil {
 			return
 		}
-		u, fetchErr := fetchClaudeUsage()
+		u, fetchErr := fetch()
 		if fetchErr != nil {
 			_, _ = d.syncMessageChain(ctx, chatID, msgID, chain, fmt.Sprintf("❌ %v", fetchErr), fmtStr)
 			return
 		}
-		_, _ = d.syncMessageChain(ctx, chatID, msgID, chain, formatClaudeUsage(u), fmtStr)
+		_, _ = d.syncMessageChain(ctx, chatID, msgID, chain, formatUsage(name, u), fmtStr)
 	}()
 }
