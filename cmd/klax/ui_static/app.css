@@ -340,6 +340,7 @@
     #composer:has(#input:focus) { padding-bottom: 10px; }
   }
   #cbar { position: relative; width: 100%; max-width: 788px; display: grid; grid-template-columns: 1fr; grid-template-rows: auto auto; }
+  #cbar label { position: absolute; clip-path: inset(50%); }
   #inputSizer, #cbar textarea {
     grid-column: 1; grid-row: 2; width: 100%; min-height: var(--compact-block-h); max-height: 240px;
     padding: 11px 48px 11px 44px; border-radius: 12px; border: 1px solid var(--border);
