@@ -75,7 +75,7 @@ type recordParser interface {
 
 func newParser(backend, sessionID string) recordParser {
 	if backend == "codex" {
-		return &codexParser{backend: backend, session: sessionID, lastAssistant: -1, lastCompacted: -1}
+		return &codexParser{backend: backend, session: sessionID, lastAssistant: -1}
 	}
 	return &claudeParser{backend: backend, session: sessionID}
 }

@@ -12,8 +12,8 @@ import (
 )
 
 // rewriteOutboundForUI: an in-root file link/image becomes a capability URL (and is
-// snapshotted into the durable store); an out-of-root link degrades to plain text
-// (never a dead local path); a remote link is untouched.
+// snapshotted into the durable store); an out-of-root link degrades to plain text, recorded so it
+// stays text (never a dead local path); a remote link is untouched.
 func TestRewriteOutboundForUI(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	cwd := t.TempDir()
@@ -34,8 +34,8 @@ func TestRewriteOutboundForUI(t *testing.T) {
 
 	md := "img ![c](chart.png) esc [r](../../../etc/passwd) web [w](https://x.com/a)"
 	out, published := d.rewriteOutboundForUI("tg:1", klaxID, 1, md)
-	if published {
-		t.Fatal("a degraded link was reported as published")
+	if !published {
+		t.Fatal("a link recorded as text was reported as not final")
 	}
 	if _, published := d.rewriteOutboundForUI("tg:1", klaxID, 1, "img ![c](chart.png) web [w](https://x.com/a)"); !published {
 		t.Fatal("published links reported as degraded")

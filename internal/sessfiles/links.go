@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -111,7 +112,8 @@ func (s *Store) Links() (map[string]LinkEntry, error) {
 	return out, nil
 }
 
-// SourceStored returns the blob a turn's link resolves to, without touching the original file.
+// SourceStored returns the blob a turn's link resolves to, without touching the original file; ""
+// when the link was recorded as text by MarkUnpublished.
 func (s *Store) SourceStored(src string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -123,8 +125,8 @@ func (s *Store) SourceStored(src string) (string, bool) {
 		return "", false
 	}
 	stored, ok := lf.Sources[src]
-	if !ok {
-		return "", false
+	if !ok || stored == "" {
+		return "", ok
 	}
 	if _, err := os.Lstat(s.Path(stored)); err != nil {
 		return "", false
@@ -154,6 +156,9 @@ func (s *Store) Commit(r LinkRecord) (string, error) {
 	lf, err := s.loadLinks()
 	if err != nil {
 		return "", err
+	}
+	if stored, ok := lf.Sources[r.Source]; ok && r.Source != "" && stored == "" {
+		return "", ErrUnpublished
 	}
 	token := ""
 	if e, ok := lf.Links[r.Blob]; ok {
@@ -189,6 +194,35 @@ func (s *Store) Commit(r LinkRecord) (string, error) {
 		return "", err
 	}
 	return token, nil
+}
+
+// ErrUnpublished refuses to publish a link recorded as text; ErrPublished refuses to record a
+// published link as text.
+var (
+	ErrUnpublished = errors.New("sessfiles: link recorded as text")
+	ErrPublished   = errors.New("sessfiles: link already published")
+)
+
+// MarkUnpublished records that a turn's link stays text: a later build does not publish it.
+func (s *Store) MarkUnpublished(src string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.removed {
+		return ErrRemoved
+	}
+	lf, err := s.loadLinks()
+	if err != nil {
+		return err
+	}
+	if stored, ok := lf.Sources[src]; ok {
+		if stored != "" {
+			return ErrPublished
+		}
+		return nil
+	}
+	next := lf.clone()
+	next.Sources[src] = ""
+	return s.writeLinks(next)
 }
 
 // racyWindow: a file written this recently may still change without its stat moving (coarse mtime,

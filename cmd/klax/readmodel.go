@@ -225,10 +225,7 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 		key := rowKey{event: g.lead.Event, seq: seq, blocks: len(g.blocks), state: state, reason: reason, hooks: hooks, turnWindow: matched.CtxWindow}
 		if n := len(g.blocks); n > 0 {
 			last := g.blocks[n-1]
-			key.lastCtx, key.lastCtxWindow, key.lastTime = last.CtxUsed, last.CtxWindow, last.Time
-		}
-		for _, b := range g.blocks {
-			key.rev += b.Rev
+			key.lastCtx, key.lastCtxWindow = last.CtxUsed, last.CtxWindow
 		}
 		ut, keep := memo.get(key)
 		if !keep {
@@ -274,7 +271,7 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 
 // userRow builds one user turn's row: durable text and time, answer blocks, and
 // the klax-side error and hook-warning blocks. keep is false when an attachment or a local file
-// link could not be published yet, which a later build may still do.
+// link could not be published and its outcome not recorded, which a later build may still do.
 func (d *daemon) userRow(store *sessfiles.Store, sk string, klaxID string, g groupedTurn, matched sessfiles.Turn, ok bool, seq int64, state, reason string) (ut uiTurn, keep bool) {
 	keep = true
 	text, turnAt := g.lead.Text, g.lead.Time
@@ -338,10 +335,10 @@ func (d *daemon) userRow(store *sessfiles.Store, sk string, klaxID string, g gro
 
 // rowMemo carries a session's user rows from one read-model build to the next, within one
 // transcript index generation. A row is a pure function of its rowKey — transcript blocks are
-// append-only apart from the last one's usage and time and the tool amendments Item.Rev counts,
-// and the durable text, time and published file links of a seq never change — so a transcript
-// append rebuilds only the turns it touched. A row whose file link degraded is not kept, and
-// marks the build degraded. A nil memo builds every row.
+// append-only apart from the last one's usage, and the durable text, time and published
+// file links of a seq never change — so a transcript append rebuilds only the turns it touched.
+// A row with a file link whose outcome could not be recorded is not kept, and marks the build
+// degraded. A nil memo builds every row.
 type rowMemo struct {
 	prev, next map[rowKey]uiTurn
 	degraded   bool
@@ -349,9 +346,8 @@ type rowMemo struct {
 
 type rowKey struct {
 	event, seq             int64
-	blocks, rev            int
+	blocks                 int
 	lastCtx, lastCtxWindow int
-	lastTime               string
 	state, reason          string
 	hooks, turnWindow      int
 }

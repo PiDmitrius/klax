@@ -103,7 +103,7 @@ type readModelEntry struct {
 	memo     map[rowKey]uiTurn
 	gen      uint64 // transcript index generation the memo was built from
 	build    uint64 // identifies this build; the detector skips a session whose build it published
-	degraded bool   // a file link could not be published yet; rebuilt once uiFileLinkRetry has passed
+	degraded bool   // a file link's outcome could not be recorded; rebuilt once uiFileLinkRetry has passed
 	builtAt  time.Time
 }
 
@@ -298,8 +298,8 @@ func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, rows m
 // rows the client renders — and the build they come from. It is a stat-keyed MEMOIZATION of
 // buildReadModel, not a delivery channel: the key is EVERY input — the transcript's and queue's
 // (mtime,size) plus busy — so a hit is identical to a rebuild, and any change rebuilds once, reusing
-// the rows of turns it did not touch (rowMemo). A build with a not-yet-publishable file link is
-// retried once uiFileLinkRetry has passed. ok is false when the history could not be read; nothing is
+// the rows of turns it did not touch (rowMemo). A build whose file link outcome could not be
+// recorded is retried once uiFileLinkRetry has passed. ok is false when the history could not be read; nothing is
 // cached then.
 func (d *daemon) readModelBuild(sk string, sess *session.Session) (rows []uiTurn, build uint64, ok bool) {
 	st := d.sessionStore(sk, sess.KlaxID)
