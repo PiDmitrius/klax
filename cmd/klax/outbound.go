@@ -21,8 +21,9 @@ var outLinkRe = regexp.MustCompile(`(!?)\[([^\]]*)\]\(([^)\s]+)\)`)
 const maxOutboundFiles = 16
 
 // rewriteOutboundForUI rewrites an agent answer's local file links to /api/file?ref= capability
-// URLs. A link that cannot be confined or snapshotted degrades to its plain label; published
-// reports whether none did, so a caller may keep the result. UI-only.
+// URLs. A link that cannot be confined or snapshotted degrades to its plain label, recorded so that
+// it stays text; published reports whether every link is final, so a caller may keep the result.
+// UI-only.
 func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md string) (out string, published bool) {
 	if d.uiHub == nil || md == "" || !strings.Contains(md, "](") {
 		return md, true
@@ -41,6 +42,12 @@ func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md strin
 		published = false
 		return label
 	}
+	unpublished := func(key, label string) string {
+		if key != "" && store.MarkUnpublished(key) != nil {
+			published = false
+		}
+		return label
+	}
 	out = outLinkRe.ReplaceAllStringFunc(md, func(m string) string {
 		sub := outLinkRe.FindStringSubmatch(m)
 		bang, label, href := sub[1], sub[2], sub[3]
@@ -48,11 +55,14 @@ func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md strin
 			return m // http(s)/data/anchor/already-ours: leave untouched
 		}
 		if n >= maxOutboundFiles {
-			return degrade(label)
+			return label
 		}
 		key, keyOK := outboundKey(turnSeq, href, sess.CWD)
 		if keyOK {
 			if stored, ok := store.SourceStored(key); ok {
+				if stored == "" {
+					return label
+				}
 				if out, ok := d.storedHref(store, sk, klaxID, stored, bang, label); ok {
 					n++
 					return out
@@ -63,11 +73,11 @@ func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md strin
 		// Not snapshotted yet: the one point the original is read, and where confinement applies.
 		real, ok := resolveInRoot(href, sess.CWD, roots)
 		if !ok {
-			return degrade(label) // outside any root / malformed: degrade to text, never a dead link
+			return unpublished(key, label) // missing / outside any root / malformed: text, never a dead link
 		}
 		stored, fi, err := store.Adopt(filepath.Base(real), real)
 		if err != nil {
-			return degrade(label)
+			return unpublished(key, label)
 		}
 		// Token, turn mapping and content identity are one durable write, not three.
 		token, err := d.commitLink(store, sk, klaxID, sessfiles.LinkRecord{
@@ -76,7 +86,7 @@ func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md strin
 			Source:      key, SeenPath: real, SeenInfo: fi,
 		})
 		if err != nil {
-			return degrade(label) // a link that cannot be re-resolved later is not published
+			return unpublished(key, label) // a link that cannot be re-resolved later is not published
 		}
 		n++
 		return renderHref(store, stored, token, bang, label)

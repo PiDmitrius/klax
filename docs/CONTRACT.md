@@ -121,3 +121,14 @@ expresses it, so an entry can be checked and can be proven stale.
     re-reads from zero only when the path now holds another file or a file shorter than what it
     consumed. Forbidden: re-reading or re-validating an already consumed prefix on an append, and
     forbidden: positions derived from timestamps.
+
+19. **A published timeline block never changes.** A turn's blocks come only from appended
+    transcript records (`internal/history`) and are final when they first appear: a later record
+    only appends blocks, and a local file link is published or recorded as text at its first build
+    (`MarkUnpublished`, `internal/sessfiles/links.go`). The turn's head — state, context line — is
+    what changes; a terminal error block is appended. A build that could not record a link's
+    outcome is not final and is rebuilt (`uiFileLinkRetry`, `cmd/klax/ui.go`). klax's own blocks
+    (error, cancel, hook warnings) stay last, so a backend record arriving after them shifts them,
+    and a backend error replaces klax's generic one (`explainedByTranscript`,
+    `cmd/klax/readmodel.go`). Forbidden: amending a published block from a later record, and
+    forbidden: publishing a link recorded as text.

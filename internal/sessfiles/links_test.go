@@ -43,3 +43,24 @@ func TestEnsureLinkStablePersistedAndRemoved(t *testing.T) {
 		t.Fatalf("links.json must be removed with the session dir: %v", err)
 	}
 }
+
+// A link's first outcome is final: text is never published, a published link never becomes text.
+func TestLinkOutcomeIsFinal(t *testing.T) {
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	s := Open("user:alice", "s1")
+	if err := s.MarkUnpublished("1:/w/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(LinkRecord{Blob: "000001-01-a.txt", Name: "a.txt", Source: "1:/w/a.txt"}); err != ErrUnpublished {
+		t.Fatalf("commit over recorded text: err=%v", err)
+	}
+	if stored, ok := s.SourceStored("1:/w/a.txt"); !ok || stored != "" {
+		t.Fatalf("recorded text: %q %v", stored, ok)
+	}
+	if _, err := s.Commit(LinkRecord{Blob: "000001-01-b.txt", Name: "b.txt", Source: "1:/w/b.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUnpublished("1:/w/b.txt"); err != ErrPublished {
+		t.Fatalf("text over a published link: err=%v", err)
+	}
+}

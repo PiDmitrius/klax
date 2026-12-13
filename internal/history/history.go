@@ -62,7 +62,6 @@ type Item struct {
 	PromptDigest string `json:"-"` // canonical external-user payload, before display trimming
 	Backend      string `json:"-"`
 	Session      string `json:"-"`
-	Rev          int    `json:"-"` // counts amendments of Tools after the item was appended
 }
 
 // turnMarkerRe matches ONLY klax's injected marker shape: the exact 16-hex token
@@ -511,8 +510,7 @@ type codexParser struct {
 	backend, session string
 	lastAssistant    int
 	lastWasCompacted bool
-	lastCompacted    int
-	execs            []*codexExecWrap // exec wrappers of the current turn
+	store            codexStore // the exec kernel's stored values
 }
 
 func (c *codexParser) publish() []Item {
@@ -536,7 +534,6 @@ func (c *codexParser) appendAssistant(it Item) {
 	c.append(it)
 	c.lastAssistant = len(c.items) - 1
 	c.lastWasCompacted = false
-	c.lastCompacted = -1
 }
 
 func (c *codexParser) appendTool(tc ToolCall, ts string) {
@@ -547,10 +544,8 @@ func (c *codexParser) appendUser(message, ts string, rec rawRecord) {
 	if t, marker := StripTurnMarker(message); t != "" {
 		c.append(Item{Role: "user", Text: t, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: promptcanon.Digest(message)})
 		c.lastAssistant = -1
-		c.execs = nil
 	}
 	c.lastWasCompacted = false
-	c.lastCompacted = -1
 }
 
 func (c *codexParser) appendAgent(message, ts string) {
@@ -559,100 +554,27 @@ func (c *codexParser) appendAgent(message, ts string) {
 	}
 }
 
-type codexRecordKind int
-
-const (
-	codexRecord       codexRecordKind = iota // decoded by the general path
-	codexSilentRecord                        // never renders
-	codexExecOutput                          // a tool output while the turn has exec wrappers
-	codexExecCommand                         // a completed command while the turn has exec wrappers
-)
-
-// kind classifies a record by its leading keys. Tool output, reasoning, raw model messages and
-// completed items other than messages never render; they are most of a rollout's bytes, so
-// they skip JSON decoding. While the turn has exec wrappers, their outputs and completed
-// commands are read narrowly to place the commands' outcomes.
-func (c *codexParser) kind(raw []byte) codexRecordKind {
+// codexSilent reports a record that never renders: tool output, reasoning, raw model messages
+// and completed items other than messages. They are most of a rollout's bytes, so they are
+// recognized by their leading keys and skip JSON decoding.
+func codexSilent(raw []byte) bool {
 	record, payload, item, ok := runner.CodexLead(raw)
 	if !ok {
-		return codexRecord
+		return false
 	}
 	switch record + "/" + payload {
-	case "response_item/function_call_output", "response_item/reasoning", "response_item/message":
-		return codexSilentRecord
-	case "response_item/custom_tool_call_output":
-		if len(c.execs) > 0 {
-			return codexExecOutput
-		}
-		return codexSilentRecord
+	case "response_item/function_call_output", "response_item/custom_tool_call_output", "response_item/reasoning", "response_item/message":
+		return true
 	case "event_msg/item_completed":
-		switch {
-		case item == "" || item == "UserMessage" || item == "AgentMessage":
-		case item == "CommandExecution" && len(c.execs) > 0:
-			return codexExecCommand
-		default:
-			return codexSilentRecord
-		}
+		return item != "" && item != "UserMessage" && item != "AgentMessage"
 	}
-	return codexRecord
-}
-
-var codexOutputLeadRe = regexp.MustCompile(`^\{"timestamp":"([^"]*)",(?:"ordinal":\d+,)?"type":"response_item","payload":\{"type":"custom_tool_call_output",(?:"id":"[^"]*",)?"call_id":"([^"]*)"`)
-
-// execOutput closes the exec wrapper whose call_id the tool output carries.
-func (c *codexParser) execOutput(raw []byte) {
-	var r struct {
-		Timestamp string `json:"timestamp"`
-		Payload   struct {
-			CallID string `json:"call_id"`
-		} `json:"payload"`
-	}
-	if m := codexOutputLeadRe.FindSubmatch(raw[:min(len(raw), 512)]); m != nil {
-		r.Timestamp, r.Payload.CallID = string(m[1]), string(m[2])
-	} else if json.Unmarshal(raw, &r) != nil {
-		return
-	}
-	for _, w := range slices.Backward(c.execs) {
-		if r.Payload.CallID != "" && w.callID == r.Payload.CallID {
-			w.closed, w.to = true, codexTime(r.Timestamp)
-			return
-		}
-	}
-}
-
-// execCommand reads a completed command and places it into its exec wrapper.
-func (c *codexParser) execCommand(raw []byte) {
-	var r struct {
-		Timestamp string `json:"timestamp"`
-		Payload   struct {
-			Completed int64          `json:"completed_at_ms"`
-			Item      codexEventItem `json:"item"`
-		} `json:"payload"`
-	}
-	if json.Unmarshal(raw, &r) != nil {
-		return
-	}
-	done := codexTime(r.Timestamp)
-	if r.Payload.Completed > 0 {
-		done = time.UnixMilli(r.Payload.Completed)
-	}
-	c.execCompleted(&r.Payload.Item, done)
+	return false
 }
 
 func (c *codexParser) add(rec rawRecord) {
 	raw := rec.Raw
 	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
-		return
-	}
-	switch c.kind(raw) {
-	case codexSilentRecord:
-		return
-	case codexExecOutput:
-		c.execOutput(raw)
-		return
-	case codexExecCommand:
-		c.execCommand(raw)
+	if len(raw) == 0 || codexSilent(raw) {
 		return
 	}
 	var entry struct {
@@ -671,7 +593,6 @@ func (c *codexParser) add(rec rawRecord) {
 		Type      string          `json:"type"`
 		Message   string          `json:"message"`
 		Name      string          `json:"name"`
-		CallID    string          `json:"call_id"`
 		Namespace string          `json:"namespace"`
 		Arguments json.RawMessage `json:"arguments"`
 		Input     json.RawMessage `json:"input"`
@@ -696,31 +617,22 @@ func (c *codexParser) add(rec rawRecord) {
 		c.append(Item{Role: "tool", Text: compactToolText("", 0, 0), Time: ts})
 		c.lastAssistant = -1
 		c.lastWasCompacted = true
-		c.lastCompacted = len(c.items) - 1
 	case entry.Type == "event_msg" && p.Type == "user_message":
 		c.appendUser(p.Message, ts, rec)
 	case entry.Type == "event_msg" && p.Type == "agent_message":
 		c.appendAgent(p.Message, ts)
 	case entry.Type == "event_msg" && p.Type == "item_completed" && p.Item != nil:
 		// Codex carries conversation text as completed items. Other kinds reach the
-		// timeline through the response_item tool records; a completed command only
-		// completes the row of the exec wrapper that ran it.
+		// timeline through the response_item tool records.
 		switch p.Item.Type {
 		case "UserMessage":
 			c.appendUser(p.Item.text(), ts, rec)
 		case "AgentMessage":
 			c.appendAgent(p.Item.text(), ts)
-		case "CommandExecution":
-			if len(c.execs) > 0 {
-				c.execCommand(raw)
-			}
 		}
 	case entry.Type == "event_msg" && p.Type == "context_compacted":
 		if !c.lastWasCompacted {
 			c.append(Item{Role: "tool", Text: compactToolText("", 0, 0), Time: ts})
-			c.lastCompacted = len(c.items) - 1
-		} else if c.lastCompacted >= 0 && c.items[c.lastCompacted].Time == "" {
-			c.at(c.lastCompacted).Time = ts
 		}
 		c.lastAssistant = -1
 		c.lastWasCompacted = true
@@ -736,9 +648,7 @@ func (c *codexParser) add(rec rawRecord) {
 	case entry.Type == "item.completed" && entry.Item != nil && entry.Item.Type == "web_search" && entry.Item.Query != "":
 		c.appendAssistant(Item{Role: "assistant", Tools: []ToolCall{toolCall("WebSearch", jsonObject("query", entry.Item.Query))}, Time: ts})
 	case entry.Type == "response_item" && p.Type == "custom_tool_call" && p.Name == "exec":
-		c.appendExec(p.CallID, rawJSONArgument(p.Input), codexTime(entry.Timestamp), ts)
-	case entry.Type == "response_item" && p.Type == "custom_tool_call_output":
-		c.execOutput(raw)
+		c.appendExec(rawJSONArgument(p.Input), ts)
 	case entry.Type == "response_item" && (p.Type == "function_call" || p.Type == "custom_tool_call"):
 		if p.Name != "" {
 			args := rawJSONArgument(p.Arguments)

@@ -497,8 +497,8 @@ func TestReadModelQueueOnlyTurnStaysOnItsPage(t *testing.T) {
 }
 
 // A memoized build equals a from-scratch build at every step of a session's life — queued,
-// running with growing blocks, amended usage and amended tools, finished, errored — and reuses the rows of
-// turns the step did not touch.
+// running with growing blocks and amended usage, finished, errored — and reuses the rows of turns
+// the step did not touch.
 func TestReadModelMemoMatchesFullBuild(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
@@ -528,12 +528,6 @@ func TestReadModelMemoMatchesFullBuild(t *testing.T) {
 			check(fmt.Sprint(text, " block ", b), true)
 			items[len(items)-1].CtxUsed = 100 * (b + 1)
 			check(fmt.Sprint(text, " usage ", b), true)
-			if b > 0 { // a completed command amends an earlier block of the running turn
-				done := &items[len(items)-2]
-				done.Tools = []history.ToolCall{{Name: "Exec", Label: fmt.Sprint(text, b-1, " ✗")}}
-				done.Rev++
-				check(fmt.Sprint(text, " completed ", b-1), true)
-			}
 		}
 		items = append(items, history.Item{Role: "assistant", Text: "answer " + text})
 		check(text+" answer while running", true)
@@ -554,9 +548,9 @@ func TestReadModelMemoMatchesFullBuild(t *testing.T) {
 	}
 }
 
-// A row whose file link could not be published yet is rebuilt, not kept: the link appears once
-// the file exists, as it would in a from-scratch build.
-func TestReadModelMemoRetriesDegradedLink(t *testing.T) {
+// A file link that could not be published stays text: neither a memoized nor a from-scratch build
+// publishes it once the file exists.
+func TestReadModelUnpublishedLinkStaysText(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
 	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "q", nil)
@@ -576,14 +570,14 @@ func TestReadModelMemoRetriesDegradedLink(t *testing.T) {
 		return d.buildReadModel("user:alice", klaxID, groupTurns(items), q, false, memo)[0].Blocks[0].Text
 	}
 	first := &rowMemo{}
-	if got := build(first); strings.Contains(got, "/api/file") || len(first.next) != 0 {
-		t.Fatalf("missing file: text %q, memoized %d rows", got, len(first.next))
+	if got := build(first); got != "see r" || len(first.next) != 1 || first.degraded {
+		t.Fatalf("missing file: text %q, memoized %d rows, degraded %v", got, len(first.next), first.degraded)
 	}
 	if err := os.WriteFile(report, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := build(&rowMemo{prev: first.next}); !strings.Contains(got, "/api/file?ref=") {
-		t.Fatalf("link not published after the file appeared: %q", got)
+	if got := build(nil); got != "see r" {
+		t.Fatalf("link published after the file appeared: %q", got)
 	}
 }
 

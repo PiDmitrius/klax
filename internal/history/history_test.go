@@ -307,7 +307,7 @@ func TestReadCodexCompactEvent(t *testing.T) {
 	if items[0].Role != "assistant" || items[0].Text != "before" || items[0].CtxUsed != 144000 {
 		t.Fatalf("item0 = %+v", items[0])
 	}
-	if items[1].Role != "tool" || items[1].Text != "🗜 Compaction: context compacted" || items[1].Time != "2026-06-15T10:00:02Z" {
+	if items[1].Role != "tool" || items[1].Text != "🗜 Compaction: context compacted" || items[1].Time != "" {
 		t.Fatalf("item1 = %+v", items[1])
 	}
 	if items[2].Role != "user" || items[2].Text != "after" || items[2].Marker != "3333333333333333" {
