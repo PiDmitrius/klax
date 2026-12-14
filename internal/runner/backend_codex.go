@@ -71,10 +71,12 @@ func (b *CodexBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 
 // codexEvent is the raw JSON from codex exec --json.
 type codexEvent struct {
-	Type     string      `json:"type"`
-	ThreadID string      `json:"thread_id,omitempty"`
-	Item     *codexItem  `json:"item,omitempty"`
-	Usage    *codexUsage `json:"usage,omitempty"`
+	Type     string          `json:"type"`
+	ThreadID string          `json:"thread_id,omitempty"`
+	Item     *codexItem      `json:"item,omitempty"`
+	Usage    *codexUsage     `json:"usage,omitempty"`
+	Message  json.RawMessage `json:"message,omitempty"`
+	Code     json.RawMessage `json:"code,omitempty"`
 }
 
 type codexItem struct {
@@ -352,6 +354,23 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 
 	case "turn.started":
 		return nil, false // expected, no info
+
+	case "error":
+		// Not terminal: codex also reports transient conditions such as reconnects here.
+		var msg string
+		_ = json.Unmarshal(ev.Message, &msg)
+		if msg == "" {
+			var code json.Number
+			if json.Unmarshal(ev.Code, &code) == nil && code != "" {
+				msg = "code=" + code.String()
+			} else if json.Unmarshal(ev.Code, &msg) == nil && msg != "" {
+				msg = "code=" + msg
+			}
+		}
+		if msg == "" {
+			return single(Event{Type: EventError, Text: "Codex error"})
+		}
+		return single(Event{Type: EventError, Text: "Codex error: " + truncate(oneLinePreview(msg), toolPreviewLimit)})
 	}
 
 	return single(Event{Type: EventUnknown, Text: ev.Type})
