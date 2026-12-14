@@ -764,6 +764,7 @@ func TestCodexStreamSurfacesErrorItems(t *testing.T) {
 		`{"type":"turn.started"}`,
 		`{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"rg huge","status":"in_progress"}}`,
 		`{"type":"item.completed","item":{"id":"i2","type":"error","message":"tool output exceeded limit","status":"failed"}}`,
+		`{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}`,
 		`{"type":"item.completed","item":{"id":"i3","type":"agent_message","text":"готово"}}`,
 		`{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}`,
 	}
@@ -779,6 +780,10 @@ func TestCodexStreamSurfacesErrorItems(t *testing.T) {
 	want := [][2]string{
 		{"tool", "⚙️ Exec: `rg huge`"},
 		{"tool", "❌ Codex item error: tool output exceeded limit"},
+		{"tool", "❌ Codex error: Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"},
+	}
+	if res.Text != "готово" {
+		t.Fatalf("final text = %q, want the answer after the reconnect error", res.Text)
 	}
 	if len(got) != len(want) {
 		t.Fatalf("progress events = %v, want %v", got, want)

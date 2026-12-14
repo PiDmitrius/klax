@@ -169,6 +169,22 @@ func TestCodexParsesErrorItemAsVisibleError(t *testing.T) {
 			line: `{"type":"item.completed","item":{"id":"item_1","type":"error","message":"tool output exceeded limit","status":"failed"}}`,
 			want: "tool output exceeded limit",
 		},
+		{
+			line: `{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}`,
+			want: "Codex error: Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)",
+		},
+		{
+			line: `{"type":"error","code":"overloaded","request":{"prompt":"secret"}}`,
+			want: "Codex error: code=overloaded",
+		},
+		{
+			line: `{"type":"error","code":429,"message":""}`,
+			want: "Codex error: code=429",
+		},
+		{
+			line: `{"type":"error","message":{"prompt":"secret"}}`,
+			want: "Codex error",
+		},
 	} {
 		events, ok := b.ParseEvent([]byte(tc.line))
 		if !ok {
@@ -182,6 +198,9 @@ func TestCodexParsesErrorItemAsVisibleError(t *testing.T) {
 		}
 		if !strings.Contains(events[0].Text, tc.want) {
 			t.Fatalf("expected error text to contain %q, got %q", tc.want, events[0].Text)
+		}
+		if strings.Contains(events[0].Text, "secret") {
+			t.Fatalf("error text leaks unrelated fields: %q", events[0].Text)
 		}
 	}
 }
