@@ -87,7 +87,7 @@ func TestDecodeCodexExecTools(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rows := decodeCodexExecTools(tc.input, codexStore{})
+			rows := decodedTools(tc.input, codexStore{})
 			if tc.wantName == "" {
 				if rows != nil {
 					t.Fatalf("want nil (fallback), got %+v", rows)
@@ -158,10 +158,12 @@ func TestReadCodexWriteStdinPollsStayVisible(t *testing.T) {
 	}
 }
 
-// An undecodable wrapper stays one visible row, never dropped.
+// An undecodable wrapper without completion items stays one visible row once its output lands,
+// never dropped.
 func TestReadCodexExecFallback(t *testing.T) {
 	path := writeLines(t, []string{
-		`{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"yield_control();"}}`,
+		`{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c","input":"yield_control();"}}`,
+		`{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c","output":[]}}`,
 	})
 	items, err := readCodex(path)
 	if err != nil {
@@ -191,9 +193,10 @@ func TestDecodeCodexExecBatch(t *testing.T) {
 		{"regex with a quote", `const q=s=>"'"+s.replace(/'/g,"'\\''")+"'"; text(await tools.exec_command({cmd:"cat "+q("a b")}));`, `cat ${q("a b")}`},
 		{"array of ids", "await Promise.all([31,65].map(id => tools.exec_command({cmd:`gh run watch ${id}`})))", "gh run watch ${id}|gh run watch ${id}"},
 		{"division is not a regex", `const n = a / 2; await tools.exec_command({cmd:"x/y"})`, "x/y"},
+		{"escaped interpolation", "await tools.exec_command({cmd:`echo \\${x} \\`q\\``})", "echo ${x} `q`"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := strings.Join(execCommands(t, decodeCodexExecTools(tc.src, codexStore{})), "|"); got != tc.want {
+			if got := strings.Join(execCommands(t, decodedTools(tc.src, codexStore{})), "|"); got != tc.want {
 				t.Fatalf("commands = %q, want %q", got, tc.want)
 			}
 		})
@@ -216,7 +219,7 @@ func execCommands(t *testing.T, tools []ToolCall) []string {
 
 // Polling several sessions maps their ids to one Wait row each.
 func TestDecodeCodexExecMapPolls(t *testing.T) {
-	got := decodeCodexExecTools(`await Promise.allSettled([1,2].map(async session_id => text(await tools.write_stdin({session_id, chars:""}))))`, codexStore{})
+	got := decodedTools(`await Promise.allSettled([1,2].map(async session_id => text(await tools.write_stdin({session_id, chars:""}))))`, codexStore{})
 	if len(got) != 2 || got[0].Label != "⏳ Wait" || got[1].Label != "⏳ Wait" {
 		t.Fatalf("got %+v", got)
 	}
@@ -236,7 +239,7 @@ func TestDecodeCodexExecStoredHelpers(t *testing.T) {
 		{"store(\"run\",\"async (cmd, n=3000) => tools.exec_command({cmd,max_output_tokens:n})\");await eval(load(\"run\"))(\"git status\")", "git status"},
 		{`await eval(load('missing'))('x')`, ""},
 	} {
-		if got := strings.Join(execCommands(t, decodeCodexExecTools(tc.src, store)), "|"); got != tc.want {
+		if got := strings.Join(execCommands(t, decodedTools(tc.src, store)), "|"); got != tc.want {
 			t.Fatalf("%s: commands = %q, want %q", tc.src, got, tc.want)
 		}
 	}
@@ -288,15 +291,22 @@ var batchLines = []string{
 // indexing record by record or at arbitrary byte boundaries never mutates a published snapshot
 // and ends where indexing the finished file once ends.
 func TestCodexExecRowsAreFinal(t *testing.T) {
-	data := strings.Join(batchLines, "\n") + "\n"
-	want := fullLoad(t, data)
-	if got := want.items; len(got) != 4 || !reflect.DeepEqual(execCommands(t, got[1].Tools), []string{"pwd", "false"}) ||
+	got := checkFinalRows(t, batchLines)
+	if len(got) != 4 || !reflect.DeepEqual(execCommands(t, got[1].Tools), []string{"pwd", "false"}) ||
 		got[2].Tools[0].Label != "🔧 exec" || !reflect.DeepEqual(execCommands(t, got[3].Tools), []string{"ls"}) {
 		t.Fatalf("items = %+v", got)
 	}
+}
+
+// checkFinalRows indexes lines record by record and at random byte boundaries, checks that no
+// published row changes and that every way ends as one full read, and returns its items.
+func checkFinalRows(t *testing.T, lines []string) []Item {
+	t.Helper()
+	data := strings.Join(lines, "\n") + "\n"
+	want := fullLoad(t, data)
 	path := filepath.Join(t.TempDir(), "lines.jsonl")
 	var seen []Item
-	for _, line := range batchLines {
+	for _, line := range lines {
 		appendFile(t, path, line+"\n")
 		snap, err := loadTranscript("codex", "s", path)
 		if err != nil {
@@ -331,6 +341,7 @@ func TestCodexExecRowsAreFinal(t *testing.T) {
 			}
 		}
 	}
+	return want.items
 }
 
 func cloneItems(items []Item) []Item {
@@ -339,4 +350,204 @@ func cloneItems(items []Item) []Item {
 		out[i].Tools = slices.Clone(out[i].Tools)
 	}
 	return out
+}
+
+func decodedTools(src string, store codexStore) []ToolCall {
+	var out []ToolCall
+	for _, a := range decodeCodexExecTools(src, store) {
+		out = append(out, a.tool)
+	}
+	return out
+}
+
+func execFileChange(ms int, changes map[string]string) string {
+	m := map[string]map[string]string{}
+	for path, kind := range changes {
+		m[path] = map[string]string{"type": kind, "unified_diff": "@@"}
+	}
+	b, _ := json.Marshal(m)
+	return fmt.Sprintf(`{"timestamp":"%s","type":"event_msg","payload":{"type":"item_completed","thread_id":"t","turn_id":"u","item":{"type":"FileChange","id":"exec-%d","changes":%s,"status":"completed"}}}`, execStamp(ms), ms, b)
+}
+
+func execTaskComplete(ms int) string {
+	return `{"timestamp":"` + execStamp(ms) + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"u"}}`
+}
+
+// toolLabels returns the tool rows of items after the user message, one label per row.
+func toolLabels(items []Item) []string {
+	var out []string
+	for _, it := range items {
+		for _, tc := range it.Tools {
+			out = append(out, tc.Label)
+		}
+	}
+	return out
+}
+
+const execPatch = "*** Begin Patch\n*** Update File: a.go\n@@\n-x\n+y\n*** Update File: b.go\n@@\n-x\n+y\n*** End Patch"
+
+// Rows of a turn whose wrappers batch commands through a stored helper: exactly decoded commands
+// show at once in launch order and their completion items add nothing; commands and patches
+// the source does not state show from their completion items; a wrapper that left something
+// open and got no completion item shows its decoded rows, or 🔧 exec, at its output or at the
+// end of the turn.
+func TestCodexExecCompletionRows(t *testing.T) {
+	helper := "store('h',`async(...cmds)=>{const rs=await Promise.allSettled(cmds.map(cmd=>tools.exec_command({cmd,workdir:'/w',yield_time_ms:30000})));for(const r of rs)text(r.status==='fulfilled'?r.value.output:String(r.reason))}`)"
+	lines := []string{
+		execUser(0, "go"),
+		// The helper is defined and called in one wrapper; commands complete out of order.
+		execCall(100, "c1", helper+";\nawait eval(load('h'))('head -45 notes.md','date','date')"),
+		execDone(110, "date", 0),
+		execDone(115, "date", 0),
+		execDone(120, "head -45 notes.md", 0),
+		execOutput(130, "c1"),
+		// Computed commands: only completion items say what ran.
+		execCall(200, "c2", "const fs=['a.go','b.go'];await eval(load('h'))(...fs.map(f=>'sed -n 1,20p '+f))"),
+		execDone(220, "sed -n 1,20p b.go", 0),
+		execDone(230, "sed -n 1,20p a.go", 2),
+		execOutput(240, "c2"),
+		// Mixed: a literal patch and a template command whose ${} only the completion resolves.
+		execCall(300, "c3", "const patch = "+jsonString(execPatch)+";\nawait tools.apply_patch(patch);\nawait tools.exec_command({cmd:`go test ./${pkg}`})"),
+		execFileChange(310, map[string]string{"/w/a.go": "update", "/w/b.go": "update"}),
+		execDone(320, "go test ./internal/x", 0),
+		execOutput(330, "c3"),
+		// A computed patch shows from its file change.
+		execCall(400, "c4", "await tools.apply_patch(mk())"),
+		execFileChange(410, map[string]string{"/w/new.md": "add"}),
+		execOutput(420, "c4"),
+		// No completion items: the decoded row with its ${}, then a wrapper with no tools call.
+		execCall(500, "c5", "await tools.exec_command({cmd:`cat ${f}`})"),
+		execOutput(510, "c5"),
+		execCall(600, "c6", "text(load('h').length)"),
+		execOutput(610, "c6"),
+		// A long command decoded in this wrapper completes after its output, during the next one.
+		execCall(700, "c7", "await tools.exec_command({cmd:'make',yield_time_ms:1000})"),
+		execOutput(710, "c7"),
+		execCall(800, "c8", "await tools.write_stdin({session_id:1,chars:''})"),
+		execDone(810, "make", 0),
+		execOutput(820, "c8"),
+		// Interrupted before its output: settled at the end of the turn.
+		execCall(900, "c9", "await run()"),
+		execTaskComplete(950),
+	}
+	want := []string{
+		"⚙️ Exec: `head -45 notes.md`", "⚙️ Exec: `date`", "⚙️ Exec: `date`",
+		"⚙️ Exec: `sed -n 1,20p b.go`", "⚙️ Exec: `sed -n 1,20p a.go`",
+		"✏️ Edit: a.go, b.go", "⚙️ Exec: `go test ./internal/x`",
+		"📝 Write: /w/new.md",
+		"⚙️ Exec: `cat ${f}`",
+		"🔧 exec",
+		"⚙️ Exec: `make`",
+		"⏳ Wait",
+		"🔧 exec",
+	}
+	items := checkFinalRows(t, lines)
+	if got := toolLabels(items); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A completion item of a command a shown row stands for is consumed once per row, also after
+// the output or in a later turn; a repeat run by an undecodable wrapper still shows.
+func TestCodexExecCompletionRepeats(t *testing.T) {
+	lines := []string{
+		execUser(0, "go"),
+		execCall(100, "c1", "await tools.exec_command({cmd:'git status'})"),
+		execDone(110, "git status", 0),
+		execOutput(120, "c1"),
+		execCall(200, "c2", "await eval(load('r'))(cmds)"),
+		execDone(210, "git status", 0),
+		execOutput(220, "c2"),
+		execCall(250, "c5", "await tools.exec_command({cmd:`echo \\${x}`})"),
+		execOutput(255, "c5"),
+		execDone(260, "echo ${x}", 0),
+		execCall(300, "c3", "await tools.exec_command({cmd:'sleep 9'})"),
+		execTaskComplete(310),
+		execUser(400, "again"),
+		execDone(410, "sleep 9", 0),
+		execCall(500, "c4", "await eval(load('r'))(cmds)"),
+		execDone(510, "sleep 9", 0),
+		execOutput(520, "c4"),
+	}
+	want := []string{"⚙️ Exec: `git status`", "⚙️ Exec: `git status`", "⚙️ Exec: `echo ${x}`", "⚙️ Exec: `sleep 9`", "⚙️ Exec: `sleep 9`"}
+	if got := toolLabels(checkFinalRows(t, lines)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
+	}
+}
+
+// Findings of the completion rows: each scenario ends as a full read and keeps published rows.
+func TestCodexExecCompletionCases(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  []string
+	}{
+		{"a wrapper that runs no tools shows at once and is not hidden by another's item", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "text(1)"),
+			execOutput(110, "a"),
+			execCall(200, "b", "await eval(load('x'))()"),
+			execDone(210, "date", 0),
+			execOutput(220, "b"),
+		}, []string{"🔧 exec", "⚙️ Exec: `date`"}},
+		{"a computed repeat completing before the shown run's late item", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "await tools.exec_command({cmd:'date',yield_time_ms:10})"),
+			execOutput(110, "a"),
+			execCall(200, "b", "await eval(load('x'))()"),
+			execDone(210, "date", 0),
+			execOutput(220, "b"),
+			execDone(300, "date", 0),
+		}, []string{"⚙️ Exec: `date`", "⚙️ Exec: `date`"}},
+		{"an unbound parameter shadows the outer name", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "store('h',`async(cmd)=>tools.exec_command({cmd})`);const xs=['a','b'];await Promise.all(xs.map(cmd=>eval(load('h'))(q(cmd))))"),
+			execDone(110, "'a'", 0),
+			execDone(120, "'b'", 0),
+			execOutput(130, "a"),
+		}, []string{"⚙️ Exec: `'a'`", "⚙️ Exec: `'b'`"}},
+		{"a line continuation is decoded, an undecoded escape waits for the item", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "await tools.exec_command({cmd:`ls \\\n-la`})"),
+			execDone(110, "ls -la", 0),
+			execOutput(120, "a"),
+			execCall(200, "b", "await tools.exec_command({cmd:'echo \\u0041'})"),
+			execDone(210, "echo A", 0),
+			execOutput(220, "b"),
+		}, []string{"⚙️ Exec: `ls -la`", "⚙️ Exec: `echo A`"}},
+		{"a computed patch shows its file change", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "const p = \"*** Begin Patch\\n*** Add File: \" + f + \"\\n+x\\n*** End Patch\";\nawait tools.apply_patch(p)"),
+			execFileChange(110, map[string]string{"/w/a": "add"}),
+			execOutput(120, "a"),
+		}, []string{"📝 Write: /w/a"}},
+		{"a patch concatenated over lines stays open", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "const f = \"a\";\nconst p = \"*** Begin Patch\\n*** Add File: \"\n  + f + \"\\n+x\\n*** End Patch\";\nawait tools.apply_patch(p)"),
+			execFileChange(110, map[string]string{"/w/a": "add"}),
+			execOutput(120, "a"),
+		}, []string{"📝 Write: /w/a"}},
+		{"a turn's late item after its end is not shown", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "await eval(load('x'))()"),
+			execOutput(110, "a"),
+			`{"timestamp":"` + execStamp(200) + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"u","error":{"message":"boom"}}}`,
+			execDone(300, "make", 0),
+			execUser(400, "next"),
+			execDone(410, "date", 0),
+		}, []string{"🔧 exec", "⚙️ Exec: `date`"}},
+		{"a started command item is not a completion", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "await tools.exec_command({cmd:'pwd'})"),
+			strings.Replace(execDone(105, "pwd", 0), `"item_completed"`, `"item_started"`, 1),
+			execDone(110, "pwd", 0),
+			execOutput(120, "a"),
+		}, []string{"⚙️ Exec: `pwd`"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := toolLabels(checkFinalRows(t, tc.lines)); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("rows = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

@@ -1,6 +1,10 @@
 package history
 
-import "strings"
+import (
+	"maps"
+	"slices"
+	"strings"
+)
 
 // Codex's `custom_tool_call(name="exec")` wrapper carries a small JavaScript snippet in its
 // `input` that orchestrates one or more `tools.<name>(...)` actions, e.g.
@@ -11,10 +15,11 @@ import "strings"
 // finite shapes Codex actually emits — NOT a general JavaScript parser. It does a
 // string-literal-aware scan for `tools.<name>(...)` calls (a shell command or patch routinely
 // contains text like "tools.exec_command", so string skipping is required to not match it) and
-// maps each through the SAME codexResponseToolCall used for structured function calls. A wrapper
-// row is final once decoded: a command whose text is not a literal shows its expression as
-// written. Anything it cannot decode falls back to a visible `🔧 exec` / `🔧 <name>` row —
-// never an executed action, never a silent drop. We do not pre-harden against JavaScript
+// maps each through the SAME codexResponseToolCall used for structured function calls. A command
+// or patch the source states exactly shows at once; what it does not state shows from the
+// completion item Codex writes when it ran, and only without such items as decoded, with an
+// expression as written, or as `🔧 exec` / `🔧 <name>` — never an executed action, never a
+// silent drop. We do not pre-harden against JavaScript
 // constructs this format does not contain (comments, regex, …); if a genuinely new shape ever
 // shows up in real transcripts, extend the decoder for that shape then.
 
@@ -33,10 +38,19 @@ type codexStore map[string]string
 // string literal or an object literal.
 type codexEnv map[string]string
 
-// decodeCodexExecTools decodes an exec wrapper's JS `input` into tool rows, updating store. It
-// returns nil when no `tools.*` call is found, so the caller keeps the visible `🔧 exec`
-// fallback rather than dropping the action. Unknown nested tools stay visible as `🔧 <name>`.
-func decodeCodexExecTools(src string, store codexStore) []ToolCall {
+// codexAction is one decoded `tools.<name>(...)` call. key names the completion event Codex
+// writes for it; open marks a command or patch the source does not state exactly, whose row
+// comes from its completion event instead.
+type codexAction struct {
+	tool ToolCall
+	key  string
+	open bool
+}
+
+// decodeCodexExecTools decodes an exec wrapper's JS `input` into its actions, updating store.
+// It returns nil when no `tools.*` call is found. Unknown nested tools stay visible as
+// `🔧 <name>`.
+func decodeCodexExecTools(src string, store codexStore) []codexAction {
 	if len(src) > maxExecInput {
 		src = src[:maxExecInput]
 	}
@@ -45,56 +59,150 @@ func decodeCodexExecTools(src string, store codexStore) []ToolCall {
 	return s.out
 }
 
-// appendExec adds a wrapper as one item whose tools are its decoded actions.
-func (c *codexParser) appendExec(src, ts string) {
+// codexPatchKey is the completion key of a patch: the file change item does not repeat the
+// patch text, so any file change consumes any shown patch.
+const codexPatchKey = "patch"
+
+func codexCommandKey(cmd string) string { return "exec\x00" + cmd }
+
+// appendExec shows a wrapper's exactly decoded actions at once. A wrapper that may run tools but
+// left an action open, or decoded none, waits for its output: completion items will show what
+// ran, and only without them the decoded rows, or `🔧 exec`, are shown. Codex runs wrappers one
+// at a time, so a completion item while a wrapper waits is its own, unless it is one of the
+// wrapper's shown rows.
+func (c *codexParser) appendExec(callID, src, ts string) {
 	if c.store == nil {
 		c.store = codexStore{}
 	}
-	tools := decodeCodexExecTools(src, c.store)
-	if len(tools) == 0 {
-		tools = []ToolCall{{Name: "exec", Label: "🔧 exec"}}
+	acts := decodeCodexExecTools(src, c.store)
+	var shown, rest []ToolCall
+	own := map[string]int{}
+	for _, a := range acts {
+		if a.open {
+			rest = append(rest, a.tool)
+			continue
+		}
+		shown = append(shown, a.tool)
+		if a.key != "" {
+			c.expectDone(a.key)
+			own[a.key]++
+		}
 	}
-	c.appendAssistant(Item{Role: "assistant", Tools: tools, Time: ts})
+	if len(acts) == 0 {
+		rest = []ToolCall{{Name: "exec", Label: "🔧 exec"}}
+		if !strings.Contains(src, "tools.") && !strings.Contains(src, "eval(") {
+			shown, rest = rest, nil
+		}
+	}
+	if len(shown) > 0 {
+		c.appendAssistant(Item{Role: "assistant", Tools: shown, Time: ts})
+	}
+	if len(rest) > 0 {
+		c.pending = append(c.pending, codexPendingExec{callID: callID, tools: rest, time: ts, own: own})
+	}
 }
 
-// codexExecChildTool maps one decoded `tools.<name>(<arg>)` of src to a ToolCall, extracting
+// expectDone records that a shown row stands for the completion item key.
+func (c *codexParser) expectDone(key string) {
+	if key == "" {
+		return
+	}
+	if c.expect == nil {
+		c.expect = map[string]int{}
+	}
+	c.expect[key]++
+}
+
+// appendDone shows a completion item unless a shown row stands for it. A completion item after
+// the end of its turn and before the next one is not shown: the turn's rows have ended.
+func (c *codexParser) appendDone(key string, tool ToolCall, ts string) {
+	shown := c.expect[key] > 0
+	if shown {
+		c.expect[key]--
+	}
+	for i := range c.pending {
+		if p := &c.pending[i]; shown && p.own[key] > 0 {
+			p.own[key]--
+		} else {
+			p.covered = true
+		}
+	}
+	if !shown && !c.turnOver {
+		c.appendTool(tool, ts)
+	}
+}
+
+// execOutput settles the waiting wrapper callID.
+func (c *codexParser) execOutput(callID string) {
+	for i, p := range c.pending {
+		if p.callID == callID {
+			c.pending = slices.Delete(c.pending, i, i+1)
+			c.settle(p)
+			return
+		}
+	}
+}
+
+func (c *codexParser) settle(p codexPendingExec) {
+	if !p.covered {
+		c.appendAssistant(Item{Role: "assistant", Tools: p.tools, Time: p.time})
+	}
+}
+
+// endTurn settles wrappers left without output. A command may complete in a later turn, so
+// expect is kept.
+func (c *codexParser) endTurn() {
+	for _, p := range c.pending {
+		c.settle(p)
+	}
+	c.pending = nil
+}
+
+// codexExecChildTool maps one decoded `tools.<name>(<arg>)` of src to an action, extracting
 // only the field each canonical action needs and delegating the labelling to
 // codexResponseToolCall. Unresolved/unknown names route through with no args, so they show as a
 // visible generic row.
-func codexExecChildTool(src, name, arg string, env codexEnv, store codexStore) ToolCall {
+func codexExecChildTool(src, name, arg string, env codexEnv, store codexStore) codexAction {
 	arg = env.source(arg)
 	switch name {
 	case "exec_command":
 		if cmd, ok := jsObjectField(arg, "cmd", "command"); ok {
-			if text := codexExprText(cmd, env, store); text != "" {
-				return codexResponseToolCall("", "exec_command", jsonObject("cmd", text))
+			if text, exact := codexExprText(cmd, env, store); text != "" {
+				a := codexAction{tool: codexResponseToolCall("", "exec_command", jsonObject("cmd", text)), open: !exact}
+				if exact {
+					a.key = codexCommandKey(text)
+				}
+				return a
 			}
 		}
+		return codexAction{tool: codexResponseToolCall("", name, ""), open: true}
 	case "view_image":
 		if path := jsObjectString(arg, "path"); path != "" {
-			return codexResponseToolCall("", "view_image", jsonObject("path", path))
+			return codexAction{tool: codexResponseToolCall("", "view_image", jsonObject("path", path))}
 		}
 	case "apply_patch":
-		if patch := resolveCodexPatch(src, arg); patch != "" {
-			return codexResponseToolCall("", "apply_patch", patch)
+		patch, exact := resolveCodexPatch(src, arg, env, store)
+		if patch != "" && exact {
+			return codexAction{tool: codexResponseToolCall("", "apply_patch", patch), key: codexPatchKey}
 		}
+		return codexAction{tool: codexResponseToolCall("", name, patch), open: true}
 	case "write_stdin":
 		// tools.write_stdin({session_id: …, chars: "…"}) — the session id is an internal handle we
 		// don't surface; only `chars` distinguishes a poll-wait (empty) from real stdin input.
-		return codexWriteStdinTool(jsObjectString(arg, "chars"))
+		return codexAction{tool: codexWriteStdinTool(jsObjectString(arg, "chars"))}
 	}
-	return codexResponseToolCall("", name, "")
+	return codexAction{tool: codexResponseToolCall("", name, "")}
 }
 
 type codexScan struct {
 	store codexStore
-	out   []ToolCall
+	out   []codexAction
 }
 
 // scan finds `tools.<ident>(...)` calls, skipping string/template literals so an identifier
 // inside a command or patch string is never matched. It follows `store(name, "<literal>")`,
 // expands `eval(load(name))(args)` of a stored arrow function, and expands `<array>.map(<arrow>)`
-// over an array literal, inline or bound by const/let/var, once per element.
+// over an array literal, inline, bound by const/let/var or bound to a parameter, once per element.
 func (s *codexScan) scan(src string, env codexEnv, depth int) {
 	i, n := 0, len(src)
 	for i < n && len(s.out) < maxExecCalls {
@@ -136,7 +244,7 @@ func (s *codexScan) scan(src string, env codexEnv, depth int) {
 				args, _ := balancedParens(src, m)
 				if a := splitCodexTopLevel(args, ','); len(a) == 2 {
 					if name, ok := codexLiteral(a[0]); ok {
-						if v, ok := codexExprValue(a[1], env, s.store); ok {
+						if v, ok, exact := codexExprEval(a[1], env, s.store); ok && exact {
 							s.store[name] = v
 						} else {
 							delete(s.store, name)
@@ -153,7 +261,12 @@ func (s *codexScan) scan(src string, env codexEnv, depth int) {
 					}
 				}
 			case strings.HasPrefix(src[m:], ".map"):
-				if v := codexDeclValue(src, word); v >= 0 && src[v] == '[' && codexArrayEndsDecl(src, v) {
+				if arr, ok := env[word]; ok && strings.HasPrefix(arr, "[") {
+					inner, _ := balancedParens(arr, 0)
+					if next, ok := s.mapBatch(src, inner, k, env, depth, false); ok {
+						i = next
+					}
+				} else if v := codexDeclValue(src, word); v >= 0 && src[v] == '[' && codexArrayEndsDecl(src, v) {
 					inner, _ := balancedParens(src, v)
 					if next, ok := s.mapBatch(src, inner, k, env, depth, false); ok {
 						i = next
@@ -166,18 +279,31 @@ func (s *codexScan) scan(src string, env codexEnv, depth int) {
 	}
 }
 
-// apply scans an arrow function's body with its parameters bound to args. It reports whether fn
-// is an arrow function.
+// apply scans an arrow function's body with its parameters bound to args; a rest parameter
+// binds the remaining args as an array literal. It reports whether fn is an arrow function.
 func (s *codexScan) apply(fn string, args []string, env codexEnv, depth int) bool {
 	params, body, ok := parseCodexArrow(fn)
 	if !ok || depth >= maxExecDepth {
 		return false
 	}
 	bound := codexEnv{}
+	maps.Copy(bound, env)
 	for i, p := range params {
-		if i < len(args) {
-			if v, ok := env.bind(args[i], s.store); ok {
-				bound[p] = v
+		if rest, ok := strings.CutPrefix(p, "..."); ok {
+			var els []string
+			for _, a := range args[min(i, len(args)):] {
+				if v, ok := env.bind(a, s.store); ok {
+					a = v
+				}
+				els = append(els, a)
+			}
+			bound[rest] = "[" + strings.Join(els, ",") + "]"
+		} else {
+			delete(bound, p) // an unbound parameter still shadows the outer name
+			if i < len(args) {
+				if v, ok := env.bind(args[i], s.store); ok {
+					bound[p] = v
+				}
 			}
 		}
 	}
@@ -209,7 +335,7 @@ func (s *codexScan) mapBatch(src, arr string, after int, env codexEnv, depth int
 	return end, true
 }
 
-// parseCodexArrow splits `[async] (a, b) => body` or `[async] a => body`.
+// parseCodexArrow splits `[async] (a, b, ...c) => body` or `[async] a => body`.
 func parseCodexArrow(fn string) (params []string, body string, ok bool) {
 	s := cutCodexWord(strings.TrimSpace(fn), "async")
 	if rest, found := strings.CutPrefix(s, "("); found {
@@ -228,8 +354,8 @@ func parseCodexArrow(fn string) (params []string, body string, ok bool) {
 		}
 		params, s = []string{s[:k]}, s[k:]
 	}
-	for _, p := range params {
-		if !isIdentifier(p) {
+	for i, p := range params {
+		if rest, ok := strings.CutPrefix(p, "..."); !isIdentifier(rest) || ok && i < len(params)-1 {
 			return nil, "", false
 		}
 	}
@@ -258,98 +384,127 @@ func (e codexEnv) source(expr string) string {
 	return expr
 }
 
-// bind returns the source a parameter binds to: an object literal as written, a string
+// bind returns the source a parameter binds to: an object or array literal as written, a string
 // expression as its literal.
 func (e codexEnv) bind(expr string, store codexStore) (string, bool) {
 	expr = strings.TrimSpace(e.source(expr))
-	if strings.HasPrefix(expr, "{") {
+	if strings.HasPrefix(expr, "{") || strings.HasPrefix(expr, "[") {
 		return expr, true
 	}
-	if v, ok := codexExprValue(expr, e, store); ok {
+	if v, ok, exact := codexExprEval(expr, e, store); ok && exact {
 		return codexQuote(v), true
+	} else if ok {
+		return expr, true
 	}
 	return "", false
 }
 
 // codexExprText renders a JS string expression as a template would: the `+` terms
-// codexExprValue resolves as their text, any other term as `${term}`.
-func codexExprText(expr string, env codexEnv, store codexStore) string {
+// codexExprValue resolves as their text, any other term as `${term}`. exact reports that every
+// term resolved.
+func codexExprText(expr string, env codexEnv, store codexStore) (text string, exact bool) {
 	var b strings.Builder
+	exact = true
 	for _, term := range splitCodexTopLevel(expr, '+') {
-		if v, ok := codexExprValue(term, env, store); ok {
+		if v, ok, ex := codexExprEval(term, env, store); ok {
 			b.WriteString(v)
+			exact = exact && ex
 		} else {
 			b.WriteString("${" + strings.TrimSpace(term) + "}")
+			exact = false
 		}
 	}
-	return b.String()
+	return b.String(), exact
 }
 
 // codexExprValue resolves `+` of string literals, bound parameters and `load(<name>)` of stored
 // values. A template literal keeps a `${...}` it cannot resolve as written.
 func codexExprValue(expr string, env codexEnv, store codexStore) (string, bool) {
+	v, ok, _ := codexExprEval(expr, env, store)
+	return v, ok
+}
+
+// codexExprEval is codexExprValue that also reports whether no `${...}` was kept as written.
+func codexExprEval(expr string, env codexEnv, store codexStore) (value string, ok, exact bool) {
 	terms := splitCodexTopLevel(expr, '+')
 	if len(terms) == 0 {
-		return "", false
+		return "", false, false
 	}
 	var b strings.Builder
+	exact = true
 	for _, term := range terms {
 		term = strings.TrimSpace(term)
 		switch {
 		case term == "":
-			return "", false
+			return "", false, false
 		case term[0] == '`':
-			s, end := readCodexString(term, 0)
-			if end != len(term) {
-				return "", false
+			if skipCodexString(term, 0) != len(term) || len(term) < 2 {
+				return "", false, false
 			}
-			b.WriteString(codexTemplate(s, env, store))
+			t, ex := codexTemplate(term[1:len(term)-1], env, store)
+			b.WriteString(t)
+			exact = exact && ex
 		case term[0] == '"' || term[0] == '\'':
-			s, ok := codexLiteral(term)
-			if !ok {
-				return "", false
+			s, end, ex := readCodexString(term, 0)
+			if end != len(term) {
+				return "", false, false
 			}
 			b.WriteString(s)
+			exact = exact && ex
 		case isIdentifier(term):
 			v, ok := env[term]
 			if !ok {
-				return "", false
+				return "", false, false
 			}
-			s, ok := codexLiteral(v)
+			s, ok, ex := codexExprEval(v, nil, store)
 			if !ok {
-				return "", false
+				return "", false, false
 			}
 			b.WriteString(s)
+			exact = exact && ex
 		default:
 			name, ok := codexLoadName(term)
 			v, stored := store[name]
 			if !ok || !stored {
-				return "", false
+				return "", false, false
 			}
 			b.WriteString(v)
 		}
 	}
-	return b.String(), true
+	return b.String(), true, exact
 }
 
-func codexTemplate(s string, env codexEnv, store codexStore) string {
+// codexTemplate renders the source between a template's backticks: escapes as written, each
+// `${...}` it resolves as its value, any other kept as written.
+func codexTemplate(src string, env codexEnv, store codexStore) (string, bool) {
 	var b strings.Builder
-	for {
-		i := strings.Index(s, "${")
-		j := strings.IndexByte(s[max(i, 0):], '}')
-		if i < 0 || j < 0 {
-			b.WriteString(s)
-			return b.String()
+	exact := true
+	for i := 0; i < len(src); i++ {
+		switch {
+		case src[i] == '\\' && i+1 < len(src):
+			i++
+			u, ex := unescapeCodexByte(src[i])
+			b.WriteString(u)
+			exact = exact && ex
+		case strings.HasPrefix(src[i:], "${"):
+			j := strings.IndexByte(src[i:], '}')
+			if j < 0 {
+				b.WriteString(src[i:])
+				return b.String(), false
+			}
+			if v, ok, ex := codexExprEval(src[i+2:i+j], env, store); ok {
+				b.WriteString(v)
+				exact = exact && ex
+			} else {
+				b.WriteString(src[i : i+j+1])
+				exact = false
+			}
+			i += j
+		default:
+			b.WriteByte(src[i])
 		}
-		j += i
-		b.WriteString(s[:i])
-		if v, ok := codexExprValue(s[i+2:j], env, store); ok {
-			b.WriteString(v)
-		} else {
-			b.WriteString(s[i : j+1])
-		}
-		s = s[j+1:]
 	}
+	return b.String(), exact
 }
 
 // codexLiteral returns the value of an expression that is exactly one '…' or "…" literal.
@@ -358,7 +513,7 @@ func codexLiteral(expr string) (string, bool) {
 	if expr == "" || expr[0] != '"' && expr[0] != '\'' {
 		return "", false
 	}
-	s, end := readCodexString(expr, 0)
+	s, end, _ := readCodexString(expr, 0)
 	return s, end == len(expr)
 }
 
@@ -431,7 +586,7 @@ func jsObjectField(obj string, keys ...string) (string, bool) {
 		field = strings.TrimSpace(field)
 		key, value := field, field
 		if field != "" && (field[0] == '"' || field[0] == '\'') {
-			s, end := readCodexString(field, 0)
+			s, end, _ := readCodexString(field, 0)
 			key, value = s, field[end:]
 		} else {
 			k := 0
@@ -452,17 +607,6 @@ func jsObjectField(obj string, keys ...string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// readStringValue skips whitespace then reads a following string literal (unescaped); "" if the
-// value is not a string.
-func readStringValue(src string, i int) string {
-	i = skipSpaceIdx(src, i)
-	if i >= len(src) || src[i] != '"' && src[i] != '\'' && src[i] != '`' {
-		return ""
-	}
-	s, _ := readCodexString(src, i)
-	return s
 }
 
 // balancedParens returns the text inside the parenthesis group opened at `open` and the index
@@ -489,33 +633,49 @@ func balancedParens(src string, open int) (string, int) {
 	return src[start:], n
 }
 
-// resolveCodexPatch recovers apply_patch's patch text from its argument: an inline string, an
-// object `{input|patch: "..."}`, or a bare identifier assigned earlier via `const/let/var name
-// = "..."` (the observed form: `const patch = "*** Begin Patch..."`).
-func resolveCodexPatch(src, arg string) string {
+// resolveCodexPatch recovers apply_patch's patch text from its argument: a string expression,
+// an object `{input|patch: …}`, or a bare identifier bound as a parameter or assigned earlier
+// via `const/let/var name = …` (the observed form: `const patch = "*** Begin Patch..."`). exact
+// reports that the whole expression resolved.
+func resolveCodexPatch(src, arg string, env codexEnv, store codexStore) (string, bool) {
 	arg = strings.TrimSpace(arg)
-	if arg == "" {
-		return ""
+	if strings.HasPrefix(arg, "{") {
+		arg, _ = jsObjectField(arg, "input", "patch")
+	} else if _, bound := env[arg]; !bound && isIdentifier(arg) {
+		if v := codexDeclValue(src, arg); v >= 0 {
+			arg = codexDeclExpr(src, v)
+		}
 	}
-	switch arg[0] {
-	case '"', '\'', '`':
-		s, _ := readCodexString(arg, 0)
-		return s
-	case '{':
-		return jsObjectString(arg, "input", "patch")
-	}
-	if isIdentifier(arg) {
-		return resolveCodexConst(src, arg)
-	}
-	return ""
+	v, ok, exact := codexExprEval(arg, env, store)
+	return v, ok && exact
 }
 
-// resolveCodexConst finds `const|let|var <name> = "<string>"` in src and returns the string.
-func resolveCodexConst(src, name string) string {
-	if v := codexDeclValue(src, name); v >= 0 {
-		return readStringValue(src, v)
+// codexDeclExpr returns the initializer starting at v: up to the first `;`, unmatched close or
+// line end not followed by a `+` or `.` continuation, outside literals and brackets.
+func codexDeclExpr(src string, v int) string {
+	depth := 0
+	for i := v; i < len(src); {
+		if end, ok := skipCodexLiteral(src, i); ok {
+			i = end
+			continue
+		}
+		switch c := src[i]; {
+		case c == '(' || c == '[' || c == '{':
+			depth++
+		case c == ')' || c == ']' || c == '}':
+			if depth--; depth < 0 {
+				return src[v:i]
+			}
+		case c == ';' && depth == 0:
+			return src[v:i]
+		case c == '\n' && depth == 0:
+			if j := skipSpaceIdx(src, i); j == len(src) || src[j] != '+' && src[j] != '.' {
+				return src[v:i]
+			}
+		}
+		i++
 	}
-	return ""
+	return src[v:]
 }
 
 // codexDeclValue returns the index of the value in the first `const|let|var <name> = <value>`
@@ -556,37 +716,50 @@ func codexDeclValue(src, name string) int {
 }
 
 // readCodexString reads the string literal opened at i (src[i] is the quote) and returns its
-// unescaped content plus the index just past the close.
-func readCodexString(src string, i int) (string, int) {
+// unescaped content, the index just past the close and whether every escape was decoded.
+func readCodexString(src string, i int) (string, int, bool) {
 	q := src[i]
 	i++
 	var b strings.Builder
+	exact := true
 	for i < len(src) {
 		c := src[i]
 		if c == '\\' && i+1 < len(src) {
-			b.WriteByte(unescapeCodexByte(src[i+1]))
+			u, ex := unescapeCodexByte(src[i+1])
+			b.WriteString(u)
+			exact = exact && ex
 			i += 2
 			continue
 		}
 		if c == q {
-			return b.String(), i + 1
+			return b.String(), i + 1, exact
 		}
 		b.WriteByte(c)
 		i++
 	}
-	return b.String(), len(src)
+	return b.String(), len(src), exact
 }
 
-func unescapeCodexByte(c byte) byte {
+// unescapeCodexByte decodes the escape `\c`. A line continuation is empty; an escape with
+// digits (\u, \x, \0…) or a control letter (\b, \f, \v) is kept as its letter and reported
+// as not decoded.
+func unescapeCodexByte(c byte) (string, bool) {
 	switch c {
 	case 'n':
-		return '\n'
+		return "\n", true
 	case 't':
-		return '\t'
+		return "\t", true
 	case 'r':
-		return '\r'
+		return "\r", true
+	case '\n':
+		return "", true
+	case 'u', 'x', 'b', 'f', 'v':
+		return string(c), false
 	}
-	return c // \" \' \` \\ \/ and anything else → the literal char
+	if c >= '0' && c <= '9' {
+		return string(c), false
+	}
+	return string(c), true // \" \' \` \\ \/ \$ and other identity escapes
 }
 
 // skipCodexLiteral returns the index just past a string or regular expression literal opened at
