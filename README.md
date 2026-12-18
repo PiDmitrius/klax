@@ -38,6 +38,7 @@ Other outbound messenger API requests allow 10 seconds. Failed polls retry after
 - Persistent sessions with resume support
 - Per-session backend, model, thinking level, and sandbox mode
 - Group mode with a dedicated working directory per group chat
+- Optional web UI and session control API over HTTP
 - systemd user service management
 - Release update flow, plus local-source rebuilds via `source_dir`
 
@@ -121,6 +122,8 @@ Common fields:
 | `default_backend` | default backend for new sessions: `claude` or `codex` |
 | `source_dir` | local klax source tree used by `klax update` for local builds |
 | `users` | optional cross-platform identity mapping for shared DM sessions |
+| `ui_listen` | web UI and session API listen address, e.g. `127.0.0.1:8799`; empty disables them |
+| `ui_title` | product name shown in the web UI, `klax` by default |
 | `audit` | optional synchronous per-turn JSON audit hook |
 
 Runtime backend settings such as backend selection, model, thinking level, and sandbox mode are configured per session from chat via `/settings`.
@@ -130,6 +133,26 @@ Use the refresh icon beside **По умолчанию** in either the model or t
 Models use the exact IDs returned by the backend (`model` for Codex, `resolvedModel` for Claude). Selection commands use `/m_<id>` with each character outside `A-Za-z0-9` replaced by `_`; case is preserved and ambiguous commands are rejected. `/m_default` selects the backend default. `/model <id>` also accepts an ID outside the catalog for manual selection.
 
 Thinking options use the selected model’s supported effort values. `/t_default` delegates the choice to the backend. Switching models resets an unsupported effort to default. Before the first catalog refresh, only default options are available; existing overrides remain visible.
+
+### Web UI
+
+The web UI starts when `ui_listen` is set and at least one `users` entry has a
+`ui_token` or `ui_read_token`; it can be the only configured channel. Add the
+fields to `~/.config/klax/config.json` and run `klax restart`:
+
+```json
+{
+  "ui_listen": "127.0.0.1:8799",
+  "users": [
+    {"id": "alice", "tg_id": 123456789, "ui_token": "<random-token>"}
+  ]
+}
+```
+
+Open `http://127.0.0.1:8799/` and sign in with the token. A user's web UI and
+messenger DMs share sessions. The bearer token travels in cleartext, so keep
+`ui_listen` on loopback or serve it through a TLS proxy. Access roles are
+described in [Access roles and read markers](#access-roles-and-read-markers).
 
 ### Turn audit hook
 
