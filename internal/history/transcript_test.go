@@ -160,15 +160,21 @@ func TestCodexSilent(t *testing.T) {
 	for line, want := range map[string]bool{
 		lead + `"type":"response_item","payload":{"type":"custom_tool_call_output","id":"o","call_id":"c","output":[]}}`: true,
 		lead + `"type":"response_item","payload":{"type":"reasoning","encrypted_content":"x"}}`:                          true,
-		lead + `"type":"event_msg","payload":{"type":"item_completed",` + ids + `"item":{"type":"CommandExecution"}}}`:   true,
+		lead + `"type":"event_msg","payload":{"type":"item_completed",` + ids + `"item":{"type":"CommandExecution"}}}`:   false,
+		lead + `"type":"event_msg","payload":{"type":"item_completed",` + ids + `"item":{"type":"FileChange"}}}`:         false,
+		lead + `"type":"event_msg","payload":{"type":"item_completed",` + ids + `"item":{"type":"Reasoning"}}}`:          true,
 		lead + `"type":"event_msg","payload":{"type":"item_completed",` + ids + `"item":{"type":"UserMessage"}}}`:        false,
 		lead + `"type":"event_msg","payload":{"type":"item_completed",` + ids + `"item":{"type":"AgentMessage"}}}`:       false,
 		lead + `"type":"response_item","payload":{"type":"custom_tool_call","name":"exec"}}`:                             false,
 		lead + `"type":"event_msg","payload":{"type":"token_count"}}`:                                                    false,
 		`{"type":"response_item","payload":{"type":"reasoning"}}`:                                                        false,
 	} {
-		if got := codexSilent([]byte(line)); got != want {
+		if got := (&codexParser{}).codexSilent([]byte(line)); got != want {
 			t.Errorf("codexSilent(%s) = %v, want %v", line, got, want)
 		}
+	}
+	waiting := &codexParser{pending: []codexPendingExec{{callID: "c"}}}
+	if waiting.codexSilent([]byte(lead + `"type":"response_item","payload":{"type":"custom_tool_call_output","id":"o","call_id":"c","output":[]}}`)) {
+		t.Error("a tool output must be read while an exec wrapper waits for it")
 	}
 }

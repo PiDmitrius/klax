@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -511,6 +512,20 @@ type codexParser struct {
 	lastAssistant    int
 	lastWasCompacted bool
 	store            codexStore // the exec kernel's stored values
+	// A command or patch run by an exec wrapper writes a completion item. Rows already shown
+	// from wrapper sources consume their items through expect; any other item adds its own
+	// row. A wrapper whose source left something open waits in pending (see appendExec).
+	expect   map[string]int
+	pending  []codexPendingExec
+	turnOver bool // the turn has ended and the next has not started
+}
+
+type codexPendingExec struct {
+	callID  string
+	tools   []ToolCall
+	time    string
+	own     map[string]int // the wrapper's shown rows not yet completed
+	covered bool           // a completion item of this wrapper arrived
 }
 
 func (c *codexParser) publish() []Item {
@@ -541,6 +556,8 @@ func (c *codexParser) appendTool(tc ToolCall, ts string) {
 }
 
 func (c *codexParser) appendUser(message, ts string, rec rawRecord) {
+	c.endTurn()
+	c.turnOver = false
 	if t, marker := StripTurnMarker(message); t != "" {
 		c.append(Item{Role: "user", Text: t, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: promptcanon.Digest(message)})
 		c.lastAssistant = -1
@@ -555,18 +572,25 @@ func (c *codexParser) appendAgent(message, ts string) {
 }
 
 // codexSilent reports a record that never renders: tool output, reasoning, raw model messages
-// and completed items other than messages. They are most of a rollout's bytes, so they are
-// recognized by their leading keys and skip JSON decoding.
-func codexSilent(raw []byte) bool {
+// and completed items other than messages, commands and file changes. They are most of a
+// rollout's bytes, so they are recognized by their leading keys and skip JSON decoding. A tool
+// output matters only while an exec wrapper waits for it.
+func (c *codexParser) codexSilent(raw []byte) bool {
 	record, payload, item, ok := runner.CodexLead(raw)
 	if !ok {
 		return false
 	}
 	switch record + "/" + payload {
-	case "response_item/function_call_output", "response_item/custom_tool_call_output", "response_item/reasoning", "response_item/message":
+	case "response_item/custom_tool_call_output":
+		return len(c.pending) == 0
+	case "response_item/function_call_output", "response_item/reasoning", "response_item/message":
 		return true
 	case "event_msg/item_completed":
-		return item != "" && item != "UserMessage" && item != "AgentMessage"
+		switch item {
+		case "", "UserMessage", "AgentMessage", "CommandExecution", "FileChange":
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -574,7 +598,13 @@ func codexSilent(raw []byte) bool {
 func (c *codexParser) add(rec rawRecord) {
 	raw := rec.Raw
 	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || codexSilent(raw) {
+	if len(raw) == 0 || c.codexSilent(raw) {
+		return
+	}
+	if cmd, ts, ok := codexCommandLead(raw); ok {
+		if cmd != "" {
+			c.appendDone(codexCommandKey(cmd), toolCall("Exec", jsonObject("command", cmd)), ts)
+		}
 		return
 	}
 	var entry struct {
@@ -593,6 +623,7 @@ func (c *codexParser) add(rec rawRecord) {
 		Type      string          `json:"type"`
 		Message   string          `json:"message"`
 		Name      string          `json:"name"`
+		CallID    string          `json:"call_id"`
 		Namespace string          `json:"namespace"`
 		Arguments json.RawMessage `json:"arguments"`
 		Input     json.RawMessage `json:"input"`
@@ -608,7 +639,9 @@ func (c *codexParser) add(rec rawRecord) {
 	_ = json.Unmarshal(entry.Payload, &p)
 	ts := normalizeTime(entry.Timestamp)
 	switch {
-	case entry.Type == "event_msg" && p.Type == "task_complete":
+	case entry.Type == "event_msg" && (p.Type == "task_complete" || p.Type == "turn_aborted"):
+		c.endTurn()
+		c.turnOver = true
 		if message := runner.ParseCodexTerminalError(raw); message != "" {
 			c.append(Item{Role: "system", Kind: "error", Text: message, Time: ts})
 			c.lastAssistant = -1
@@ -629,6 +662,14 @@ func (c *codexParser) add(rec rawRecord) {
 			c.appendUser(p.Item.text(), ts, rec)
 		case "AgentMessage":
 			c.appendAgent(p.Item.text(), ts)
+		case "CommandExecution":
+			if cmd := p.Item.commandText(); cmd != "" {
+				c.appendDone(codexCommandKey(cmd), toolCall("Exec", jsonObject("command", cmd)), ts)
+			}
+		case "FileChange":
+			if tool, ok := p.Item.changeTool(); ok {
+				c.appendDone(codexPatchKey, tool, ts)
+			}
 		}
 	case entry.Type == "event_msg" && p.Type == "context_compacted":
 		if !c.lastWasCompacted {
@@ -648,7 +689,9 @@ func (c *codexParser) add(rec rawRecord) {
 	case entry.Type == "item.completed" && entry.Item != nil && entry.Item.Type == "web_search" && entry.Item.Query != "":
 		c.appendAssistant(Item{Role: "assistant", Tools: []ToolCall{toolCall("WebSearch", jsonObject("query", entry.Item.Query))}, Time: ts})
 	case entry.Type == "response_item" && p.Type == "custom_tool_call" && p.Name == "exec":
-		c.appendExec(rawJSONArgument(p.Input), ts)
+		c.appendExec(p.CallID, rawJSONArgument(p.Input), ts)
+	case entry.Type == "response_item" && p.Type == "custom_tool_call_output":
+		c.execOutput(p.CallID)
 	case entry.Type == "response_item" && (p.Type == "function_call" || p.Type == "custom_tool_call"):
 		if p.Name != "" {
 			args := rawJSONArgument(p.Arguments)
@@ -656,6 +699,16 @@ func (c *codexParser) add(rec rawRecord) {
 				args = rawJSONArgument(p.Input) // custom_tool_call carries "input" instead of "arguments"
 			}
 			c.appendTool(codexResponseToolCall(p.Namespace, p.Name, args), ts)
+			switch p.Name {
+			case "exec_command":
+				if cmd := jsonStringField(args, "cmd", "command"); cmd != "" {
+					c.expectDone(codexCommandKey(cmd))
+				}
+			case "apply_patch":
+				if len(patchPaths(args)) > 0 {
+					c.expectDone(codexPatchKey)
+				}
+			}
 		}
 	case entry.Type == "response_item" && p.Type == "web_search_call":
 		if tool, ok := codexWebSearchTool(p.Action); ok {
@@ -668,20 +721,59 @@ func (c *codexParser) add(rec rawRecord) {
 	}
 }
 
+var codexTimestampRe = regexp.MustCompile(`^\{"timestamp":"([^"]*)"`)
+
+// codexCommandLead reads a completed command item in Codex's fixed key order, where `command`
+// precedes the output: only the timestamp and the command array are decoded. ok is false for any
+// other record, which the caller decodes whole.
+func codexCommandLead(raw []byte) (cmd, ts string, ok bool) {
+	if record, payload, item, lead := runner.CodexLead(raw); !lead || record != "event_msg" || payload != "item_completed" || item != "CommandExecution" {
+		return "", "", false
+	}
+	m := codexTimestampRe.FindSubmatch(raw)
+	i := bytes.Index(raw, []byte(`"command":`))
+	if m == nil || i < 0 {
+		return "", "", false
+	}
+	var it codexEventItem
+	if json.NewDecoder(bytes.NewReader(raw[i+len(`"command":`):])).Decode(&it.Command) != nil {
+		return "", "", false
+	}
+	return it.commandText(), normalizeTime(string(m[1])), true
+}
+
 // codexEventItem is a completed item: a message, whose content parts all carry the text
-// under the same field regardless of part kind, or a command execution.
+// under the same field regardless of part kind, a command execution or a file change.
 type codexEventItem struct {
 	Type    string `json:"type"`
 	Content []struct {
 		Text string `json:"text"`
 	} `json:"content"`
-	Command  json.RawMessage `json:"command"`
-	Status   string          `json:"status"`
-	ExitCode *int            `json:"exit_code"`
-	Duration *struct {
-		Secs  int64 `json:"secs"`
-		Nanos int64 `json:"nanos"`
-	} `json:"duration"`
+	Command []string `json:"command"`
+	Changes map[string]struct {
+		Type string `json:"type"`
+	} `json:"changes"`
+}
+
+// commandText returns the command as given to exec_command: the script of `<shell> -lc <script>`.
+func (it *codexEventItem) commandText() string {
+	if n := len(it.Command); n == 3 && (it.Command[1] == "-lc" || it.Command[1] == "-c") {
+		return it.Command[2]
+	}
+	return strings.Join(it.Command, " ")
+}
+
+// changeTool labels a file change as apply_patch does: Write for one added file, else Edit.
+func (it *codexEventItem) changeTool() (ToolCall, bool) {
+	paths := slices.Sorted(maps.Keys(it.Changes))
+	if len(paths) == 0 {
+		return ToolCall{}, false
+	}
+	name := "Edit"
+	if len(paths) == 1 && it.Changes[paths[0]].Type == "add" {
+		name = "Write"
+	}
+	return toolCall(name, jsonObject("file_path", strings.Join(paths, ", "))), true
 }
 
 func (it *codexEventItem) text() string {
