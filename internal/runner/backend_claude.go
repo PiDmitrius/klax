@@ -397,7 +397,7 @@ func FindBinary(name string) string {
 	case "claude":
 		homePaths = []string{".local/bin/claude"}
 	case "codex":
-		homePaths = []string{".npm-global/bin/codex"}
+		homePaths = []string{".local/bin/codex", ".npm-global/bin/codex"}
 	}
 	if p, err := exec.LookPath(name); err == nil {
 		return p
