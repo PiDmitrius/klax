@@ -515,17 +515,30 @@ type codexParser struct {
 	// A command or patch run by an exec wrapper writes a completion item. Rows already shown
 	// from wrapper sources consume their items through expect; any other item adds its own
 	// row. A wrapper whose source left something open waits in pending (see appendExec).
-	expect   map[string]int
-	pending  []codexPendingExec
-	turnOver bool // the turn has ended and the next has not started
+	expect      map[string]int
+	pending     []codexPendingExec
+	turnOver    bool // the turn has ended and the next has not started
+	completions bool // the rollout carries completion items
 }
 
 type codexPendingExec struct {
-	callID  string
-	tools   []ToolCall
-	time    string
-	own     map[string]int // the wrapper's shown rows not yet completed
-	covered bool           // a completion item of this wrapper arrived
+	callID string         // "" once the output came
+	rows   []codexOpenRow // shown unless completion items stand for them
+	time   string
+	own    map[string]int // the wrapper's shown rows not yet completed
+	done   bool           // the script ended; rows are open commands waiting for their items
+}
+
+// codexOpenRow is a decoded row waiting for completion items: an open command, an open patch or
+// the row standing for the wrapper's unknown work. key is set when its command is exact.
+type codexOpenRow struct {
+	tool  ToolCall
+	key   string
+	proc  bool // a command, whose process may outlive the script
+	patch bool
+	maybe bool // in a branch that may not run
+	// contested: an own row an item of another wrapper's command may have stood for
+	contested bool
 }
 
 func (c *codexParser) publish() []Item {
@@ -627,6 +640,7 @@ func (c *codexParser) add(rec rawRecord) {
 		Namespace string          `json:"namespace"`
 		Arguments json.RawMessage `json:"arguments"`
 		Input     json.RawMessage `json:"input"`
+		Output    json.RawMessage `json:"output"`
 		Action    json.RawMessage `json:"action"`
 		Item      *codexEventItem `json:"item"`
 		Info      *struct {
@@ -659,6 +673,7 @@ func (c *codexParser) add(rec rawRecord) {
 		// timeline through the response_item tool records.
 		switch p.Item.Type {
 		case "UserMessage":
+			c.completions = true // a rollout with completed items carries them for commands too
 			c.appendUser(p.Item.text(), ts, rec)
 		case "AgentMessage":
 			c.appendAgent(p.Item.text(), ts)
@@ -691,7 +706,7 @@ func (c *codexParser) add(rec rawRecord) {
 	case entry.Type == "response_item" && p.Type == "custom_tool_call" && p.Name == "exec":
 		c.appendExec(p.CallID, rawJSONArgument(p.Input), ts)
 	case entry.Type == "response_item" && p.Type == "custom_tool_call_output":
-		c.execOutput(p.CallID)
+		c.execOutput(p.CallID, codexScriptRunning(p.Output))
 	case entry.Type == "response_item" && (p.Type == "function_call" || p.Type == "custom_tool_call"):
 		if p.Name != "" {
 			args := rawJSONArgument(p.Arguments)
@@ -719,6 +734,17 @@ func (c *codexParser) add(rec rawRecord) {
 			c.appendAssistant(Item{Role: "assistant", Tools: []ToolCall{{Name: "ToolSearch", Label: "🔎 Tool search: " + query}}, Time: ts})
 		}
 	}
+}
+
+// codexScriptRunning reports an exec wrapper's output that says its script still runs.
+func codexScriptRunning(raw json.RawMessage) bool {
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil && len(parts) > 0 {
+		return strings.HasPrefix(parts[0].Text, "Script running")
+	}
+	return strings.HasPrefix(rawJSONArgument(raw), "Script running")
 }
 
 var codexTimestampRe = regexp.MustCompile(`^\{"timestamp":"([^"]*)"`)
@@ -852,6 +878,15 @@ func codexWriteStdinTool(chars string) ToolCall {
 	return toolCall("Exec", jsonObject("command", "ввод: "+chars))
 }
 
+// codexImageGenTool labels an image generation, or an edit of referenced or earlier images,
+// without its prompt or paths.
+func codexImageGenTool(edit bool) ToolCall {
+	if edit {
+		return ToolCall{Name: "ImageGen", Label: "🎨 Image edit"}
+	}
+	return ToolCall{Name: "ImageGen", Label: "🎨 Image gen"}
+}
+
 func codexResponseToolCall(namespace, name, input string) ToolCall {
 	switch name {
 	case "exec_command":
@@ -869,6 +904,7 @@ func codexResponseToolCall(namespace, name, input string) ToolCall {
 		if path := jsonStringField(input, "path"); path != "" {
 			return ToolCall{Name: "ViewImage", Label: "🖼️ Image: " + path}
 		}
+		return ToolCall{Name: "ViewImage", Label: "🖼️ Image"}
 	case "apply_patch":
 		if paths := patchPaths(input); len(paths) > 0 {
 			name := "Edit"
@@ -883,6 +919,15 @@ func codexResponseToolCall(namespace, name, input string) ToolCall {
 		}
 	case "web__run", "web_search", "web_fetch":
 		return ToolCall{Name: "Web", Label: "🌐 Web"}
+	case "clock__curr_time":
+		return ToolCall{Name: "Time", Label: "🕒 Time"}
+	case "image_gen__imagegen":
+		var inp struct {
+			Refs []string `json:"referenced_image_paths"`
+			Last float64  `json:"num_last_images_to_include"`
+		}
+		json.Unmarshal([]byte(input), &inp)
+		return codexImageGenTool(len(inp.Refs) > 0 || inp.Last > 0)
 	}
 	if namespace != "" {
 		if server, ok := codexMCPNamespace(namespace); ok {

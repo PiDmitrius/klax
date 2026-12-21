@@ -191,7 +191,8 @@ func TestDecodeCodexExecBatch(t *testing.T) {
 		{"interpolating template", "await Promise.all(files.map(f => tools.exec_command({cmd: `cat ${f}`})))", "cat ${f}"},
 		{"array of calls mapped to outputs", `text([await tools.exec_command({cmd:"pwd"}), await tools.exec_command({cmd:"ls"})].map(r => r.output))`, "pwd|ls"},
 		{"regex with a quote", `const q=s=>"'"+s.replace(/'/g,"'\\''")+"'"; text(await tools.exec_command({cmd:"cat "+q("a b")}));`, `cat ${q("a b")}`},
-		{"array of ids", "await Promise.all([31,65].map(id => tools.exec_command({cmd:`gh run watch ${id}`})))", "gh run watch ${id}|gh run watch ${id}"},
+		{"array of ids", "await Promise.all([31,65].map(id => tools.exec_command({cmd:`gh run watch ${id}`})))", "gh run watch 31|gh run watch 65"},
+		{"arithmetic of numbers stays open", "await tools.exec_command({cmd:'sleep '+(1+2)}); await tools.exec_command({cmd:1+2+'s'}); await Promise.all([1.50,07].map(n => tools.exec_command({cmd:`x ${n}`})))", "sleep ${(1+2)}|1${2}s|x ${n}|x ${n}"},
 		{"division is not a regex", `const n = a / 2; await tools.exec_command({cmd:"x/y"})`, "x/y"},
 		{"escaped interpolation", "await tools.exec_command({cmd:`echo \\${x} \\`q\\``})", "echo ${x} `q`"},
 	} {
@@ -260,6 +261,11 @@ func execUser(ms int, text string) string {
 	return `{"timestamp":"` + execStamp(ms) + `","type":"event_msg","payload":{"type":"user_message","message":` + jsonString(text) + `}}`
 }
 
+// execUserItem is a turn's start in a rollout that carries completed items.
+func execUserItem(ms int, text string) string {
+	return `{"timestamp":"` + execStamp(ms) + `","type":"event_msg","payload":{"type":"item_completed","thread_id":"t","turn_id":"u","item":{"type":"UserMessage","id":"m","content":[{"type":"text","text":` + jsonString(text) + `}]}}}`
+}
+
 func execCall(ms int, id, src string) string {
 	return `{"timestamp":"` + execStamp(ms) + `","type":"response_item","payload":{"type":"custom_tool_call","status":"completed","call_id":"` + id + `","name":"exec","input":` + jsonString(src) + `}}`
 }
@@ -293,7 +299,7 @@ var batchLines = []string{
 func TestCodexExecRowsAreFinal(t *testing.T) {
 	got := checkFinalRows(t, batchLines)
 	if len(got) != 4 || !reflect.DeepEqual(execCommands(t, got[1].Tools), []string{"pwd", "false"}) ||
-		got[2].Tools[0].Label != "🔧 exec" || !reflect.DeepEqual(execCommands(t, got[3].Tools), []string{"ls"}) {
+		got[2].Tools[0].Label != "🧮 JS · store" || !reflect.DeepEqual(execCommands(t, got[3].Tools), []string{"ls"}) {
 		t.Fatalf("items = %+v", got)
 	}
 }
@@ -354,7 +360,8 @@ func cloneItems(items []Item) []Item {
 
 func decodedTools(src string, store codexStore) []ToolCall {
 	var out []ToolCall
-	for _, a := range decodeCodexExecTools(src, store) {
+	acts, _, _ := decodeCodexExecTools(src, store)
+	for _, a := range acts {
 		out = append(out, a.tool)
 	}
 	return out
@@ -367,6 +374,14 @@ func execFileChange(ms int, changes map[string]string) string {
 	}
 	b, _ := json.Marshal(m)
 	return fmt.Sprintf(`{"timestamp":"%s","type":"event_msg","payload":{"type":"item_completed","thread_id":"t","turn_id":"u","item":{"type":"FileChange","id":"exec-%d","changes":%s,"status":"completed"}}}`, execStamp(ms), ms, b)
+}
+
+func execRunning(ms int, id string) string {
+	return `{"timestamp":"` + execStamp(ms) + `","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"` + id + `","output":[{"type":"input_text","text":"Script running with cell ID 3\nWall time 10.0 seconds\nOutput:"}]}}`
+}
+
+func execWait(ms int) string {
+	return `{"timestamp":"` + execStamp(ms) + `","type":"response_item","payload":{"type":"function_call","name":"wait","arguments":"{\"cell_id\":\"3\",\"yield_time_ms\":30000}","call_id":"w` + fmt.Sprint(ms) + `"}}`
 }
 
 func execTaskComplete(ms int) string {
@@ -388,9 +403,9 @@ const execPatch = "*** Begin Patch\n*** Update File: a.go\n@@\n-x\n+y\n*** Updat
 
 // Rows of a turn whose wrappers batch commands through a stored helper: exactly decoded commands
 // show at once in launch order and their completion items add nothing; commands and patches
-// the source does not state show from their completion items; a wrapper that left something
-// open and got no completion item shows its decoded rows, or 🔧 exec, at its output or at the
-// end of the turn.
+// the source does not state show from their completion items; a wrapper that left a command
+// open and got no completion item shows its decoded rows at the end of the turn, as the command
+// may outlive the wrapper's script.
 func TestCodexExecCompletionRows(t *testing.T) {
 	helper := "store('h',`async(...cmds)=>{const rs=await Promise.allSettled(cmds.map(cmd=>tools.exec_command({cmd,workdir:'/w',yield_time_ms:30000})));for(const r of rs)text(r.status==='fulfilled'?r.value.output:String(r.reason))}`)"
 	lines := []string{
@@ -415,7 +430,8 @@ func TestCodexExecCompletionRows(t *testing.T) {
 		execCall(400, "c4", "await tools.apply_patch(mk())"),
 		execFileChange(410, map[string]string{"/w/new.md": "add"}),
 		execOutput(420, "c4"),
-		// No completion items: the decoded row with its ${}, then a wrapper with no tools call.
+		// No completion items: the decoded row with its ${} at the end of the turn, then a wrapper
+		// with no tools call.
 		execCall(500, "c5", "await tools.exec_command({cmd:`cat ${f}`})"),
 		execOutput(510, "c5"),
 		execCall(600, "c6", "text(load('h').length)"),
@@ -435,11 +451,11 @@ func TestCodexExecCompletionRows(t *testing.T) {
 		"⚙️ Exec: `sed -n 1,20p b.go`", "⚙️ Exec: `sed -n 1,20p a.go`",
 		"✏️ Edit: a.go, b.go", "⚙️ Exec: `go test ./internal/x`",
 		"📝 Write: /w/new.md",
-		"⚙️ Exec: `cat ${f}`",
-		"🔧 exec",
+		"🧮 JS · load",
 		"⚙️ Exec: `make`",
 		"⏳ Wait",
 		"🔧 exec",
+		"⚙️ Exec: `cat ${f}`",
 	}
 	items := checkFinalRows(t, lines)
 	if got := toolLabels(items); !reflect.DeepEqual(got, want) {
@@ -536,6 +552,260 @@ func TestCodexExecCompletionCases(t *testing.T) {
 			execUser(400, "next"),
 			execDone(410, "date", 0),
 		}, []string{"🔧 exec", "⚙️ Exec: `date`"}},
+		{"memory work of the exec kernel is labelled by its calls, a nested tool by itself", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `text(load("doc").split("\n").filter(l=>l.startsWith("#")))`),
+			execOutput(110, "a"),
+			execCall(200, "b", `store("part", load("doc").slice(1))`),
+			execOutput(210, "b"),
+			execCall(300, "c", `let t=eval(load("fmt")); store("out", t(load("part")))`),
+			execOutput(310, "c"),
+			execCall(400, "d", `text(load("out").length); text((await tools.clock__curr_time({})).current_time)`),
+			execOutput(410, "d"),
+			execCall(500, "e", `let info=await eval(load("m"))("git status -sb")`),
+			execDone(510, "git status -sb", 0),
+			execOutput(520, "e"),
+		}, []string{"🧮 JS · load", "🧮 JS · store", "🔧 exec", "🕒 Time", "⚙️ Exec: `git status -sb`"}},
+		{"calls named in literals or as properties are not the kernel's, unknown tools stay", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `text("store(x) via tools.exec_command({cmd:'rm -rf /'})")`),
+			execOutput(110, "a"),
+			execCall(200, "b", `text(doc.load("x")); text(cache .store(1))`),
+			execOutput(210, "b"),
+			execCall(300, "c", `store("k", 1); text(await tools.frobnicate({}))`),
+			execOutput(310, "c"),
+			execCall(400, "d", `text(load("k")); await eval(load("run"))()`),
+			execOutput(410, "d"),
+		}, []string{"🔧 exec", "🔧 exec", "🔧 frobnicate", "🔧 exec"}},
+		{"a memory wrapper waiting for its output is replaced by its late command item", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `store("r", await eval(load("m"))("make"))`),
+			execOutput(110, "a"),
+			execDone(120, "make", 0),
+			execCall(200, "b", `text("tools.")`),
+			execDone(210, "date", 0),
+			execOutput(220, "b"),
+			execCall(300, "c", `store("s", "tools.exec_command")`),
+			execTaskComplete(310),
+		}, []string{"🔧 exec", "⚙️ Exec: `make`", "⚙️ Exec: `date`", "🧮 JS · store"}},
+		{"the kernel's memory ends with the turn: a helper of an earlier turn is unknown, a real repeat stays", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "store(\"b\",`async cmds=>{for(const r of await Promise.allSettled(cmds.map(cmd=>tools.exec_command({cmd}))))text(r)}`)"),
+			execOutput(110, "a"),
+			execTaskComplete(200),
+			`{"timestamp":"` + execStamp(250) + `","type":"event_msg","payload":{"type":"task_started","turn_id":"v"}}`,
+			execUser(300, "next"),
+			execCall(400, "b", `await eval(load("b"))(["pwd","date","ls"])`),
+			`{"timestamp":"` + execStamp(410) + `","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"b","output":[{"type":"input_text","text":"Script failed\nTypeError: eval(...) is not a function"}]}}`,
+			execCall(500, "c", "store(\"b\",`async cmds=>{for(const r of await Promise.allSettled(cmds.map(cmd=>tools.exec_command({cmd}))))text(r)}`);await eval(load(\"b\"))([\"pwd\",\"date\",\"ls\"])"),
+			execDone(510, "date", 0),
+			execDone(520, "pwd", 0),
+			execDone(530, "ls", 0),
+			execOutput(540, "c"),
+			execCall(600, "d", `await eval(load("b"))(["pwd"])`),
+			execDone(610, "pwd", 0),
+			execOutput(620, "d"),
+		}, []string{"🧮 JS · store", "🔧 exec", "⚙️ Exec: `pwd`", "⚙️ Exec: `date`", "⚙️ Exec: `ls`", "⚙️ Exec: `pwd`"}},
+		{"images viewed over an array show one row each, an unknown path without a name", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "for (const name of ['image','image-2']) image((await tools.view_image({path:`/tmp/demo/${name}.png`})).image_url)"),
+			execOutput(110, "a"),
+			execCall(200, "b", "store(\"show\",`async (d,ns)=>{for(const n of ns)image(await tools.view_image({path:'/tmp/'+d+'/'+n+'.png'}))}`);await eval(load('show'))('demo',[16,32,64])"),
+			execOutput(210, "b"),
+			execCall(300, "c", `text(await tools.exec_command({cmd:"ls"})); for (const f of ["a","b"]) image(await tools.view_image({path:d+'/icon-'+f+'.png'}))`),
+			execDone(310, "ls", 0),
+			execOutput(320, "c"),
+			execCall(400, "d", `let ps=(await tools.exec_command({cmd:"ls *.png"})).output.split("\n");for(let path of ps){let im=await tools.view_image({path});image(im.image_url)}`),
+			execDone(410, "ls *.png", 0),
+			execOutput(420, "d"),
+			execCall(500, "e", `await Promise.all(rr.map(p=>tools.view_image({path:p})))`),
+			execOutput(510, "e"),
+		}, []string{
+			"🖼️ Image: /tmp/demo/image.png", "🖼️ Image: /tmp/demo/image-2.png",
+			"🖼️ Image: /tmp/demo/16.png", "🖼️ Image: /tmp/demo/32.png", "🖼️ Image: /tmp/demo/64.png",
+			"⚙️ Exec: `ls`", "🖼️ Image", "🖼️ Image",
+			"⚙️ Exec: `ls *.png`", "🖼️ Images",
+			"🖼️ Images",
+		}},
+		{"image generation and editing show no prompt or paths", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `const r = await tools.image_gen__imagegen({prompt:"a cat"})`),
+			execOutput(110, "a"),
+			execCall(200, "b", `const r=await tools.image_gen__imagegen({referenced_image_paths:["/tmp/a.png"],prompt:"edit"})`),
+			execOutput(210, "b"),
+			execCall(300, "c", `await tools.image_gen__imagegen({referenced_image_paths:refs,prompt:"edit"})`),
+			execOutput(310, "c"),
+		}, []string{"🎨 Image gen", "🎨 Image edit", "🎨 Image"}},
+		{"a command outliving its script shows once, from its completion item, after the polls", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "store(\"sh\",`async(cmd,args={})=>{const r=await tools.exec_command({cmd:\"set -eu; \"+cmd,yield_time_ms:30000,...args});text(r)}`);store(\"collect\",[\"make a\",\"make b\"].join(\" && \"))"),
+			execOutput(110, "a"),
+			execCall(200, "b", `await eval(load("sh"))(load("collect"))`),
+			execOutput(210, "b"),
+			execCall(300, "c", `text(await tools.write_stdin({session_id:5,chars:""}))`),
+			execRunning(310, "c"),
+			execDone(320, "set -eu; make a && make b", 0),
+			execWait(330),
+			execCall(400, "d", "store(\"run\",`async cmd=>text(await tools.exec_command({cmd,yield_time_ms:1000}))`);await eval(load(\"run\"))(load(\"collect\"))"),
+			execOutput(410, "d"),
+			execCall(500, "e", `await eval(load("run"))(load("collect"))`),
+			execOutput(510, "e"),
+			execDone(520, `echo "${HOME}"`, 0),
+			execDone(530, `echo "${HOME}"`, 0),
+			execCall(600, "f", `await eval(load("run"))(load("collect"))`),
+			execOutput(610, "f"),
+			execTaskComplete(700),
+		}, []string{
+			"🧮 JS · store", "⏳ Wait", "⚙️ Exec: `set -eu; make a && make b`", "⏳ Wait",
+			"⚙️ Exec: `echo \"${HOME}\"`", "⚙️ Exec: `echo \"${HOME}\"`",
+			"⚙️ Exec: `${cmd}`",
+		}},
+		{"a script running on waits for its items; a poll that may not run is no row", []string{
+			execUser(0, "go"),
+			execCall(100, "a", "store(\"s\",`async s=>{let r=await tools.exec_command({cmd:\"echo \"+s,yield_time_ms:30000});while(r.session_id)r=await tools.write_stdin({session_id:r.session_id,chars:\"\"});return r.output}`);text(await eval(load(\"s\"))(\"hi\"))"),
+			execDone(110, "echo hi", 0),
+			execOutput(120, "a"),
+			execCall(200, "b", `if (r.session_id) { await tools.write_stdin({session_id:1,chars:""}) } else await tools.write_stdin({session_id:1,chars:""}); await tools.write_stdin({session_id:1,chars:""})`),
+			execOutput(210, "b"),
+			execCall(300, "c", `await eval(load("x"))()`),
+			execRunning(310, "c"),
+			execWait(320),
+			execDone(330, "sleep 5", 0),
+		}, []string{"⚙️ Exec: `echo hi`", "⏳ Wait", "⏳ Wait", "⚙️ Exec: `sleep 5`"}},
+		{"long commands of several scripts each show once, whatever order they complete in", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `await tools.exec_command({cmd:a+" build",yield_time_ms:1000})`),
+			execOutput(110, "a"),
+			execCall(200, "b", `await tools.exec_command({cmd:b+" test",yield_time_ms:1000})`),
+			execOutput(210, "b"),
+			execDone(300, "make test", 0),
+			execDone(310, "make build", 0),
+			execCall(400, "c", `await tools.exec_command({cmd:c+" lint",yield_time_ms:1000})`),
+			execOutput(410, "c"),
+			execCall(500, "d", `await tools.exec_command({cmd:d+" vet",yield_time_ms:1000})`),
+			execOutput(510, "d"),
+			execDone(600, "go vet", 0),
+			execTaskComplete(700),
+		}, []string{"⚙️ Exec: `make test`", "⚙️ Exec: `make build`", "⚙️ Exec: `go vet`", "⚙️ Exec: `${d} vet`"}},
+		{"a command in a branch that did not run is no row", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `if (f) await tools.exec_command({cmd:'rm x'}); else await tools.exec_command({cmd:'touch x'})`),
+			execDone(110, "touch x", 0),
+			execOutput(120, "a"),
+			execCall(200, "b", `if (f) await tools.exec_command({cmd:'rm y',yield_time_ms:1000}); else await tools.exec_command({cmd:'sleep 9',yield_time_ms:1000})`),
+			execOutput(210, "b"),
+			execDone(300, "sleep 9", 0),
+			execCall(400, "c", `await tools.exec_command({cmd:'ls'}); while (again()) await tools.exec_command({cmd:'rm z'})`),
+			execDone(410, "ls", 0),
+			execOutput(420, "c"),
+			execTaskComplete(500),
+		}, []string{"⚙️ Exec: `touch x`", "⚙️ Exec: `sleep 9`", "⚙️ Exec: `ls`"}},
+		{"without completion items in the rollout a branch's command shows as decoded", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `if (f) await tools.exec_command({cmd:'rm x'})`),
+			execOutput(110, "a"),
+			execTaskComplete(200),
+		}, []string{"⚙️ Exec: `rm x`"}},
+		{"an item takes one waiting row: other scripts' commands and unknown work stay", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `await tools.exec_command({cmd,yield_time_ms:1})`),
+			execOutput(110, "a"),
+			execCall(200, "b", `await tools.exec_command({cmd,yield_time_ms:1}); await eval(load("missing"))(); await tools.apply_patch(mk())`),
+			execDone(210, "make a", 0),
+			execFileChange(220, map[string]string{"/w/b.go": "update"}),
+			execOutput(230, "b"),
+			execTaskComplete(300),
+		}, []string{"⚙️ Exec: `make a`", "✏️ Edit: /w/b.go", "🔧 exec", "⚙️ Exec: `${cmd}`"}},
+		{"a command that surely ran takes an item before one in a branch", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `const cmd="sleep 5"; await tools.exec_command({cmd,yield_time_ms:1})`),
+			execOutput(110, "a"),
+			execCall(200, "b", `if (f) await tools.exec_command({cmd:"sleep 5"})`),
+			execOutput(210, "b"),
+			execDone(300, "sleep 5", 0),
+			execTaskComplete(400),
+		}, []string{"⚙️ Exec: `sleep 5`"}},
+		{"branches: else if heads, patches and stores in them, do…while", []string{
+			execUserItem(0, "go"),
+			execCall(100, "a", `if (ok) text(1); else if (await tools.exec_command({cmd:"ls"})) text(2)`),
+			execOutput(110, "a"),
+			execCall(200, "b", "if (f) await tools.apply_patch("+jsonString(execPatch)+")"),
+			execOutput(210, "b"),
+			execCall(300, "c", "await tools.apply_patch(mk())"),
+			execFileChange(310, map[string]string{"/w/c.go": "update"}),
+			execOutput(320, "c"),
+			execCall(400, "d", `store("x","pwd"); if (f) store("x","ls"); cache.store("y","rm"); await tools.exec_command({cmd:load("x")})`),
+			execDone(410, "pwd", 0),
+			execOutput(420, "d"),
+			execCall(500, "e", "do { r = await tools.write_stdin({session_id:1,chars:\"\"}) } while (r.session_id)\nawait tools.write_stdin({session_id:2,chars:\"\"})"),
+			execOutput(510, "e"),
+			execTaskComplete(600),
+		}, []string{"✏️ Edit: /w/c.go", "⚙️ Exec: `pwd`", "⏳ Wait", "⏳ Wait"}},
+		{"decoding: a changed array, evaluated code called later, a line after await, spread, numbers", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `let ps = ['/tmp/a.png']; ps.push('/tmp/b.png'); for (const p of ps) image(await tools.view_image({path:p}))`),
+			execOutput(110, "a"),
+			execCall(200, "b", "store(\"v\",`async p=>image(await tools.view_image({path:p}))`); const f=eval(load(\"v\")); await f(\"/tmp/a.png\")"),
+			execOutput(210, "b"),
+			execCall(300, "c", "for (const n of [1,2]) await\n  tools.view_image({path:\"/a\"+n})"),
+			execOutput(310, "c"),
+			execCall(400, "d", `text([...load("xs")].length)`),
+			execOutput(410, "d"),
+			execCall(500, "e", `await tools.exec_command({cmd:"echo "+0.0000001})`),
+			execDone(510, "echo 1e-7", 0),
+			execOutput(520, "e"),
+			execCall(600, "f", `await tools.image_gen__imagegen({num_last_images_to_include:1,prompt:"x"})`),
+			execOutput(610, "f"),
+		}, []string{"🖼️ Images", "🔧 exec", "🖼️ Image: /a1", "🖼️ Image: /a2", "🧮 JS · load", "⚙️ Exec: `echo 1e-7`", "🎨 Image edit"}},
+		{"an item an ended script's command may stand for leaves a running wrapper's own row waiting", []string{
+			execUser(0, "go"),
+			execCall(100, "a", `const cmd="sleep 5"; await tools.exec_command({cmd,yield_time_ms:1})`),
+			execOutput(110, "a"),
+			execCall(200, "b", "store(\"run\",`async cmd=>tools.exec_command({cmd})`); const run=eval(load(\"run\")); await run(\"pwd\")"),
+			execDone(210, "pwd", 0),
+			execOutput(220, "b"),
+			execDone(300, "sleep 5", 0),
+			execCall(400, "c", `await tools.exec_command({cmd,yield_time_ms:1})`),
+			execOutput(410, "c"),
+			execCall(500, "d", "const run=eval(load(\"run\")); await run(\"ls\")"),
+			execDone(510, "make", 0),
+			execOutput(520, "d"),
+			execTaskComplete(600),
+		}, []string{"⚙️ Exec: `pwd`", "⚙️ Exec: `sleep 5`", "⚙️ Exec: `make`", "🔧 exec"}},
+		{"a file change takes the patch that surely ran; nested evaluated code stays visible", []string{
+			execUserItem(0, "go"),
+			execCall(100, "a", "if (f) await tools.apply_patch("+jsonString(execPatch)+");\nconst p = "+jsonString("*** Begin Patch\n*** Add File: /w/a\n+x\n*** End Patch")+".trim();\nawait tools.apply_patch(p)"),
+			execFileChange(110, map[string]string{"/w/a": "add"}),
+			execOutput(120, "a"),
+			execCall(200, "b", "store(\"h\",\"async()=>{await tools.clock__curr_time({});await eval(load('missing'))()}\"); await eval(load(\"h\"))()"),
+			`{"timestamp":"` + execStamp(210) + `","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"b","output":[{"type":"input_text","text":"Script failed"}]}}`,
+		}, []string{"📝 Write: /w/a", "🕒 Time", "🔧 exec"}},
+		{"reading an array keeps it expanded; else if bodies and statements ending in ++ are bounded", []string{
+			execUserItem(0, "go"),
+			execCall(100, "a", `const ps=["/a","/b"]; text(ps.length, ps[0], ps[0] <= "z"); for(const path of ps) await tools.view_image({path})`),
+			execOutput(110, "a"),
+			execCall(200, "b", "if (a) {\n  text(1)\n} else if (b)\n  await tools.exec_command({cmd:'rm x'})\nawait tools.exec_command({cmd:'ls'})"),
+			execDone(210, "ls", 0),
+			execOutput(220, "b"),
+			execCall(300, "c", "if (r.session_id) n++\nawait tools.write_stdin({session_id:2,chars:\"\"})"),
+			execOutput(310, "c"),
+			execTaskComplete(400),
+		}, []string{"🖼️ Image: /a", "🖼️ Image: /b", "⚙️ Exec: `ls`", "⏳ Wait"}},
+		{"a branch command with its text takes its item before another wrapper's waiting own row", []string{
+			execUserItem(0, "go"),
+			execCall(100, "a", `const cmd="sleep 5"; await tools.exec_command({cmd,yield_time_ms:1})`),
+			execOutput(110, "a"),
+			execCall(200, "b", `await eval(load("missing"))()`),
+			execDone(210, "sleep 5", 0),
+			`{"timestamp":"` + execStamp(220) + `","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"b","output":[{"type":"input_text","text":"Script failed"}]}}`,
+			execCall(300, "c", `if (ok) await tools.exec_command({cmd:"pwd"})`),
+			execDone(310, "pwd", 0),
+			execOutput(320, "c"),
+			execCall(400, "d", `const cmds=["pwd","date"]; --cmds.length; for (const cmd of cmds) await tools.exec_command({cmd})`),
+			execDone(410, "pwd", 0),
+			execOutput(420, "d"),
+			execTaskComplete(500),
+		}, []string{"⚙️ Exec: `sleep 5`", "⚙️ Exec: `pwd`", "⚙️ Exec: `pwd`", "🔧 exec"}},
 		{"a started command item is not a completion", []string{
 			execUser(0, "go"),
 			execCall(100, "a", "await tools.exec_command({cmd:'pwd'})"),
