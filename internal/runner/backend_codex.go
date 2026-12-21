@@ -55,7 +55,7 @@ func (b *CodexBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 
 	bin := FindBinary("codex")
 	if bin == "" {
-		return nil, errors.New("codex not found. Install: npm install -g @openai/codex")
+		return nil, errors.New("codex not found. Install: curl -fsSL https://chatgpt.com/codex/install.sh | sh")
 	}
 
 	cmd := exec.Command(bin, args...)

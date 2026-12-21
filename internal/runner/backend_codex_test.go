@@ -125,3 +125,27 @@ func TestCodexRunDecodesUnorderedPayload(t *testing.T) {
 		t.Fatalf("terminal = %q, want failed", terminal)
 	}
 }
+
+func TestFindBinaryCodexHomePaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	install := func(rel string) string {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	npm := install(".npm-global/bin/codex")
+	if got := FindBinary("codex"); got != npm {
+		t.Fatalf("npm only: got %q, want %q", got, npm)
+	}
+	local := install(".local/bin/codex")
+	if got := FindBinary("codex"); got != local {
+		t.Fatalf("both: got %q, want %q", got, local)
+	}
+}

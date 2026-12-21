@@ -61,7 +61,7 @@ curl -fsSL https://claude.ai/install.sh | bash
 Install Codex CLI:
 
 ```bash
-npm install -g @openai/codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 ```
 
 Codex must be authenticated before use (e.g. via `OPENAI_API_KEY` or `codex auth`).
