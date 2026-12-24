@@ -128,6 +128,12 @@ func TestCodexLateItemsKeepTheAnswer(t *testing.T) {
 	activity := `{"type":"item.completed","item":{"id":"item_2","type":"sub_agent_activity","kind":"completed"}}`
 	tool := `{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"local_shell"}}`
 	exec := `{"type":"item.completed","item":{"id":"item_4","type":"tool_call","tool":"exec"}}`
+	toolStart := `{"type":"item.started","item":{"id":"item_5","type":"tool_call","tool":"lookup"}}`
+	toolEnd := `{"type":"item.completed","item":{"id":"item_5","type":"tool_call","tool":"lookup"}}`
+	spawnStart := `{"type":"item.started","item":{"id":"item_6","type":"collab_tool_call","tool":"spawn_agent","status":"in_progress"}}`
+	spawnEnd := `{"type":"item.completed","item":{"id":"item_6","type":"collab_tool_call","tool":"spawn_agent","status":"completed"}}`
+	execStart := `{"type":"item.started","item":{"id":"item_7","type":"tool_call","tool":"exec"}}`
+	turnEnd := `{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}`
 	const warned = "⚠️ Codex warning: invalid global instructions"
 	for _, tc := range []struct {
 		lines []string
@@ -140,6 +146,10 @@ func TestCodexLateItemsKeepTheAnswer(t *testing.T) {
 		{[]string{unmarked, activity}, []string{"🤖 Subagent: completed"}},
 		{[]string{final, tool}, []string{"🔧 local_shell"}},
 		{[]string{final, exec}, nil},
+		{[]string{final, toolStart, turnEnd}, []string{"🔧 lookup"}},
+		{[]string{final, toolStart, toolEnd, turnEnd}, []string{"🔧 lookup"}},
+		{[]string{final, spawnStart, spawnEnd, turnEnd}, []string{"🔧 spawn_agent"}},
+		{[]string{final, execStart, turnEnd}, nil},
 	} {
 		for _, suppress := range []bool{false, true} {
 			got, res := runCodexStream(t, RunOptions{SuppressNarrationProgress: suppress}, tc.lines...)
@@ -150,6 +160,21 @@ func TestCodexLateItemsKeepTheAnswer(t *testing.T) {
 	}
 }
 
+// A command after a final message continues the turn: the later message is the answer.
+func TestCodexWorkAfterFinalMessage(t *testing.T) {
+	got, res := runCodexStream(t, RunOptions{},
+		`{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"раз","phase":"final_answer"}}`,
+		`{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}`,
+		`{"type":"item.started","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc pwd"}}`,
+		`{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc pwd","exit_code":0}}`,
+		`{"type":"item.completed","item":{"id":"item_2","type":"tool_call","tool":"exec"}}`,
+		`{"type":"item.started","item":{"id":"item_4","type":"file_change","changes":[{"path":"/w/a.txt","kind":"add"}]}}`,
+		`{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"два","phase":"final_answer"}}`)
+	if want := []string{"раз", "⚙️ Exec: `pwd`", "📝 Write: /w/a.txt"}; !slices.Equal(got, want) || res.Text != "два" {
+		t.Errorf("progress %q, text %q; want %q, два", got, res.Text, want)
+	}
+}
+
 // Rows of sub-agents and warnings leave a running command as the current tool, and the exec
 // wrapper ends a tool left without a completion.
 func TestCodexCurrentTool(t *testing.T) {
@@ -157,6 +182,9 @@ func TestCodexCurrentTool(t *testing.T) {
 	image := `{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"view_image"}}`
 	activity := `{"type":"item.completed","item":{"id":"item_2","type":"sub_agent_activity","kind":"interacted"}}`
 	exec := `{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}`
+	final := `{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"готово","phase":"final_answer"}}`
+	lateStart := `{"type":"item.started","item":{"id":"item_5","type":"tool_call","tool":"lookup"}}`
+	lateEnd := `{"type":"item.completed","item":{"id":"item_5","type":"tool_call","tool":"lookup"}}`
 	probe := `{"type":"item.completed","item":{"id":"item_4","type":"error","message":"probe","severity":"warning"}}`
 	for _, tc := range []struct {
 		lines []string
@@ -164,6 +192,8 @@ func TestCodexCurrentTool(t *testing.T) {
 	}{
 		{[]string{command, activity, probe}, "Exec"},
 		{[]string{image, exec, probe}, ""},
+		{[]string{final, image, probe}, ""},
+		{[]string{final, command, lateStart, lateEnd, probe}, "Exec"},
 	} {
 		r, got := New(), "no probe"
 		r.Run(context.Background(), &codexStreamBackend{script: "printf '%s\\n' " + shQuote(tc.lines...)}, RunOptions{}, func(ev ProgressEvent) {

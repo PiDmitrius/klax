@@ -18,7 +18,7 @@ import (
 
 // CodexBackend implements Backend for OpenAI Codex CLI.
 type CodexBackend struct {
-	startedTools map[string]bool // ids of tool items seen starting and not yet completed
+	startedTools map[string]bool // tool items not yet completed, by id: whether they became the current tool
 	answered     bool            // the latest message is marked as the final answer
 }
 
@@ -413,15 +413,21 @@ func (b *CodexBackend) parseToolItem(item *codexItem, completed bool) (events []
 		if b.startedTools == nil {
 			b.startedTools = map[string]bool{}
 		}
-		b.startedTools[item.ID] = true
-		if wrapper {
+		b.startedTools[item.ID] = !wrapper && !b.answered
+		switch {
+		case b.answered && wrapper:
+			return nil, true
+		case b.answered:
+			// Codex reports calls it has not shown yet at the end of the turn, after the answer.
+			return []Event{{Type: EventNotice, Text: tool.String()}}, true
+		case wrapper:
 			return []Event{{Type: EventToolBoundary}}, true
 		}
 		return []Event{{Type: EventTool, Tool: tool}}, true
 	}
-	if b.startedTools[item.ID] {
+	if current, started := b.startedTools[item.ID]; started {
 		delete(b.startedTools, item.ID)
-		if wrapper {
+		if !current {
 			return nil, true
 		}
 		return []Event{{Type: EventText}}, true
