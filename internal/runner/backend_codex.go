@@ -356,10 +356,11 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 			return nil, false
 		}
 		if ev.Item.Type == "todo_list" {
-			return single(Event{
-				Type: EventTool,
-				Tool: ToolUse{Name: "Plan", Input: codexPlanInput(ev.Item.Items)},
-			})
+			tool := ToolUse{Name: "Plan", Input: codexPlanInput(ev.Item.Items)}
+			if b.answered {
+				return single(Event{Type: EventNotice, Text: tool.String()})
+			}
+			return single(Event{Type: EventTool, Tool: tool})
 		}
 		return nil, false
 

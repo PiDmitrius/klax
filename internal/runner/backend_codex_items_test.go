@@ -137,10 +137,14 @@ func TestCodexLateItemsKeepTheAnswer(t *testing.T) {
 	const warned = "⚠️ Codex warning: invalid global instructions"
 	searchStart := `{"type":"item.started","item":{"id":"item_8","type":"web_search","query":"","action":{"type":"other"}}}`
 	searchEnd := `{"type":"item.completed","item":{"id":"item_8","type":"web_search","query":"q","action":{"type":"search","query":"q"}}}`
+	planStart := `{"type":"item.started","item":{"id":"item_9","type":"todo_list","items":[{"text":"a","completed":false}]}}`
+	planUpdate := `{"type":"item.updated","item":{"id":"item_9","type":"todo_list","items":[{"text":"a","completed":true}]}}`
+	planEnd := `{"type":"item.completed","item":{"id":"item_9","type":"todo_list","items":[{"text":"a","completed":true}]}}`
 	for _, tc := range []struct {
 		lines []string
 		want  []string
 	}{
+		{[]string{planStart, final, planUpdate, planEnd, turnEnd}, []string{"📌 a · 0/1", "📌 ✓ 1/1"}},
 		{[]string{searchStart, final, searchEnd, turnEnd}, []string{"🔎 Search...", "🔎 Search: q"}},
 		{[]string{warning, final}, []string{warned}},
 		{[]string{final, warning}, []string{warned}},
