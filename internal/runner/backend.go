@@ -49,6 +49,12 @@ const (
 	// EventUnknown is a backend event we recognised but did not classify.
 	// Surfaced as opaque progress for forward compatibility.
 	EventUnknown EventType = "unknown"
+	// EventToolBoundary is a tool call with no row of its own: text before it is
+	// narration, as before any tool.
+	EventToolBoundary EventType = "tool_boundary"
+	// EventNotice is a progress row, Text as is, that leaves the pending text and
+	// the current tool alone: text before it may still be the final answer.
+	EventNotice EventType = "notice"
 	// EventError is a backend error item that should be visible in progress
 	// without necessarily terminating the run; fatal turn errors use
 	// EventResult.Error.

@@ -326,7 +326,7 @@ func codexExecChildAction(src, name, arg string, env codexEnv, store codexStore,
 		case (!ok || refs == "[]" || refs == "null") && (!lastOK || last == "0" || last == "null"):
 			return codexAction{tool: codexImageGenTool(false)}
 		}
-		return codexAction{tool: ToolCall{Name: "ImageGen", Label: "🎨 Image"}}
+		return codexAction{tool: toolCall("ImageGen", "")}
 	case "apply_patch":
 		patch, exact := resolveCodexPatch(src, arg, env, store)
 		if patch != "" && exact {

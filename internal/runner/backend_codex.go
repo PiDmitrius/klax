@@ -17,11 +17,15 @@ import (
 )
 
 // CodexBackend implements Backend for OpenAI Codex CLI.
-type CodexBackend struct{}
+type CodexBackend struct {
+	startedTools map[string]bool // tool items not yet completed, by id: whether they became the current tool
+	answered     bool            // the latest message is marked as the final answer
+}
 
 func (b *CodexBackend) Name() string { return "codex" }
 
 func (b *CodexBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
+	b.startedTools, b.answered = nil, false
 	var args []string
 
 	if opts.SessionID != "" {
@@ -81,8 +85,9 @@ type codexEvent struct {
 
 type codexItem struct {
 	ID               string          `json:"id"`
-	Type             string          `json:"type"` // agent_message | command_execution | web_search | file_read | file_edit | file_change | mcp_tool_call | ...
+	Type             string          `json:"type"` // agent_message | command_execution | web_search | file_read | file_edit | file_change | mcp_tool_call | tool_call | ...
 	Text             string          `json:"text,omitempty"`
+	Phase            string          `json:"phase,omitempty"` // agent_message: commentary | final_answer
 	Message          json.RawMessage `json:"message,omitempty"`
 	Error            json.RawMessage `json:"error,omitempty"`
 	Command          string          `json:"command,omitempty"`
@@ -93,9 +98,11 @@ type codexItem struct {
 	FilePath         string          `json:"file_path,omitempty"` // file_read, file_edit
 	Changes          []codexChange   `json:"changes,omitempty"`   // file_change
 	Action           json.RawMessage `json:"action,omitempty"`
-	Server           string          `json:"server,omitempty"` // mcp_tool_call
-	Tool             string          `json:"tool,omitempty"`   // mcp_tool_call
-	Items            []codexPlanItem `json:"items,omitempty"`  // todo_list
+	Server           string          `json:"server,omitempty"`   // mcp_tool_call
+	Tool             string          `json:"tool,omitempty"`     // mcp_tool_call, tool_call, collab_tool_call
+	Kind             string          `json:"kind,omitempty"`     // sub_agent_activity
+	Severity         string          `json:"severity,omitempty"` // error: "warning", or empty
+	Items            []codexPlanItem `json:"items,omitempty"`    // todo_list
 }
 
 type codexPlanItem struct {
@@ -236,12 +243,16 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 			return nil, false
 		}
 		switch ev.Item.Type {
+		case "command_execution", "web_search", "file_read", "file_edit", "file_change", "todo_list", "mcp_tool_call":
+			b.answered = false // the turn goes on
+		}
+		switch ev.Item.Type {
 		case "command_execution":
 			return single(Event{
 				Type: EventTool,
 				Tool: ToolUse{
 					Name:  "Exec",
-					Input: fmt.Sprintf(`{"command":"%s"}`, escapeJSON(ev.Item.Command)),
+					Input: fmt.Sprintf(`{"command":"%s"}`, escapeJSON(codexCommandScript(ev.Item.Command))),
 				},
 			})
 		case "web_search":
@@ -291,7 +302,10 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 				},
 			})
 		case "error":
-			return single(Event{Type: EventError, Text: codexErrorItemText(ev.Item)})
+			return single(codexErrorItem(ev.Item))
+		}
+		if events, ok := b.parseToolItem(ev.Item, false); ok {
+			return events, len(events) > 0
 		}
 		return single(Event{Type: EventUnknown, Text: fmt.Sprintf("item.started:%s", ev.Item.Type)})
 
@@ -301,28 +315,35 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 		}
 		switch ev.Item.Type {
 		case "agent_message":
-			return single(Event{
-				Type: EventIntermediate,
-				Text: ev.Item.Text,
-			})
+			text := Event{Type: EventIntermediate, Text: ev.Item.Text}
+			first := ev.Item.Phase == "final_answer" && !b.answered
+			b.answered = ev.Item.Phase == "final_answer"
+			if first {
+				return []Event{{Type: EventToolBoundary}, text}, true
+			}
+			return single(text)
 		case "command_execution":
 			return single(Event{Type: EventText})
 		case "web_search":
 			query := ev.Item.Query
 			if query != "" {
-				return single(Event{
-					Type: EventTool,
-					Tool: ToolUse{
-						Name:  "WebSearch",
-						Input: fmt.Sprintf(`{"query":"%s"}`, escapeJSON(query)),
-					},
-				})
+				tool := ToolUse{
+					Name:  "WebSearch",
+					Input: fmt.Sprintf(`{"query":"%s"}`, escapeJSON(query)),
+				}
+				if b.answered {
+					return []Event{{Type: EventNotice, Text: tool.String()}, {Type: EventText}}, true
+				}
+				return single(Event{Type: EventTool, Tool: tool})
 			}
 			return single(Event{Type: EventText})
 		case "file_read", "file_edit", "file_change", "todo_list", "mcp_tool_call":
 			return single(Event{Type: EventText})
 		case "error":
-			return single(Event{Type: EventError, Text: codexErrorItemText(ev.Item)})
+			return single(codexErrorItem(ev.Item))
+		}
+		if events, ok := b.parseToolItem(ev.Item, true); ok {
+			return events, len(events) > 0
 		}
 		return single(Event{Type: EventUnknown, Text: fmt.Sprintf("item.completed:%s", ev.Item.Type)})
 
@@ -335,10 +356,11 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 			return nil, false
 		}
 		if ev.Item.Type == "todo_list" {
-			return single(Event{
-				Type: EventTool,
-				Tool: ToolUse{Name: "Plan", Input: codexPlanInput(ev.Item.Items)},
-			})
+			tool := ToolUse{Name: "Plan", Input: codexPlanInput(ev.Item.Items)}
+			if b.answered {
+				return single(Event{Type: EventNotice, Text: tool.String()})
+			}
+			return single(Event{Type: EventTool, Tool: tool})
 		}
 		return nil, false
 
@@ -374,6 +396,156 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 	}
 
 	return single(Event{Type: EventUnknown, Text: ev.Type})
+}
+
+// parseToolItem parses the item kinds Codex may report without a start or without a completion:
+// each shows one row, at whichever comes first. ok is false for a kind it does not know.
+func (b *CodexBackend) parseToolItem(item *codexItem, completed bool) (events []Event, ok bool) {
+	switch item.Type {
+	case "function_call_output", "hook_prompt":
+		return nil, true
+	case "sub_agent_activity":
+		// A sub-agent runs beside the turn: its activity is no step of it and may follow the answer.
+		tool := ToolUse{Name: "Subagent", Input: fmt.Sprintf(`{"kind":"%s"}`, escapeJSON(item.Kind))}
+		return []Event{{Type: EventNotice, Text: tool.String()}}, true
+	case "tool_call", "collab_tool_call":
+	default:
+		return nil, false
+	}
+	// The Code Mode wrapper has no row: the actions inside it come as their own items.
+	wrapper := item.Type == "tool_call" && item.Tool == "exec"
+	tool := ToolUse{Name: codexToolName(item.Tool)}
+	if !completed {
+		if b.startedTools == nil {
+			b.startedTools = map[string]bool{}
+		}
+		b.startedTools[item.ID] = !wrapper && !b.answered
+		switch {
+		case b.answered && wrapper:
+			return nil, true
+		case b.answered:
+			// Codex reports calls it has not shown yet at the end of the turn, after the answer.
+			return []Event{{Type: EventNotice, Text: tool.String()}}, true
+		case wrapper:
+			return []Event{{Type: EventToolBoundary}}, true
+		}
+		return []Event{{Type: EventTool, Tool: tool}}, true
+	}
+	if current, started := b.startedTools[item.ID]; started {
+		delete(b.startedTools, item.ID)
+		if !current {
+			return nil, true
+		}
+		return []Event{{Type: EventText}}, true
+	}
+	if !b.answered {
+		events = append(events, Event{Type: EventToolBoundary})
+	}
+	if !wrapper {
+		events = append(events, Event{Type: EventNotice, Text: tool.String()})
+	}
+	return events, true
+}
+
+// codexToolName maps the tool name of a tool_call item to the name ToolUse renders.
+func codexToolName(name string) string {
+	switch name {
+	case "view_image":
+		return "ViewImage"
+	case "image_generation", "image_gen__imagegen":
+		return "ImageGen"
+	case "web__run", "web_search", "web_fetch":
+		return "Web"
+	case "clock__curr_time":
+		return "Time"
+	case "tool_search":
+		return "CodexToolSearch"
+	}
+	return NormalizeToolName(name)
+}
+
+// codexCommandScript returns the script of a `<shell> -lc <script>` or `<shell> -c <script>`
+// command line, or the line unchanged when it is not exactly that.
+func codexCommandScript(line string) string {
+	words, ok := splitShellWords(line)
+	if !ok || len(words) != 3 || words[1] != "-lc" && words[1] != "-c" || strings.TrimSpace(words[2]) == "" {
+		return line
+	}
+	switch filepath.Base(words[0]) {
+	case "bash", "sh", "zsh", "dash":
+		return words[2]
+	}
+	return line
+}
+
+// splitShellWords splits a line of quoted literal words as a POSIX shell does. ok is false for an
+// open quote and for anything a shell would expand or interpret.
+func splitShellWords(line string) (words []string, ok bool) {
+	var w strings.Builder
+	inWord := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == ' ' {
+			if inWord {
+				words = append(words, w.String())
+				w.Reset()
+				inWord = false
+			}
+			continue
+		}
+		inWord = true
+		switch {
+		case c == '\'':
+			n := strings.IndexByte(line[i+1:], '\'')
+			if n < 0 {
+				return nil, false
+			}
+			w.WriteString(line[i+1 : i+1+n])
+			i += n + 1
+		case c == '"':
+			for i++; ; i++ {
+				if i >= len(line) || line[i] == '$' || line[i] == '`' {
+					return nil, false
+				}
+				if line[i] == '"' {
+					break
+				}
+				if line[i] == '\\' && i+1 < len(line) && strings.IndexByte("$`\"\\\n", line[i+1]) >= 0 {
+					i++
+					if line[i] == '\n' {
+						continue
+					}
+				}
+				w.WriteByte(line[i])
+			}
+		case c == '\\':
+			i++
+			if i >= len(line) || line[i] == '\n' {
+				return nil, false
+			}
+			w.WriteByte(line[i])
+		case strings.IndexByte("\t\r\n$`|&;<>()*?[]{}~#!", c) >= 0:
+			return nil, false
+		default:
+			w.WriteByte(c)
+		}
+	}
+	if inWord {
+		words = append(words, w.String())
+	}
+	return words, true
+}
+
+// codexErrorItem returns the event of an error item, which Codex also uses for warnings.
+func codexErrorItem(item *codexItem) Event {
+	if item.Severity != "warning" {
+		return Event{Type: EventError, Text: codexErrorItemText(item)}
+	}
+	msg := firstNonEmpty(item.Text, rawCodexMessage(item.Message), rawCodexMessage(item.Error))
+	if msg == "" {
+		return Event{Type: EventNotice, Text: "⚠️ Codex warning"}
+	}
+	return Event{Type: EventNotice, Text: "⚠️ Codex warning: " + truncate(oneLinePreview(msg), toolPreviewLimit)}
 }
 
 func codexErrorItemText(item *codexItem) string {
