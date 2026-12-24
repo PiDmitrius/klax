@@ -91,6 +91,7 @@ type daemon struct {
 	groupVerb    map[string]bool                // chatID -> verbose progress output for group mode chats
 	tgRich       atomic.Bool                    // global: render Telegram replies as Rich Messages (/rich)
 	uiHub        *uiHub                         // web UI event hub; nil when the UI is not configured (also the "UI on" gate)
+	warmer       transcriptWarmer               // indexes transcripts in the background
 	system       *systemState                   // process/update status shared by all authenticated UI users
 	startupKind  string                         // installed|started — derived once from the startup marker
 	fileTokens   map[string]tokenRef            // durable per-file access token -> its (session, stored file)

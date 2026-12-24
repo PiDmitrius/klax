@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PiDmitrius/klax/internal/config"
+	"github.com/PiDmitrius/klax/internal/history"
 	"github.com/PiDmitrius/klax/internal/ids"
 	"github.com/PiDmitrius/klax/internal/session"
 )
@@ -688,5 +689,104 @@ func TestSyncReadOnlyStripPublishedOnDemand(t *testing.T) {
 	after, _ := f.d.uiHub.parseAfter(at)
 	if ev, _, _ := f.d.uiHub.collect("alice", after, roleRO); len(ev) != 0 {
 		t.Fatalf("read-only events without a read-only client: %d", len(ev))
+	}
+}
+
+// While one session's transcript is indexed for the first time, the user's other sessions are
+// shown and run; the tab strip gets the late session's unread count when it is ready.
+func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
+	f := newAPIFixture(t, "", "", "")
+	f.d.uiHub = newUIHub()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".codex", "sessions", "2026", "10", "02")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	attach := func(klaxID, id, question string, size int64) {
+		t.Helper()
+		file, err := os.Create(filepath.Join(dir, "rollout-"+id+".jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		n, err := file.WriteString(`{"type":"event_msg","payload":{"type":"user_message","message":"` + question + `"}}` + "\n" +
+			`{"type":"event_msg","payload":{"type":"agent_message","message":"answer ` + id + `"}}` + "\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for at := int64(n) + 1<<20; at <= size; at += 1 << 20 { // sparse 1 MiB lines
+			if _, err := file.WriteAt([]byte{'\n'}, at-1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.d.store.UpdateSession("user:test", klaxID, func(s *session.Session) { s.BackendID = id })
+	}
+	big := f.d.store.New("user:test", "big", f.dir, session.ScopeDefaults{Backend: "codex"}).KlaxID
+	_, marker, _, _, err := f.d.getRunner("user:test", big).store.Enqueue("ui:test", "", "n", "question", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attach(big, "big", "question <!-- klax-turn:"+marker+" -->", 16<<30)
+	attach(f.klaxID, "small", "question", 0)
+
+	indexed := make(chan error, 1)
+	go func() {
+		_, err := history.Load("codex", "big", f.dir)
+		indexed <- err
+	}()
+	notIndexed := func(step string) {
+		t.Helper()
+		select {
+		case err := <-indexed:
+			t.Fatalf("%s waited for the other session's index (%v)", step, err)
+		default:
+		}
+	}
+	get := func(path string) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", "Bearer access")
+		w := httptest.NewRecorder()
+		f.s.routes().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	unread := func(klaxID string) int {
+		t.Helper()
+		var state struct{ Sessions []uiSessionInfo }
+		if err := json.Unmarshal([]byte(get("/api/state")), &state); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range state.Sessions {
+			if s.KlaxID == klaxID {
+				return s.Unread
+			}
+		}
+		t.Fatalf("no session %s", klaxID)
+		return 0
+	}
+	early := unread(big)
+	notIndexed("state")
+	if early != 0 {
+		t.Fatalf("unread before indexing = %d", early)
+	}
+	if w := get("/api/transcript?klax_id=" + f.klaxID); !strings.Contains(w, "answer small") {
+		t.Fatalf("window = %s", w)
+	}
+	notIndexed("window")
+	eventResponse(t, f.send("finish", "n"), "finish", "success")
+	notIndexed("turn")
+
+	if err := <-indexed; err != nil {
+		t.Fatal(err)
+	}
+	if w := get("/api/transcript?klax_id=" + big); !strings.Contains(w, "answer big") {
+		t.Fatalf("window = %s", w)
+	}
+	if unread(big) == 0 {
+		t.Fatal("the indexed session has no unread count")
 	}
 }

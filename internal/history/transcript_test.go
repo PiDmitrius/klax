@@ -178,3 +178,119 @@ func TestCodexSilent(t *testing.T) {
 		t.Error("a tool output must be read while an exec wrapper waits for it")
 	}
 }
+
+const codexLeadKeys = `{"timestamp":"2026-10-02T12:32:57.061Z","ordinal":44,`
+
+// Codex writes "timestamp" first, and such records are read by their leading keys. The same
+// records with other keys first are decoded whole; both must render the same.
+func TestCodexLeadMatchesWholeDecoding(t *testing.T) {
+	media := `{"type":"input_audio","audio_url":"data:audio/wav;base64,` + strings.Repeat("QUJD", 1<<19) + `"}`
+	output := func(callID, name, output string) string {
+		return codexLeadKeys + `"type":"response_item","payload":{"type":"custom_tool_call_output","id":"o",` +
+			`"call_id":"` + callID + `",` + name + `"output":` + output + `}}`
+	}
+	call := func(callID string) string {
+		return codexLeadKeys + `"type":"response_item","payload":{"type":"custom_tool_call","call_id":"` + callID +
+			`","name":"exec","input":"await tools.exec_command({cmd: build(` + callID + `)})"}}`
+	}
+	done := func(cmd string) string {
+		return codexLeadKeys + `"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":["bash","-lc","` +
+			cmd + `"],"aggregated_output":"` + strings.Repeat("x", 2<<20) + `"}}}`
+	}
+	text := func(s string) string {
+		return `[{"type":"input_text","text":"` + s + `\nWall time 1.0 seconds"},` + media + `]`
+	}
+	lines := []string{
+		codexLeadKeys + `"type":"event_msg","payload":{"type":"user_message","message":"first"}}`,
+		codexLeadKeys + `"type":"compacted","payload":{"message":"","replacement_history":[` + media + `,"\"type\":\"event_msg\""]}}`,
+		codexLeadKeys + `"type":"event_msg","payload":{"type":"context_compacted"}}`,
+		codexLeadKeys + `"type":"compacted","payload":{}}`,
+		strings.Replace(codexLeadKeys, "2026-10-02T12:32:57.061Z", "no time", 1) + `"type":"compacted","payload":{}}`,
+		call("1"), output("other", "", text("Script completed")), output("1", "", text("Script completed")),
+		call("2"), output("2", "", text("Script running")), done("make 2"),
+		call("3"), output("3", `"name":"exec",`, `"Script running with cell ID 7"`), done("make 3"),
+		call("4"), output("4", "", `"Script failed"`),
+		call("5"), output("5", "", `[`+media+`]`),
+		call("6"), output("6", "", `[]`),
+		codexLeadKeys + `"type":"event_msg","payload":{"type":"agent_message","message":"answer"}}`,
+		codexLeadKeys + `"type":"event_msg","payload":{"type":"task_complete"}}`,
+	}
+	whole := make([]string, len(lines))
+	for i, l := range lines {
+		whole[i] = `{"x":0,` + l[1:]
+		if (&codexParser{}).enough([]byte(whole[i])) {
+			t.Fatalf("line %d is not decoded whole", i)
+		}
+	}
+	got, want := fullLoad(t, strings.Join(lines, "\n")+"\n").items, fullLoad(t, strings.Join(whole, "\n")+"\n").items
+	if len(want) < 10 {
+		t.Fatalf("fixture items = %+v", want)
+	}
+	for i := range got {
+		got[i].RecordDigest = ""
+	}
+	for i := range want {
+		want[i].RecordDigest = ""
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("by leading keys:\n%+v\nwhole:\n%+v", got, want)
+	}
+	for _, i := range []int{1, 7, 9, 10, 17} {
+		if !(&codexParser{pending: []codexPendingExec{{callID: "c"}}}).enough([]byte(lines[i][:1<<20])) {
+			t.Fatalf("line %d is assembled whole", i)
+		}
+	}
+}
+
+// A long record is applied once, when its newline appears, even though its leading bytes suffice.
+func TestLongRecordIsNotReadBeforeItsEnd(t *testing.T) {
+	compacted := codexLeadKeys + `"type":"compacted","payload":{"replacement_history":["` + strings.Repeat("x", 3<<20) + `"]}}`
+	path := writeLines(t, codexFixture[1:3])
+	before, err := loadTranscript("codex", "s", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, path, compacted)
+	snap, err := loadTranscript("codex", "s", path)
+	if err != nil || len(snap.items) != len(before.items) || len(snap.ends) != len(before.ends) {
+		t.Fatalf("unterminated record was read: %+v, %v", snap.items, err)
+	}
+	appendFile(t, path, "\n")
+	snap, err = loadTranscript("codex", "s", path)
+	if err != nil || len(snap.items) != len(before.items)+1 || snap.ends[len(snap.ends)-1] != before.ends[len(before.ends)-1]+int64(len(compacted))+1 {
+		t.Fatalf("terminated record: %+v, %v, %v", snap.items, snap.ends, err)
+	}
+}
+
+// Small transcripts are indexed while a large one still is.
+func TestFullScansTakeTurns(t *testing.T) {
+	big := filepath.Join(t.TempDir(), "big.jsonl")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for i := int64(1); i <= 4<<10; i++ { // a sparse file of 1 MiB lines
+		if _, err := f.WriteAt([]byte{'\n'}, i<<20-1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		close(started)
+		_, err := loadTranscript("codex", "s", big)
+		done <- err
+	}()
+	<-started
+	for i := 0; i < 10; i++ {
+		fullLoad(t, codexFixture[1]+"\n")
+		select {
+		case err := <-done:
+			t.Fatalf("small transcript %d was indexed after the large one (%v)", i, err)
+		default:
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

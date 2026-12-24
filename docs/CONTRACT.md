@@ -48,7 +48,9 @@ expresses it, so an entry can be checked and can be proven stale.
    a reload of session state. `at` covers this session stream; `system` in `/api/state` is sampled
    at request time by `systemView` (`cmd/klax/ui_system.go`), also used by `/api/system`. System
    uptime and resource measurements do not advance the cursor or emit events. A cursor from another
-   process or behind the ring resyncs. Forbidden: a separate reload path, per-client state on the
+   process or behind the ring resyncs. The detector never waits for a session's first index: until
+   `warmTranscripts` (`cmd/klax/queue.go`) has read that transcript, the session's tab has no unread
+   count, and only its own `/api/transcript` waits. Forbidden: a separate reload path, per-client state on the
    server, or a turn row copying a session-level value.
 
 6. **The unread axis is the durable `(turn_seq, block_seq)`,** carried on the wire and stored as
@@ -119,7 +121,8 @@ expresses it, so an entry can be checked and can be proven stale.
     appended record. Durable turn bindings (physical event + record digest in `queue.jsonl`), audit
     coordinates and the incremental index (`internal/history/transcript.go`) rest on it. The index
     re-reads from zero only when the path now holds another file or a file shorter than what it
-    consumed. Forbidden: re-reading or re-validating an already consumed prefix on an append, and
+    consumed. Whole-file reads of different transcripts take turns, so none waits for another to
+    end. Forbidden: re-reading or re-validating an already consumed prefix on an append, and
     forbidden: positions derived from timestamps.
 
 19. **A published timeline block never changes.** A turn's blocks come only from appended

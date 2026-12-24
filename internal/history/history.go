@@ -112,13 +112,29 @@ func Snapshot(backend, sessionID, cwd string) ([]Item, int64, error) {
 	return snap.items, int64(len(snap.ends)), err
 }
 
-func sessionTranscript(backend, sessionID, cwd string) (transcriptSnapshot, error) {
-	var path string
-	if backend == "codex" {
-		path = runner.LocateCodexRollout(sessionID)
-	} else {
-		path = locateClaude(sessionID, cwd)
+// Indexed reports whether reading the session costs only what was appended since the last
+// read. It is true when there is no transcript to read.
+func Indexed(backend, sessionID, cwd string) bool {
+	path := locate(backend, sessionID, cwd)
+	if path == "" {
+		return true
 	}
+	x, ok := transcripts.Load(path)
+	return ok && x.(*transcriptIndex).indexed.Load()
+}
+
+func locate(backend, sessionID, cwd string) string {
+	switch {
+	case sessionID == "":
+		return ""
+	case backend == "codex":
+		return runner.LocateCodexRollout(sessionID)
+	}
+	return locateClaude(sessionID, cwd)
+}
+
+func sessionTranscript(backend, sessionID, cwd string) (transcriptSnapshot, error) {
+	path := locate(backend, sessionID, cwd)
 	if path == "" {
 		return transcriptSnapshot{}, fmt.Errorf("%s transcript %s: %w", backend, sessionID, os.ErrNotExist)
 	}
@@ -238,15 +254,7 @@ func latestContext(items []Item) (used, window int) {
 // has no file yet). It is a cheap change-detector: a caller that caches something derived from the
 // transcript (e.g. the UI unread-block count) can stat first and skip re-reading an unchanged file.
 func Stat(backend, sessionID, cwd string) (modTime time.Time, size int64, ok bool) {
-	if sessionID == "" {
-		return time.Time{}, 0, false
-	}
-	var path string
-	if backend == "codex" {
-		path = runner.LocateCodexRollout(sessionID)
-	} else {
-		path = locateClaude(sessionID, cwd)
-	}
+	path := locate(backend, sessionID, cwd)
 	if path == "" {
 		return time.Time{}, 0, false
 	}
@@ -294,6 +302,8 @@ func (p *claudeParser) append(it Item) {
 }
 
 func (p *claudeParser) publish() []Item { return p.items[:len(p.items):len(p.items)] }
+
+func (p *claudeParser) enough([]byte) bool { return false }
 
 func (p *claudeParser) add(rec rawRecord) {
 	raw := rec.Raw
@@ -608,16 +618,47 @@ func (c *codexParser) codexSilent(raw []byte) bool {
 	return false
 }
 
-func (c *codexParser) add(rec rawRecord) {
-	raw := rec.Raw
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || c.codexSilent(raw) {
-		return
+// byLead returns what a record does to the timeline when its leading keys decide that; ok is
+// false for a record that must be decoded whole. raw may be cut short. A compaction carries the
+// whole replaced context and a tool output its media, so neither is decoded.
+func (c *codexParser) byLead(raw []byte) (apply func(), ok bool) {
+	if c.codexSilent(raw) {
+		return func() {}, true
+	}
+	if ts, ok := codexCompactedLead(raw); ok {
+		return func() { c.appendCompacted(ts) }, true
+	}
+	if callID, running, ok := codexOutputLead(raw); ok {
+		return func() { c.execOutput(callID, running) }, true
 	}
 	if cmd, ts, ok := codexCommandLead(raw); ok {
-		if cmd != "" {
-			c.appendDone(codexCommandKey(cmd), toolCall("Exec", jsonObject("command", cmd)), ts)
-		}
+		return func() {
+			if cmd != "" {
+				c.appendDone(codexCommandKey(cmd), toolCall("Exec", jsonObject("command", cmd)), ts)
+			}
+		}, true
+	}
+	return nil, false
+}
+
+func (c *codexParser) enough(lead []byte) bool {
+	_, ok := c.byLead(lead)
+	return ok
+}
+
+func (c *codexParser) appendCompacted(ts string) {
+	c.append(Item{Role: "tool", Text: compactToolText("", 0, 0), Time: ts})
+	c.lastAssistant = -1
+	c.lastWasCompacted = true
+}
+
+func (c *codexParser) add(rec rawRecord) {
+	raw := bytes.TrimSpace(rec.Raw)
+	if len(raw) == 0 {
+		return
+	}
+	if apply, ok := c.byLead(raw); ok {
+		apply()
 		return
 	}
 	var entry struct {
@@ -661,9 +702,7 @@ func (c *codexParser) add(rec rawRecord) {
 			c.lastAssistant = -1
 		}
 	case entry.Type == "compacted":
-		c.append(Item{Role: "tool", Text: compactToolText("", 0, 0), Time: ts})
-		c.lastAssistant = -1
-		c.lastWasCompacted = true
+		c.appendCompacted(ts)
 	case entry.Type == "event_msg" && p.Type == "user_message":
 		c.appendUser(p.Message, ts, rec)
 	case entry.Type == "event_msg" && p.Type == "agent_message":
@@ -748,6 +787,29 @@ func codexScriptRunning(raw json.RawMessage) bool {
 }
 
 var codexTimestampRe = regexp.MustCompile(`^\{"timestamp":"([^"]*)"`)
+
+// codexCompactedRe reads a compaction up to its content.
+var codexCompactedRe = regexp.MustCompile(`^\{"timestamp":"([^"]*)",(?:"ordinal":\d+,)?"type":"compacted",`)
+
+func codexCompactedLead(raw []byte) (ts string, ok bool) {
+	m := codexCompactedRe.FindSubmatch(raw)
+	if m == nil {
+		return "", false
+	}
+	return normalizeTime(string(m[1])), true
+}
+
+// codexOutputRe reads a custom tool's output, whole or in parts, up to its first text or media.
+var codexOutputRe = regexp.MustCompile(`^\{"timestamp":"[^"]*",(?:"ordinal":\d+,)?"type":"response_item","payload":\{"type":"custom_tool_call_output",(?:"id":"[^"]*",)?"call_id":"([^"\\]*)",(?:"name":"[^"]*",)?"output":(?:(?:\[\{"type":"input_text","text":)?"(Script running)?|\[\{"type":"input_(?:audio|image)",)`)
+
+// codexOutputLead reads which call an output belongs to and whether its script still runs.
+func codexOutputLead(raw []byte) (callID string, running, ok bool) {
+	m := codexOutputRe.FindSubmatch(raw)
+	if m == nil {
+		return "", false, false
+	}
+	return string(m[1]), m[2] != nil, true
+}
 
 // codexCommandLead reads a completed command item in Codex's fixed key order, where `command`
 // precedes the output: only the timestamp and the command array are decoded. ok is false for any
