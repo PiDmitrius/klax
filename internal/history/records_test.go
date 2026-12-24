@@ -16,7 +16,7 @@ import (
 func TestScanRecordsPhysicalCoordinates(t *testing.T) {
 	scan := func(data string) ([]rawRecord, int64) {
 		var recs []rawRecord
-		n, err := scanRecords(strings.NewReader(data), 0, func(r rawRecord) {
+		n, err := scanRecords(strings.NewReader(data), 0, func([]byte) bool { return false }, func(r rawRecord) {
 			r.Raw = slices.Clone(r.Raw)
 			recs = append(recs, r)
 		})

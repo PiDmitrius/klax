@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PiDmitrius/klax/internal/history"
@@ -222,12 +223,12 @@ func (d *daemon) enqueueToSessionOrigin(chatID, msgID, text, originalText string
 // resolves idle run records to done instead of showing a permanent spinner.
 func (d *daemon) replayDurableQueues() {
 	var repair []bindingRepair
-	var warm [][3]string
+	var warm []transcriptRef
 	for sk, cs := range d.store.Chats {
 		for _, sess := range cs.Sessions {
 			if sess.BackendID != "" {
 				backend := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
-				warm = append(warm, [3]string{backend, sess.BackendID, sess.CWD})
+				warm = append(warm, transcriptRef{sk, backend, sess.BackendID, sess.CWD})
 			}
 			sr := d.getRunner(sk, sess.KlaxID)
 			reenq, recovered, err := sr.store.Replay()
@@ -264,13 +265,59 @@ func (d *daemon) replayDurableQueues() {
 			go d.processSessionQueue(sr)
 		}
 	}
-	go func() {
-		d.repairBindings(repair)
-		// Index every transcript now, one at a time, so the first UI request does not.
-		for _, w := range warm {
-			_, _ = history.Load(w[0], w[1], w[2])
+	go d.repairBindings(repair)
+	go d.warmTranscripts(warm...) // so the first UI request does not wait for its session
+}
+
+type transcriptRef struct{ sk, backend, session, cwd string }
+
+// transcriptWarmer indexes transcripts nobody waits for, one at a time, smallest first.
+type transcriptWarmer struct {
+	mu      sync.Mutex
+	pending map[transcriptRef]int64 // size when asked, the one being indexed included
+}
+
+// warmTranscripts has transcripts indexed in the background and wakes the user's tabs after each.
+func (d *daemon) warmTranscripts(refs ...transcriptRef) {
+	w := &d.warmer
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	idle := len(w.pending) == 0
+	if w.pending == nil {
+		w.pending = make(map[transcriptRef]int64)
+	}
+	for _, ref := range refs {
+		if _, ok := w.pending[ref]; !ok {
+			_, w.pending[ref], _ = history.Stat(ref.backend, ref.session, ref.cwd)
 		}
-	}()
+	}
+	if idle && len(w.pending) > 0 {
+		go d.runWarmer()
+	}
+}
+
+func (d *daemon) runWarmer() {
+	w := &d.warmer
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for len(w.pending) > 0 {
+		var next transcriptRef
+		size := int64(-1)
+		for ref, n := range w.pending {
+			if size < 0 || n < size {
+				next, size = ref, n
+			}
+		}
+		w.mu.Unlock()
+		_, err := history.Load(next.backend, next.session, next.cwd)
+		w.mu.Lock()
+		delete(w.pending, next)
+		if err != nil {
+			log.Printf("transcript index (%s/%s): %v", next.sk, next.session, err)
+			continue // the next detector pass asks again
+		}
+		d.broadcastSessions(next.sk)
+	}
 }
 
 func (d *daemon) processSessionQueue(sr *sessionRunner) {

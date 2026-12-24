@@ -299,8 +299,8 @@ func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, rows m
 // buildReadModel, not a delivery channel: the key is EVERY input — the transcript's and queue's
 // (mtime,size) plus busy — so a hit is identical to a rebuild, and any change rebuilds once, reusing
 // the rows of turns it did not touch (rowMemo). A build whose file link outcome could not be
-// recorded is retried once uiFileLinkRetry has passed. ok is false when the history could not be read; nothing is
-// cached then.
+// recorded is retried once uiFileLinkRetry has passed. ok is false, and nothing is cached, when the history could
+// not be read or is not indexed yet: every session of a user is built in one pass, which must not wait for one.
 func (d *daemon) readModelBuild(sk string, sess *session.Session) (rows []uiTurn, build uint64, ok bool) {
 	st := d.sessionStore(sk, sess.KlaxID)
 	if st == nil {
@@ -323,6 +323,10 @@ func (d *daemon) readModelBuild(sk string, sess *session.Session) (rows []uiTurn
 		}
 		prev = e
 		h.rmMu.Unlock()
+	}
+	if !history.Indexed(backend, sess.BackendID, sess.CWD) {
+		d.warmTranscripts(transcriptRef{sk, backend, sess.BackendID, sess.CWD})
+		return prev.rows, prev.build, false
 	}
 	items, gen, err := history.LoadGeneration(backend, sess.BackendID, sess.CWD)
 	if err != nil {
