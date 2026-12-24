@@ -69,6 +69,12 @@ var (
 //	TaskList    {}
 //	TaskGet     {"taskId": string}
 //	MCP         {"server": string, "tool": string}
+//	ViewImage   {"path": string}
+//	ImageGen    {}
+//	Web         {}
+//	Time        {}
+//	Subagent    {"kind": string}                       — sub-agent activity
+//	tool_search {}                                     — Codex tool search; Claude's is ToolSearch
 //
 // Unknown tool names render as "🔧 <name>" with no input inspection.
 type ToolUse struct {
@@ -112,6 +118,14 @@ func NormalizeToolName(name string) string {
 		return "Exec"
 	case "wait":
 		return "Wait"
+	case "view_image":
+		return "ViewImage"
+	case "image_generation", "image_gen__imagegen":
+		return "ImageGen"
+	case "web__run", "web_search", "web_fetch":
+		return "Web"
+	case "clock__curr_time":
+		return "Time"
 	}
 	return name
 }
@@ -272,6 +286,32 @@ func (t ToolUse) Preview(limit int) string {
 			return "🔌 MCP"
 		}
 		return fmt.Sprintf("🔌 MCP: %s", label)
+	case "ViewImage":
+		var inp struct {
+			Path string `json:"path"`
+		}
+		json.Unmarshal([]byte(t.Input), &inp)
+		if inp.Path != "" {
+			return fmt.Sprintf("🖼️ Image: %s", inp.Path)
+		}
+		return "🖼️ Image"
+	case "ImageGen":
+		return "🎨 Image"
+	case "Web":
+		return "🌐 Web"
+	case "Time":
+		return "🕒 Time"
+	case "tool_search":
+		return "🔎 Tool search"
+	case "Subagent":
+		var inp struct {
+			Kind string `json:"kind"`
+		}
+		json.Unmarshal([]byte(t.Input), &inp)
+		if inp.Kind != "" {
+			return fmt.Sprintf("🤖 Subagent: %s", inp.Kind)
+		}
+		return "🤖 Subagent"
 	case "Compaction":
 		var inp struct {
 			Trigger    string `json:"trigger"`
@@ -881,6 +921,9 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 				mergeUsage(ev.Usage)
 				buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: tool.String(), Tool: &tool, Usage: usage})
 
+			case EventToolBoundary:
+				buf.demote()
+
 			case EventText:
 				r.mu.Lock()
 				r.current = ToolUse{}
@@ -923,6 +966,9 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 					}
 					buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: fmt.Sprintf("❓ %s", ev.Text)})
 				}
+
+			case EventWarning:
+				buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: "⚠️ " + ev.Text})
 
 			case EventError:
 				if ev.Text != "" {

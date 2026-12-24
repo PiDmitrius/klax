@@ -797,6 +797,7 @@ func TestCodexStreamSurfacesErrorItems(t *testing.T) {
 
 type codexStreamBackend struct {
 	script string
+	parser CodexBackend
 }
 
 func (b *codexStreamBackend) Name() string { return "codex" }
@@ -808,7 +809,7 @@ func (b *codexStreamBackend) BuildCmd(_ RunOptions) (*exec.Cmd, error) {
 }
 
 func (b *codexStreamBackend) ParseEvent(line []byte) ([]Event, bool) {
-	return (&CodexBackend{}).ParseEvent(line)
+	return b.parser.ParseEvent(line)
 }
 
 func shQuote(args ...string) string {

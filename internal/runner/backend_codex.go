@@ -17,11 +17,15 @@ import (
 )
 
 // CodexBackend implements Backend for OpenAI Codex CLI.
-type CodexBackend struct{}
+type CodexBackend struct {
+	// toolRows holds the ids of tool items whose row was shown at their start.
+	toolRows map[string]bool
+}
 
 func (b *CodexBackend) Name() string { return "codex" }
 
 func (b *CodexBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
+	b.toolRows = nil
 	var args []string
 
 	if opts.SessionID != "" {
@@ -81,7 +85,7 @@ type codexEvent struct {
 
 type codexItem struct {
 	ID               string          `json:"id"`
-	Type             string          `json:"type"` // agent_message | command_execution | web_search | file_read | file_edit | file_change | mcp_tool_call | ...
+	Type             string          `json:"type"` // agent_message | command_execution | web_search | file_read | file_edit | file_change | mcp_tool_call | tool_call | ...
 	Text             string          `json:"text,omitempty"`
 	Message          json.RawMessage `json:"message,omitempty"`
 	Error            json.RawMessage `json:"error,omitempty"`
@@ -93,9 +97,11 @@ type codexItem struct {
 	FilePath         string          `json:"file_path,omitempty"` // file_read, file_edit
 	Changes          []codexChange   `json:"changes,omitempty"`   // file_change
 	Action           json.RawMessage `json:"action,omitempty"`
-	Server           string          `json:"server,omitempty"` // mcp_tool_call
-	Tool             string          `json:"tool,omitempty"`   // mcp_tool_call
-	Items            []codexPlanItem `json:"items,omitempty"`  // todo_list
+	Server           string          `json:"server,omitempty"`   // mcp_tool_call
+	Tool             string          `json:"tool,omitempty"`     // mcp_tool_call, tool_call, collab_tool_call
+	Kind             string          `json:"kind,omitempty"`     // sub_agent_activity
+	Severity         string          `json:"severity,omitempty"` // error: "warning", or empty
+	Items            []codexPlanItem `json:"items,omitempty"`    // todo_list
 }
 
 type codexPlanItem struct {
@@ -241,7 +247,7 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 				Type: EventTool,
 				Tool: ToolUse{
 					Name:  "Exec",
-					Input: fmt.Sprintf(`{"command":"%s"}`, escapeJSON(ev.Item.Command)),
+					Input: fmt.Sprintf(`{"command":"%s"}`, escapeJSON(codexCommandScript(ev.Item.Command))),
 				},
 			})
 		case "web_search":
@@ -291,7 +297,10 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 				},
 			})
 		case "error":
-			return single(Event{Type: EventError, Text: codexErrorItemText(ev.Item)})
+			return single(codexErrorItem(ev.Item))
+		}
+		if events, ok := b.parseToolItem(ev.Item, false); ok {
+			return events, len(events) > 0
 		}
 		return single(Event{Type: EventUnknown, Text: fmt.Sprintf("item.started:%s", ev.Item.Type)})
 
@@ -322,7 +331,10 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 		case "file_read", "file_edit", "file_change", "todo_list", "mcp_tool_call":
 			return single(Event{Type: EventText})
 		case "error":
-			return single(Event{Type: EventError, Text: codexErrorItemText(ev.Item)})
+			return single(codexErrorItem(ev.Item))
+		}
+		if events, ok := b.parseToolItem(ev.Item, true); ok {
+			return events, len(events) > 0
 		}
 		return single(Event{Type: EventUnknown, Text: fmt.Sprintf("item.completed:%s", ev.Item.Type)})
 
@@ -374,6 +386,126 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 	}
 
 	return single(Event{Type: EventUnknown, Text: ev.Type})
+}
+
+// parseToolItem parses the item kinds Codex may report without a start or without a completion:
+// each shows one row, at whichever comes first. ok is false for a kind it does not know.
+func (b *CodexBackend) parseToolItem(item *codexItem, completed bool) (events []Event, ok bool) {
+	var tool ToolUse
+	switch item.Type {
+	case "function_call_output", "hook_prompt":
+		return nil, true
+	case "tool_call", "collab_tool_call":
+		if item.Type == "tool_call" && item.Tool == "exec" {
+			// The Code Mode wrapper: the actions inside it come as their own items. Its completion
+			// may follow the final answer, so only its start is a boundary.
+			if completed {
+				return nil, true
+			}
+			return []Event{{Type: EventToolBoundary}}, true
+		}
+		tool = ToolUse{Name: NormalizeToolName(item.Tool)}
+	case "sub_agent_activity":
+		tool = ToolUse{Name: "Subagent", Input: fmt.Sprintf(`{"kind":"%s"}`, escapeJSON(item.Kind))}
+	default:
+		return nil, false
+	}
+	if !completed {
+		if b.toolRows == nil {
+			b.toolRows = map[string]bool{}
+		}
+		b.toolRows[item.ID] = true
+		return []Event{{Type: EventTool, Tool: tool}}, true
+	}
+	if b.toolRows[item.ID] {
+		delete(b.toolRows, item.ID)
+		return []Event{{Type: EventText}}, true
+	}
+	return []Event{{Type: EventTool, Tool: tool}, {Type: EventText}}, true
+}
+
+// codexCommandScript returns the script of a `<shell> -lc <script>` command line, or the line
+// unchanged when it is not exactly that.
+func codexCommandScript(line string) string {
+	words, ok := splitShellWords(line)
+	if !ok || len(words) != 3 || words[1] != "-lc" && words[1] != "-c" || strings.TrimSpace(words[2]) == "" {
+		return line
+	}
+	switch filepath.Base(words[0]) {
+	case "bash", "sh", "zsh", "dash":
+		return words[2]
+	}
+	return line
+}
+
+// splitShellWords splits a line of quoted literal words as a POSIX shell does. ok is false for an
+// open quote and for anything a shell would expand or interpret.
+func splitShellWords(line string) (words []string, ok bool) {
+	var w strings.Builder
+	inWord := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == ' ' {
+			if inWord {
+				words = append(words, w.String())
+				w.Reset()
+				inWord = false
+			}
+			continue
+		}
+		inWord = true
+		switch {
+		case c == '\'':
+			n := strings.IndexByte(line[i+1:], '\'')
+			if n < 0 {
+				return nil, false
+			}
+			w.WriteString(line[i+1 : i+1+n])
+			i += n + 1
+		case c == '"':
+			for i++; ; i++ {
+				if i >= len(line) || line[i] == '$' || line[i] == '`' {
+					return nil, false
+				}
+				if line[i] == '"' {
+					break
+				}
+				if line[i] == '\\' && i+1 < len(line) && strings.IndexByte("$`\"\\\n", line[i+1]) >= 0 {
+					i++
+					if line[i] == '\n' {
+						continue
+					}
+				}
+				w.WriteByte(line[i])
+			}
+		case c == '\\':
+			i++
+			if i >= len(line) || line[i] == '\n' {
+				return nil, false
+			}
+			w.WriteByte(line[i])
+		case strings.IndexByte("\t\r\n$`|&;<>()*?[]{}~#!", c) >= 0:
+			return nil, false
+		default:
+			w.WriteByte(c)
+		}
+	}
+	if inWord {
+		words = append(words, w.String())
+	}
+	return words, true
+}
+
+// codexErrorItem returns the event of an error item, which Codex also uses for warnings.
+func codexErrorItem(item *codexItem) Event {
+	if item.Severity != "warning" {
+		return Event{Type: EventError, Text: codexErrorItemText(item)}
+	}
+	msg := firstNonEmpty(item.Text, rawCodexMessage(item.Message), rawCodexMessage(item.Error))
+	if msg == "" {
+		return Event{Type: EventWarning, Text: "Codex warning"}
+	}
+	return Event{Type: EventWarning, Text: "Codex warning: " + truncate(oneLinePreview(msg), toolPreviewLimit)}
 }
 
 func codexErrorItemText(item *codexItem) string {

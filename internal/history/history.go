@@ -902,9 +902,9 @@ func codexResponseToolCall(namespace, name, input string) ToolCall {
 		}
 	case "view_image":
 		if path := jsonStringField(input, "path"); path != "" {
-			return ToolCall{Name: "ViewImage", Label: "🖼️ Image: " + path}
+			return toolCall("ViewImage", jsonObject("path", path))
 		}
-		return ToolCall{Name: "ViewImage", Label: "🖼️ Image"}
+		return toolCall("ViewImage", "")
 	case "apply_patch":
 		if paths := patchPaths(input); len(paths) > 0 {
 			name := "Edit"
@@ -918,9 +918,9 @@ func codexResponseToolCall(namespace, name, input string) ToolCall {
 			return toolCall("Plan", plan)
 		}
 	case "web__run", "web_search", "web_fetch":
-		return ToolCall{Name: "Web", Label: "🌐 Web"}
+		return toolCall("Web", "")
 	case "clock__curr_time":
-		return ToolCall{Name: "Time", Label: "🕒 Time"}
+		return toolCall("Time", "")
 	case "image_gen__imagegen":
 		var inp struct {
 			Refs []string `json:"referenced_image_paths"`
