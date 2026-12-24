@@ -243,6 +243,10 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 			return nil, false
 		}
 		switch ev.Item.Type {
+		case "command_execution", "web_search", "file_read", "file_edit", "file_change", "todo_list", "mcp_tool_call":
+			b.answered = false // the turn goes on
+		}
+		switch ev.Item.Type {
 		case "command_execution":
 			return single(Event{
 				Type: EventTool,
@@ -323,13 +327,14 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 		case "web_search":
 			query := ev.Item.Query
 			if query != "" {
-				return single(Event{
-					Type: EventTool,
-					Tool: ToolUse{
-						Name:  "WebSearch",
-						Input: fmt.Sprintf(`{"query":"%s"}`, escapeJSON(query)),
-					},
-				})
+				tool := ToolUse{
+					Name:  "WebSearch",
+					Input: fmt.Sprintf(`{"query":"%s"}`, escapeJSON(query)),
+				}
+				if b.answered {
+					return []Event{{Type: EventNotice, Text: tool.String()}, {Type: EventText}}, true
+				}
+				return single(Event{Type: EventTool, Tool: tool})
 			}
 			return single(Event{Type: EventText})
 		case "file_read", "file_edit", "file_change", "todo_list", "mcp_tool_call":

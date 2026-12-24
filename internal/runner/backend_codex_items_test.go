@@ -135,10 +135,13 @@ func TestCodexLateItemsKeepTheAnswer(t *testing.T) {
 	execStart := `{"type":"item.started","item":{"id":"item_7","type":"tool_call","tool":"exec"}}`
 	turnEnd := `{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}`
 	const warned = "⚠️ Codex warning: invalid global instructions"
+	searchStart := `{"type":"item.started","item":{"id":"item_8","type":"web_search","query":"","action":{"type":"other"}}}`
+	searchEnd := `{"type":"item.completed","item":{"id":"item_8","type":"web_search","query":"q","action":{"type":"search","query":"q"}}}`
 	for _, tc := range []struct {
 		lines []string
 		want  []string
 	}{
+		{[]string{searchStart, final, searchEnd, turnEnd}, []string{"🔎 Search...", "🔎 Search: q"}},
 		{[]string{warning, final}, []string{warned}},
 		{[]string{final, warning}, []string{warned}},
 		{[]string{unmarked, warning}, []string{warned}},
@@ -185,6 +188,7 @@ func TestCodexCurrentTool(t *testing.T) {
 	final := `{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"готово","phase":"final_answer"}}`
 	lateStart := `{"type":"item.started","item":{"id":"item_5","type":"tool_call","tool":"lookup"}}`
 	lateEnd := `{"type":"item.completed","item":{"id":"item_5","type":"tool_call","tool":"lookup"}}`
+	searchEnd := `{"type":"item.completed","item":{"id":"item_6","type":"web_search","query":"q"}}`
 	probe := `{"type":"item.completed","item":{"id":"item_4","type":"error","message":"probe","severity":"warning"}}`
 	for _, tc := range []struct {
 		lines []string
@@ -193,7 +197,9 @@ func TestCodexCurrentTool(t *testing.T) {
 		{[]string{command, activity, probe}, "Exec"},
 		{[]string{image, exec, probe}, ""},
 		{[]string{final, image, probe}, ""},
-		{[]string{final, command, lateStart, lateEnd, probe}, "Exec"},
+		{[]string{final, searchEnd, probe}, ""},
+		{[]string{final, command, lateStart, probe}, "lookup"},
+		{[]string{command, final, lateStart, lateEnd, probe}, ""},
 	} {
 		r, got := New(), "no probe"
 		r.Run(context.Background(), &codexStreamBackend{script: "printf '%s\\n' " + shQuote(tc.lines...)}, RunOptions{}, func(ev ProgressEvent) {
