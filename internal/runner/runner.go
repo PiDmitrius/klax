@@ -74,7 +74,7 @@ var (
 //	Web         {}
 //	Time        {}
 //	Subagent    {"kind": string}                       — sub-agent activity
-//	tool_search {}                                     — Codex tool search; Claude's is ToolSearch
+//	CodexToolSearch {}                                 — Claude's own is ToolSearch
 //
 // Unknown tool names render as "🔧 <name>" with no input inspection.
 type ToolUse struct {
@@ -118,14 +118,6 @@ func NormalizeToolName(name string) string {
 		return "Exec"
 	case "wait":
 		return "Wait"
-	case "view_image":
-		return "ViewImage"
-	case "image_generation", "image_gen__imagegen":
-		return "ImageGen"
-	case "web__run", "web_search", "web_fetch":
-		return "Web"
-	case "clock__curr_time":
-		return "Time"
 	}
 	return name
 }
@@ -301,7 +293,7 @@ func (t ToolUse) Preview(limit int) string {
 		return "🌐 Web"
 	case "Time":
 		return "🕒 Time"
-	case "tool_search":
+	case "CodexToolSearch":
 		return "🔎 Tool search"
 	case "Subagent":
 		var inp struct {
@@ -922,6 +914,9 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 				buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: tool.String(), Tool: &tool, Usage: usage})
 
 			case EventToolBoundary:
+				r.mu.Lock()
+				r.current = ToolUse{}
+				r.mu.Unlock()
 				buf.demote()
 
 			case EventText:
@@ -967,8 +962,8 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 					buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: fmt.Sprintf("❓ %s", ev.Text)})
 				}
 
-			case EventWarning:
-				buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: "⚠️ " + ev.Text})
+			case EventNotice:
+				buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: ev.Text})
 
 			case EventError:
 				if ev.Text != "" {

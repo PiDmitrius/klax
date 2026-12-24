@@ -57,8 +57,27 @@ func TestCodexStreamToolItems(t *testing.T) {
 			`{"type":"item.started","item":{"id":"item_13","type":"tool_call","tool":"view_image"}}`,
 			`{"type":"item.completed","item":{"id":"item_13","type":"tool_call","tool":"view_image"}}`,
 			`{"type":"item.completed","item":{"id":"item_12","type":"tool_call","tool":"exec"}}`,
-			`{"type":"item.completed","item":{"id":"item_15","type":"agent_message","text":"готово"}}`,
-		}, []string{"✏️ Edit: /w/a.txt, /w/b.txt", "🖼️ Image"}, "готово"},
+			`{"type":"item.completed","item":{"id":"item_14","type":"agent_message","text":"Логотипы.","phase":"commentary"}}`,
+			`{"type":"item.completed","item":{"id":"item_15","type":"agent_message","text":"готово","phase":"final_answer"}}`,
+		}, []string{"✏️ Edit: /w/a.txt, /w/b.txt", "🖼️ Image", "Логотипы."}, "готово"},
+		{"commentary alone is the answer", []string{
+			`{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Логотипы.","phase":"commentary"}}`,
+		}, nil, "Логотипы."},
+		{"final messages in a row stay together", []string{
+			`{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"раз","phase":"final_answer"}}`,
+			`{"type":"item.completed","item":{"id":"item_2","type":"hook_prompt"}}`,
+			`{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"два","phase":"final_answer"}}`,
+		}, nil, "раз\n\nдва"},
+		{"exec wrapper without a start splits text", []string{
+			`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Проверю."}}`,
+			`{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}`,
+			`{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"готово"}}`,
+		}, []string{"Проверю."}, "готово"},
+		{"a tool without a start follows its commentary", []string{
+			`{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Поищу.","phase":"commentary"}}`,
+			`{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"tool_search"}}`,
+			`{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"готово","phase":"final_answer"}}`,
+		}, []string{"Поищу.", "🔎 Tool search"}, "готово"},
 		{"web search", []string{
 			`{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}`,
 			`{"type":"item.started","item":{"id":"item_2","type":"web_search","call_id":"exec-1","query":"","action":{"type":"other"}}}`,
@@ -102,24 +121,60 @@ func TestCodexStreamToolItems(t *testing.T) {
 	}
 }
 
-func TestCodexWarningKeepsTheOutcome(t *testing.T) {
-	answer := `{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"готово"}}`
+func TestCodexLateItemsKeepTheAnswer(t *testing.T) {
+	final := `{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"готово","phase":"final_answer"}}`
+	unmarked := `{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"готово"}}`
 	warning := `{"type":"item.completed","item":{"id":"item_0","type":"error","message":"invalid global instructions","severity":"warning"}}`
-	for _, suppress := range []bool{false, true} {
-		for _, lines := range [][]string{{warning, answer}, {answer, warning}} {
-			got, res := runCodexStream(t, RunOptions{SuppressNarrationProgress: suppress}, lines...)
-			if !slices.Equal(got, []string{"⚠️ Codex warning: invalid global instructions"}) || res.Text != "готово" || res.Error != nil {
-				t.Errorf("suppress=%v: progress %q, text %q, error %v", suppress, got, res.Text, res.Error)
+	activity := `{"type":"item.completed","item":{"id":"item_2","type":"sub_agent_activity","kind":"completed"}}`
+	tool := `{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"local_shell"}}`
+	exec := `{"type":"item.completed","item":{"id":"item_4","type":"tool_call","tool":"exec"}}`
+	const warned = "⚠️ Codex warning: invalid global instructions"
+	for _, tc := range []struct {
+		lines []string
+		want  []string
+	}{
+		{[]string{warning, final}, []string{warned}},
+		{[]string{final, warning}, []string{warned}},
+		{[]string{unmarked, warning}, []string{warned}},
+		{[]string{final, activity}, []string{"🤖 Subagent: completed"}},
+		{[]string{unmarked, activity}, []string{"🤖 Subagent: completed"}},
+		{[]string{final, tool}, []string{"🔧 local_shell"}},
+		{[]string{final, exec}, nil},
+	} {
+		for _, suppress := range []bool{false, true} {
+			got, res := runCodexStream(t, RunOptions{SuppressNarrationProgress: suppress}, tc.lines...)
+			if !slices.Equal(got, tc.want) || res.Text != "готово" || res.Error != nil {
+				t.Errorf("suppress=%v %q: progress %q, text %q, error %v", suppress, tc.lines, got, res.Text, res.Error)
 			}
 		}
 	}
 }
 
-// A tool item reported only at its completion is over: it must not stay the current tool.
-func TestCodexCompletedOnlyToolEndsAtOnce(t *testing.T) {
-	events, ok := (&CodexBackend{}).ParseEvent([]byte(`{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"tool_search"}}`))
-	if !ok || len(events) != 2 || events[0].Type != EventTool || events[1].Type != EventText || events[1].Text != "" {
-		t.Fatalf("events = %+v", events)
+// Rows of sub-agents and warnings leave a running command as the current tool, and the exec
+// wrapper ends a tool left without a completion.
+func TestCodexCurrentTool(t *testing.T) {
+	command := `{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/bin/bash -lc 'sleep 60'"}}`
+	image := `{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"view_image"}}`
+	activity := `{"type":"item.completed","item":{"id":"item_2","type":"sub_agent_activity","kind":"interacted"}}`
+	exec := `{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}`
+	probe := `{"type":"item.completed","item":{"id":"item_4","type":"error","message":"probe","severity":"warning"}}`
+	for _, tc := range []struct {
+		lines []string
+		want  string
+	}{
+		{[]string{command, activity, probe}, "Exec"},
+		{[]string{image, exec, probe}, ""},
+	} {
+		r, got := New(), "no probe"
+		r.Run(context.Background(), &codexStreamBackend{script: "printf '%s\\n' " + shQuote(tc.lines...)}, RunOptions{}, func(ev ProgressEvent) {
+			if ev.Text == "⚠️ Codex warning: probe" {
+				tool, _, _ := r.Status()
+				got = tool.Name
+			}
+		})
+		if got != tc.want {
+			t.Errorf("%q: current tool %q, want %q", tc.lines, got, tc.want)
+		}
 	}
 }
 
