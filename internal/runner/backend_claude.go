@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -293,10 +294,11 @@ func (b *ClaudeBackend) ParseEvent(line []byte) ([]Event, bool) {
 		if ev.Message == nil {
 			return nil, false
 		}
-		if m := ev.Message.Model; m != "" && m != claudeSyntheticModel && ev.ParentToolUseID == "" {
-			b.model = m
-		}
 		var out []Event
+		if m := ev.Message.Model; m != "" && m != claudeSyntheticModel && m != b.model && ev.ParentToolUseID == "" {
+			b.model = m
+			out = append(out, Event{Type: EventSystem, Model: m})
+		}
 		for _, block := range ev.Message.Content {
 			switch block.Type {
 			case "tool_use":
@@ -347,16 +349,26 @@ func (b *ClaudeBackend) ParseEvent(line []byte) ([]Event, bool) {
 		if e.Usage.Model == "" {
 			e.Usage.Model = b.initModel
 		}
-		mu, ok := ev.ModelUsage[e.Usage.Model]
-		if !ok && strings.HasPrefix(e.Usage.Model, b.initModel) {
-			// modelUsage is keyed by the announced name; a reply may carry its dated form.
-			mu = ev.ModelUsage[b.initModel]
-		}
-		e.Usage.ContextWindow = mu.ContextWindow
+		e.Usage.ContextWindow = ev.ModelUsage[b.usageKey(e.Usage.Model, ev.ModelUsage)].ContextWindow
 		return []Event{e}, true
 	}
 
 	return []Event{{Type: EventUnknown, Text: ev.Type}}, true
+}
+
+var claudeModelDateRe = regexp.MustCompile(`-\d{8}$`)
+
+// usageKey returns the modelUsage key of a replying model. The keys are launch names: a reply
+// may add a date to one and drops its [1m] tag, which has an entry and a window of its own.
+func (b *ClaudeBackend) usageKey(model string, usage map[string]claudeModelUsage) string {
+	undated := claudeModelDateRe.ReplaceAllString(model, "")
+	if undated == claudeModelDateRe.ReplaceAllString(strings.TrimSuffix(b.initModel, "[1m]"), "") {
+		return b.initModel
+	}
+	if _, ok := usage[model]; ok {
+		return model
+	}
+	return undated
 }
 
 // claudePlanInput normalizes Claude's TodoWrite tool_use input

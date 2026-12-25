@@ -283,6 +283,18 @@ func TestAPIImmediateFinishWithoutHooks(t *testing.T) {
 	}
 }
 
+// A successful turn that reported no model does not leave the previous one; a failed turn does.
+func TestTurnReplacesModelUsed(t *testing.T) {
+	for backend, want := range map[string]string{"": "", "fail": "old"} {
+		f := newAPIFixture(t, "", "", backend)
+		f.d.store.UpdateSession("user:test", f.klaxID, func(s *session.Session) { s.ModelUsed = "old" })
+		f.send("finish", "n")
+		if got := f.d.store.Get("user:test", f.klaxID).ModelUsed; got != want {
+			t.Errorf("backend %q: model_used = %q, want %q", backend, got, want)
+		}
+	}
+}
+
 func TestAPIErrorsAndAbort(t *testing.T) {
 	for _, tc := range []struct{ start, finish, backend, code, status string }{
 		{start: "fail", code: "audit-start-failed"}, {backend: "fail", status: "error"}, {finish: "fail", status: "success"}, {backend: "block", status: "aborted"},

@@ -1,6 +1,9 @@
 package runner
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestClaudeParseCompactBoundary(t *testing.T) {
 	b := &ClaudeBackend{}
@@ -76,12 +79,36 @@ func TestClaudeResultReportsReplyingModel(t *testing.T) {
 	}
 }
 
-func TestClaudeResultWindowOfDatedModel(t *testing.T) {
-	got := claudeResultUsage(t, &ClaudeBackend{},
-		`{"type":"system","subtype":"init","model":"m-4-5"}`,
-		`{"type":"assistant","message":{"model":"m-4-5-20251001","content":[]}}`,
-		`{"type":"result","result":"ok","modelUsage":{"m-4-5":{"outputTokens":1,"contextWindow":200000}}}`)
-	if got.Model != "m-4-5-20251001" || got.ContextWindow != 200000 {
-		t.Fatalf("usage = %+v", got)
+func TestClaudeResultWindowKey(t *testing.T) {
+	for name, c := range map[string]struct{ init, reply, usage string }{
+		"dated reply":               {"m-4-5", "m-4-5-20251001", `"m-4-5":{"contextWindow":7}`},
+		"dated fallback":            {"old", "m-4-5-20251001", `"old":{"contextWindow":1},"m-4-5":{"contextWindow":7}`},
+		"1m":                        {"m[1m]", "m", `"m[1m]":{"contextWindow":7}`},
+		"1m after the plain window": {"m[1m]", "m", `"m":{"contextWindow":1},"m[1m]":{"contextWindow":7}`},
+		"plain after the 1m window": {"m", "m", `"m":{"contextWindow":7},"m[1m]":{"contextWindow":1}`},
+		"no reply":                  {"m[1m]", "<synthetic>", `"m":{"contextWindow":1},"m[1m]":{"contextWindow":7}`},
+	} {
+		got := claudeResultUsage(t, &ClaudeBackend{},
+			`{"type":"system","subtype":"init","model":"`+c.init+`"}`,
+			`{"type":"assistant","message":{"model":"`+c.reply+`","content":[]}}`,
+			`{"type":"result","result":"ok","modelUsage":{`+c.usage+`}}`)
+		want := c.reply
+		if want == "<synthetic>" {
+			want = c.init
+		}
+		if got.Model != want || got.ContextWindow != 7 {
+			t.Errorf("%s: usage = %+v, want model %s, window 7", name, got, want)
+		}
+	}
+}
+
+// The replying model reaches the caller even when the stream ends without a result.
+func TestClaudeStreamWithoutResultKeepsReplyingModel(t *testing.T) {
+	script := "printf '%s\\n' " + shQuote(
+		`{"type":"system","subtype":"init","session_id":"s1","model":"announced"}`,
+		`{"type":"assistant","message":{"model":"replying","content":[{"type":"text","text":"ok"}]}}`)
+	res := New().Run(context.Background(), &stdinEchoBackend{script: script}, RunOptions{}, nil)
+	if res.Error != nil || res.Text != "ok" || res.Usage.Model != "replying" {
+		t.Fatalf("result = %+v", res)
 	}
 }

@@ -814,9 +814,7 @@ func (d *daemon) runBackend(msg queuedMsg) {
 		// Only update model/usage from successful runs.
 		// On kill/error, system event may report a wrong default model.
 		if result.Error == nil {
-			if result.Usage.Model != "" {
-				current.ModelUsed = result.Usage.Model
-			}
+			current.ModelUsed = result.Usage.Model
 			if ctxWindow > 0 {
 				current.ContextWindow = ctxWindow
 			}
