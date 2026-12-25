@@ -78,7 +78,6 @@ type codexEvent struct {
 	Type     string          `json:"type"`
 	ThreadID string          `json:"thread_id,omitempty"`
 	Item     *codexItem      `json:"item,omitempty"`
-	Usage    *codexUsage     `json:"usage,omitempty"`
 	Message  json.RawMessage `json:"message,omitempty"`
 	Code     json.RawMessage `json:"code,omitempty"`
 }
@@ -121,9 +120,19 @@ type codexUsage struct {
 	OutputTokens      int `json:"output_tokens"`
 }
 
+func (u codexUsage) minus(v codexUsage) codexUsage {
+	return codexUsage{
+		InputTokens:       u.InputTokens - v.InputTokens,
+		CachedInputTokens: u.CachedInputTokens - v.CachedInputTokens,
+		OutputTokens:      u.OutputTokens - v.OutputTokens,
+	}
+}
+
 type codexSessionMeta struct {
 	Model         string
 	ContextWindow int
+	Usage         codexUsage  // tokens of the records read
+	before        *codexUsage // thread total before the first of them
 }
 
 // codexLeadRe reads the fixed leading keys Codex writes on every rollout record.
@@ -193,8 +202,8 @@ func codexSessionSize(threadID string) int64 {
 
 // readCodexRun reads the rollout bytes a run appended, from offset, in one pass: the failure
 // carried by its last complete task_complete (empty when the run completed without one or
-// wrote none), and the model and context window it ran with — Codex writes both in every
-// turn. Records of other kinds are skipped by their leading keys, undecoded; an unfinished
+// wrote none), and the model, context window and tokens it ran with — Codex writes them in
+// every turn. Records of other kinds are skipped by their leading keys, undecoded; an unfinished
 // trailing record is ignored.
 func readCodexRun(threadID string, offset int64) (terminal string, meta codexSessionMeta) {
 	path := LocateCodexRollout(threadID)
@@ -365,14 +374,8 @@ func (b *CodexBackend) ParseEvent(line []byte) ([]Event, bool) {
 		return nil, false
 
 	case "turn.completed":
-		var e Event
-		e.Type = EventResult
-		if ev.Usage != nil {
-			e.Usage.InputTokens = ev.Usage.InputTokens
-			e.Usage.OutputTokens = ev.Usage.OutputTokens
-			e.Usage.CacheRead = ev.Usage.CachedInputTokens
-		}
-		return single(e)
+		// Its usage is the thread's total; the run's own tokens come from the rollout.
+		return single(Event{Type: EventResult})
 
 	case "turn.started":
 		return nil, false // expected, no info
@@ -656,7 +659,9 @@ func parseCodexSessionMetaLine(line []byte, meta *codexSessionMeta) {
 			Type               string `json:"type"`
 			ModelContextWindow int    `json:"model_context_window"`
 			Info               *struct {
-				ModelContextWindow int `json:"model_context_window"`
+				ModelContextWindow int         `json:"model_context_window"`
+				Total              *codexUsage `json:"total_token_usage"`
+				Last               codexUsage  `json:"last_token_usage"`
 			} `json:"info,omitempty"`
 		}
 		if json.Unmarshal(entry.Payload, &ev) != nil {
@@ -666,6 +671,13 @@ func parseCodexSessionMetaLine(line []byte, meta *codexSessionMeta) {
 			meta.ContextWindow = ev.Info.ModelContextWindow
 		} else if ev.Type == "task_started" && ev.ModelContextWindow > 0 {
 			meta.ContextWindow = ev.ModelContextWindow
+		}
+		if ev.Info != nil && ev.Info.Total != nil {
+			if meta.before == nil {
+				before := ev.Info.Total.minus(ev.Info.Last)
+				meta.before = &before
+			}
+			meta.Usage = ev.Info.Total.minus(*meta.before)
 		}
 	case "turn_context":
 		var tc struct {

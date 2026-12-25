@@ -140,10 +140,13 @@ type Summary struct {
 	// Claude transcript never carries it and klax never estimates one, so it
 	// stays 0 (unknown) unless a real value is ever sourced from the stream.
 	ContextWindow int
+
+	usageID string // message whose usage was added last
 }
 
 type assistantMsg struct {
 	Message struct {
+		ID      string `json:"id"`
 		Model   string `json:"model"`
 		Content []struct {
 			Type string `json:"type"`
@@ -194,7 +197,9 @@ func (s *Summary) Add(l Line) {
 	if text.Len() > 0 {
 		s.FinalText = text.String()
 	}
-	if u := m.Message.Usage; u != nil {
+	// Every content block is its own line, repeating its message's id and usage.
+	if u := m.Message.Usage; u != nil && (m.Message.ID == "" || m.Message.ID != s.usageID) {
+		s.usageID = m.Message.ID
 		s.Usage.InputTokens += u.InputTokens
 		s.Usage.OutputTokens += u.OutputTokens
 		s.Usage.CacheReadTokens += u.CacheReadTokens

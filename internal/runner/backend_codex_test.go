@@ -149,3 +149,19 @@ func TestFindBinaryCodexHomePaths(t *testing.T) {
 		t.Fatalf("both: got %q, want %q", got, local)
 	}
 }
+
+// token_count totals span the thread; a resumed run reports only its own share.
+func TestCodexRunCountsOnlyItsOwnTokens(t *testing.T) {
+	count := func(total, last string) string {
+		return `{"timestamp":"t","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":` + total + `,"last_token_usage":` + last + `}}}` + "\n"
+	}
+	first := `{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10}`
+	prior := count(first, first)
+	writeRollout(t, "t4", prior+
+		count(`{"input_tokens":220,"cached_input_tokens":170,"output_tokens":15}`, `{"input_tokens":120,"cached_input_tokens":90,"output_tokens":5}`)+
+		count(`{"input_tokens":350,"cached_input_tokens":280,"output_tokens":22}`, `{"input_tokens":130,"cached_input_tokens":110,"output_tokens":7}`))
+	_, meta := readCodexRun("t4", int64(len(prior)))
+	if want := (codexUsage{InputTokens: 250, CachedInputTokens: 200, OutputTokens: 12}); meta.Usage != want {
+		t.Fatalf("usage = %+v, want %+v", meta.Usage, want)
+	}
+}

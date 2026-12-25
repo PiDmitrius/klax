@@ -148,3 +148,17 @@ func TestTailerAtEndSkipsExistingHistory(t *testing.T) {
 		t.Fatalf("appended lines = %q", lines)
 	}
 }
+
+func TestSummaryCountsMessageUsageOnce(t *testing.T) {
+	var s Summary
+	for _, id := range []string{"a", "a", "b"} {
+		line, ok := Parse([]byte(`{"type":"assistant","message":{"id":"` + id + `","content":[],"usage":{"input_tokens":2,"output_tokens":3}}}`))
+		if !ok {
+			t.Fatal("line rejected")
+		}
+		s.Add(line)
+	}
+	if s.Usage.InputTokens != 4 || s.Usage.OutputTokens != 6 {
+		t.Fatalf("usage = %+v", s.Usage)
+	}
+}
