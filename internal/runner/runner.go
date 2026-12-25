@@ -1053,8 +1053,8 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 		}
 	}
 
-	// The rollout is the canonical source of a codex terminal failure, model and
-	// window. The read is scoped to the bytes this run appended, so a resume that
+	// The rollout is the canonical source of a codex terminal failure, model,
+	// window and tokens. The read is scoped to the bytes this run appended, so a resume that
 	// dies without writing its own task_complete cannot inherit an older turn's
 	// error. On resumed runs codex may not re-emit thread.started, so sessionID
 	// falls back to the one we passed.
@@ -1067,6 +1067,11 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 			_ = buf.drain()
 			return RunResult{SessionID: sessionID, Error: errors.New(terminal)}
 		}
+		mergeUsage(ModelUsageInfo{
+			InputTokens:  codexMeta.Usage.InputTokens,
+			OutputTokens: codexMeta.Usage.OutputTokens,
+			CacheRead:    codexMeta.Usage.CachedInputTokens,
+		})
 	}
 
 	// Backend reported a failed turn mid-stream. Same narration-preserving

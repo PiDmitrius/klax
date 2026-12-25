@@ -13,7 +13,7 @@ import (
 
 // ClaudeBackend implements Backend for Claude Code CLI.
 //
-// Per-run parser state (reset in BuildCmd and on message_start):
+// Per-run parser state (reset in BuildCmd; the text flags also on message_start):
 //   - partialDeltaSeen: true once a text-delta has arrived. Used to skip
 //     the assistant event's text blocks under --include-partial-messages
 //     because they duplicate what was already streamed via deltas.
@@ -21,9 +21,15 @@ import (
 //     content block. Used to emit EventTextBoundary on the matching
 //     content_block_stop so the runner separates back-to-back text
 //     blocks with a paragraph break.
+//   - initModel: the model the CLI announced for the run.
+//   - model: the model of the main thread's latest reply.
+//   - usage: the main thread's tokens; each result reports only its own iteration.
 type ClaudeBackend struct {
 	partialDeltaSeen bool
 	inTextBlock      bool
+	initModel        string
+	model            string
+	usage            claudeMessageUsage
 }
 
 func (b *ClaudeBackend) Name() string { return "claude" }
@@ -78,8 +84,7 @@ func BuildClaudeArgs(opts RunOptions) []string {
 func (b *ClaudeBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 	// Reset per-run parser state on entry so a reused backend instance
 	// doesn't carry block-tracking from a prior turn.
-	b.partialDeltaSeen = false
-	b.inTextBlock = false
+	*b = ClaudeBackend{}
 	args := BuildClaudeArgs(opts)
 
 	bin := FindBinary("claude")
@@ -108,19 +113,27 @@ func (b *ClaudeBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 
 // claudeStreamEvent is the raw JSON from claude --output-format stream-json.
 type claudeStreamEvent struct {
-	Type            string                     `json:"type"`
-	Subtype         string                     `json:"subtype,omitempty"`
-	Name            string                     `json:"name,omitempty"`
-	Input           json.RawMessage            `json:"input,omitempty"`
-	Result          string                     `json:"result,omitempty"`
-	IsError         bool                       `json:"is_error,omitempty"`
-	SessionID       string                     `json:"session_id,omitempty"`
-	Model           string                     `json:"model,omitempty"`
-	ModelUsage      map[string]json.RawMessage `json:"modelUsage,omitempty"`
-	Message         *claudeMessage             `json:"message,omitempty"`
-	RateLimitInfo   *claudeRateLimitInfo       `json:"rate_limit_info,omitempty"`
-	Event           *claudeNestedEvent         `json:"event,omitempty"`
-	CompactMetadata *claudeCompactMetadata     `json:"compactMetadata,omitempty"`
+	Type            string                      `json:"type"`
+	Subtype         string                      `json:"subtype,omitempty"`
+	Name            string                      `json:"name,omitempty"`
+	Input           json.RawMessage             `json:"input,omitempty"`
+	Result          string                      `json:"result,omitempty"`
+	IsError         bool                        `json:"is_error,omitempty"`
+	SessionID       string                      `json:"session_id,omitempty"`
+	ParentToolUseID string                      `json:"parent_tool_use_id,omitempty"` // set on subagent messages
+	Model           string                      `json:"model,omitempty"`
+	Usage           *claudeMessageUsage         `json:"usage,omitempty"`
+	ModelUsage      map[string]claudeModelUsage `json:"modelUsage,omitempty"`
+	Message         *claudeMessage              `json:"message,omitempty"`
+	RateLimitInfo   *claudeRateLimitInfo        `json:"rate_limit_info,omitempty"`
+	Event           *claudeNestedEvent          `json:"event,omitempty"`
+	CompactMetadata *claudeCompactMetadata      `json:"compactMetadata,omitempty"`
+}
+
+// claudeModelUsage is one modelUsage entry of a result. Its token counters span the whole
+// session, across resumes, so only the window is read.
+type claudeModelUsage struct {
+	ContextWindow int `json:"contextWindow"`
 }
 
 // claudeCompactMetadata is the token-delta payload of a compact_boundary line.
@@ -159,9 +172,12 @@ type claudeRateLimitInfo struct {
 }
 
 type claudeMessage struct {
+	Model   string               `json:"model,omitempty"`
 	Content []claudeContentBlock `json:"content"`
-	Usage   *claudeMessageUsage  `json:"usage,omitempty"`
 }
+
+// claudeSyntheticModel marks messages the CLI wrote itself, without a model.
+const claudeSyntheticModel = "<synthetic>"
 
 type claudeMessageUsage struct {
 	InputTokens   int `json:"input_tokens"`
@@ -194,6 +210,9 @@ func (b *ClaudeBackend) ParseEvent(line []byte) ([]Event, bool) {
 					PostTokens: ev.CompactMetadata.PostTokens,
 				},
 			}}, true
+		}
+		if ev.Subtype == "init" {
+			b.initModel = ev.Model
 		}
 		return []Event{{
 			Type:      EventSystem,
@@ -274,6 +293,9 @@ func (b *ClaudeBackend) ParseEvent(line []byte) ([]Event, bool) {
 		if ev.Message == nil {
 			return nil, false
 		}
+		if m := ev.Message.Model; m != "" && m != claudeSyntheticModel && ev.ParentToolUseID == "" {
+			b.model = m
+		}
 		var out []Event
 		for _, block := range ev.Message.Content {
 			switch block.Type {
@@ -309,26 +331,28 @@ func (b *ClaudeBackend) ParseEvent(line []byte) ([]Event, bool) {
 		} else if ev.Result != "" {
 			e.Text = ev.Result
 		}
-		// Pick the model with the most output tokens (primary model).
-		bestOutput := -1
-		for modelName, raw := range ev.ModelUsage {
-			var mu struct {
-				InputTokens          int `json:"inputTokens"`
-				OutputTokens         int `json:"outputTokens"`
-				CacheReadInputTokens int `json:"cacheReadInputTokens"`
-				CacheCreationTokens  int `json:"cacheCreationInputTokens"`
-				ContextWindow        int `json:"contextWindow"`
-			}
-			if json.Unmarshal(raw, &mu) == nil && mu.OutputTokens > bestOutput {
-				bestOutput = mu.OutputTokens
-				e.Usage.Model = modelName
-				e.Usage.ContextWindow = mu.ContextWindow
-				e.Usage.InputTokens = mu.InputTokens
-				e.Usage.OutputTokens = mu.OutputTokens
-				e.Usage.CacheRead = mu.CacheReadInputTokens
-				e.Usage.CacheCreation = mu.CacheCreationTokens
-			}
+		if u := ev.Usage; u != nil {
+			b.usage.InputTokens += u.InputTokens
+			b.usage.OutputTokens += u.OutputTokens
+			b.usage.CacheRead += u.CacheRead
+			b.usage.CacheCreation += u.CacheCreation
 		}
+		e.Usage = ModelUsageInfo{
+			Model:         b.model,
+			InputTokens:   b.usage.InputTokens,
+			OutputTokens:  b.usage.OutputTokens,
+			CacheRead:     b.usage.CacheRead,
+			CacheCreation: b.usage.CacheCreation,
+		}
+		if e.Usage.Model == "" {
+			e.Usage.Model = b.initModel
+		}
+		mu, ok := ev.ModelUsage[e.Usage.Model]
+		if !ok && strings.HasPrefix(e.Usage.Model, b.initModel) {
+			// modelUsage is keyed by the announced name; a reply may carry its dated form.
+			mu = ev.ModelUsage[b.initModel]
+		}
+		e.Usage.ContextWindow = mu.ContextWindow
 		return []Event{e}, true
 	}
 
