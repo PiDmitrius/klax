@@ -175,18 +175,15 @@ func TestSettingsTextContainsBackendModelAndThinkSections(t *testing.T) {
 		Backend:        "codex",
 		ModelRequested: "gpt-5.6-sol",
 		Think:          "high",
-		Sandbox:        "on",
 	})
 
 	for _, want := range []string{
 		"⚙️ Движок:",
 		"🤖 Модель:",
 		"🧠 Мышление:",
-		"🔒 Sandbox:",
 		"<b>/backend_codex ✅</b>",
 		fmt.Sprintf("<b>/m_%s gpt-5.6-sol ✅</b>", d.modelsForBackend("codex")[0].alias),
 		"<b>/t_high high ✅</b>",
-		"<b>/sandbox_on ✅</b>",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("settings text missing %q in %q", want, text)
@@ -222,7 +219,6 @@ func TestSettingsTextShowsGroupModeSectionInGroupChat(t *testing.T) {
 		Backend:        "codex",
 		ModelRequested: "gpt-5.6-sol",
 		Think:          "high",
-		Sandbox:        "off",
 	})
 
 	for _, want := range []string{
@@ -274,7 +270,6 @@ func TestSessionCreatedTextIncludesSettingsHint(t *testing.T) {
 			Backend:        "codex",
 			ModelRequested: "gpt-5.6-sol",
 			Think:          "high",
-			Sandbox:        "off",
 		},
 	)
 
@@ -283,28 +278,6 @@ func TestSessionCreatedTextIncludesSettingsHint(t *testing.T) {
 	}
 	if strings.Contains(text, "📂 <code>") {
 		t.Fatalf("klaxID text should not include cwd: %q", text)
-	}
-	if !strings.Contains(text, "🔒 Sandbox: <code>off</code>") {
-		t.Fatalf("klaxID text should include sandbox mode: %q", text)
-	}
-}
-
-func TestSandboxTextListsOnBeforeOff(t *testing.T) {
-	d := newTestDaemon(t)
-	chatID := "tg:test"
-	d.store.UpdateScopeDefaults(chatID, func(def *session.ScopeDefaults) {
-		def.Sandbox = "off"
-	})
-
-	text := d.sandboxText(chatID, &session.Session{Sandbox: "off"})
-
-	onIdx := strings.Index(text, "/sandbox_on")
-	offIdx := strings.Index(text, "/sandbox_off")
-	if onIdx == -1 || offIdx == -1 {
-		t.Fatalf("sandbox options missing in %q", text)
-	}
-	if onIdx > offIdx {
-		t.Fatalf("sandbox_on should be listed before sandbox_off in %q", text)
 	}
 }
 
@@ -363,12 +336,11 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	parentCWD := d.sessionCWD(parent)
 	d.enableGroupChat(parent, parentCWD)
 	// The parent's own settings, as if set via /backend, /model, /think,
-	// /sandbox, /tty on the group before the thread was ever touched.
+	// /tty on the group before the thread was ever touched.
 	d.store.UpdateScopeDefaults(parent, func(def *session.ScopeDefaults) {
 		def.Backend = "codex"
 		def.ModelRequested = "gpt-5.6-sol"
 		def.Think = "xhigh"
-		def.Sandbox = "off"
 		def.TTY = true
 		def.GroupAttachmentMode = "any"
 	})
@@ -403,7 +375,7 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 		t.Fatalf("thread must inherit the parent's attachment trigger setting, got %+v", threadDef)
 	}
 	if threadDef.Backend != "codex" || threadDef.ModelRequested != "gpt-5.6-sol" || threadDef.Think != "xhigh" ||
-		threadDef.Sandbox != "off" || !threadDef.TTY {
+		!threadDef.TTY {
 		t.Fatalf("thread should inherit the parent's scope defaults, got %+v", threadDef)
 	}
 

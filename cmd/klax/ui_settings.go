@@ -32,10 +32,8 @@ type uiSettings struct {
 	// from the requested default) and the backend session id. Both empty until the first response.
 	ModelUsed     string               `json:"model_used,omitempty"`
 	BackendID     string               `json:"backend_id,omitempty"`
-	Sandbox       string               `json:"sandbox"`
 	TTY           bool                 `json:"tty"`
-	CWD           string               `json:"cwd"`           // absolute; the UI abbreviates it with home
-	SystemPrompt  string               `json:"system_prompt"` // additional backend instructions
+	CWD           string               `json:"cwd"` // absolute; the UI abbreviates it with home
 	Busy          bool                 `json:"busy"`
 	BackendLocked bool                 `json:"backend_locked"` // first message already sent
 	CWDLocked     bool                 `json:"cwd_locked"`     // first message already sent
@@ -57,10 +55,8 @@ type uiSettingsPatch struct {
 	Backend        *string `json:"backend"`
 	ModelRequested *string `json:"model_requested"`
 	Think          *string `json:"think"`
-	Sandbox        *string `json:"sandbox"`
 	TTY            *bool   `json:"tty"`
 	CWD            *string `json:"cwd"`
-	SystemPrompt   *string `json:"system_prompt"`
 	// Groups is a whole-set replacement (the settings field edits the list as one value), so an
 	// empty non-nil slice clears every group.
 	Groups *[]string `json:"groups"`
@@ -100,7 +96,7 @@ func settingsFail(w http.ResponseWriter, err error) {
 // apply after creation (an all-nil patch means "just create with defaults").
 func draftHasFields(p uiSettingsPatch) bool {
 	return p.Name != nil || p.Backend != nil || p.ModelRequested != nil || p.Think != nil ||
-		p.Sandbox != nil || p.TTY != nil || p.CWD != nil || p.SystemPrompt != nil || p.Groups != nil
+		p.TTY != nil || p.CWD != nil || p.Groups != nil
 }
 
 func validOption(entries []modelEntry, value string) bool {
@@ -128,10 +124,8 @@ func (d *daemon) uiSessionSettings(sk string, klaxID string) (*uiSettings, bool)
 		Think:          sess.Think,
 		ModelUsed:      sess.ModelUsed,
 		BackendID:      sess.BackendID,
-		Sandbox:        effectiveSandboxMode(def, sess),
 		TTY:            sess.TTY,
 		CWD:            sess.CWD,
-		SystemPrompt:   sess.SystemPrompt,
 		Busy:           d.isSessionBusy(sk, klaxID),
 		BackendLocked:  sess.Messages > 0,
 		CWDLocked:      sess.Messages > 0,
@@ -144,7 +138,7 @@ func (d *daemon) uiSessionSettings(sk string, klaxID string) (*uiSettings, bool)
 
 // uiDraftSettings builds the settings view for the "new session" draft dialog — a
 // session that does not exist yet (no klax_id). It mirrors exactly what createSession
-// would seed (scope-default backend/model/think/sandbox/tty + the default cwd), so
+// would seed (scope-default backend/model/think/tty + the default cwd), so
 // "confirm with no changes" produces the same session the old immediate-create did.
 // backendOverride previews a different backend's option lists while the draft is open;
 // switching backends resets the model/think choices (they are backend-specific).
@@ -172,7 +166,6 @@ func (d *daemon) uiDraftSettings(sk, chatID, backendOverride string) *uiSettings
 		Backend:        backend,
 		ModelRequested: model,
 		Think:          think,
-		Sandbox:        effectiveSandboxMode(def, nil),
 		TTY:            tty,
 		CWD:            d.defaultSessionCWD(chatID, sk),
 		TTYAvailable:   backend == "claude",
@@ -238,29 +231,29 @@ func (d *daemon) applyUISessionSettingsCore(sk string, klaxID string, p uiSettin
 }
 
 // resolvedPatch is a validated settings patch: the raw patch plus the resolved string values whose
-// computation needs I/O or backend context (name, cwd, prompt, effective backend). It is the SINGLE
+// computation needs I/O or backend context (name, cwd, effective backend). It is the SINGLE
 // bridge between validation (validateSettingsPatch) and mutation (applySettingsPatch), used by both
 // the settings-edit path and the atomic new-session path so there is ONE source of validation truth.
 type resolvedPatch struct {
-	p                 uiSettingsPatch
-	name, cwd, prompt string
-	backend           string
-	backendChanged    bool
-	groups            []string
+	p              uiSettingsPatch
+	name, cwd      string
+	backend        string
+	backendChanged bool
+	groups         []string
 }
 
 // validateSettingsPatch validates `p` against `cur`'s current state (`backend` = its effective
 // backend, `busy` gates run-affecting changes) and resolves the derived values. It performs the cwd
 // filesystem check here so the later mutation holds no lock during I/O. It never mutates `cur`.
 func (d *daemon) validateSettingsPatch(cur *session.Session, backend string, busy bool, p uiSettingsPatch) (resolvedPatch, error) {
-	r := resolvedPatch{p: p, name: cur.Name, cwd: cur.CWD, prompt: cur.SystemPrompt, backend: backend}
+	r := resolvedPatch{p: p, name: cur.Name, cwd: cur.CWD, backend: backend}
 	if p.Name != nil {
 		r.name = strings.TrimSpace(*p.Name)
 		if r.name == "" {
 			return r, &uiErr{status: http.StatusBadRequest, msg: "Имя не может быть пустым"}
 		}
 	}
-	touchesRun := p.Backend != nil || p.ModelRequested != nil || p.Think != nil || p.Sandbox != nil || p.TTY != nil || p.CWD != nil || p.SystemPrompt != nil
+	touchesRun := p.Backend != nil || p.ModelRequested != nil || p.Think != nil || p.TTY != nil || p.CWD != nil
 	if touchesRun && busy {
 		return r, &uiErr{status: http.StatusConflict, code: "session-busy", msg: "Сессия занята — параметры запуска нельзя менять до завершения."}
 	}
@@ -293,9 +286,6 @@ func (d *daemon) validateSettingsPatch(cur *session.Session, backend string, bus
 		empty := ""
 		r.p.Think = &empty
 	}
-	if p.Sandbox != nil && *p.Sandbox != "on" && *p.Sandbox != "off" {
-		return r, &uiErr{status: http.StatusBadRequest, msg: "sandbox: on или off"}
-	}
 	if p.TTY != nil && *p.TTY && r.backend != "claude" {
 		return r, &uiErr{status: http.StatusBadRequest, msg: "TTY доступен только для claude"}
 	}
@@ -308,9 +298,6 @@ func (d *daemon) validateSettingsPatch(cur *session.Session, backend string, bus
 			return r, &uiErr{status: http.StatusBadRequest, msg: err.Error()}
 		}
 		r.cwd = cwd
-	}
-	if p.SystemPrompt != nil {
-		r.prompt = strings.TrimSpace(*p.SystemPrompt) // empty clears the append-prompt
 	}
 	if p.Groups != nil {
 		// A group is a view label, not a run parameter: free to change at any time, busy or not.
@@ -347,17 +334,11 @@ func applySettingsPatch(cur *session.Session, r resolvedPatch) {
 	if p.Think != nil {
 		cur.Think = *p.Think
 	}
-	if p.Sandbox != nil {
-		cur.Sandbox = *p.Sandbox
-	}
 	if p.TTY != nil {
 		cur.TTY = *p.TTY
 	}
 	if p.CWD != nil {
 		cur.CWD = r.cwd
-	}
-	if p.SystemPrompt != nil {
-		cur.SystemPrompt = r.prompt
 	}
 	if p.Groups != nil {
 		cur.Groups = r.groups

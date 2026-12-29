@@ -19,13 +19,6 @@ type UserIdentity struct {
 	CWD         string `json:"cwd,omitempty"`      // default working directory for this user's new DM/UI sessions
 }
 
-// BackendConfig holds per-backend settings.
-type BackendConfig struct {
-	PermissionMode string `json:"permission_mode"` // claude: acceptEdits | bypassPermissions | auto
-	Sandbox        string `json:"sandbox"`         // codex: read-only | workspace-write | danger-full-access
-	FullAuto       bool   `json:"full_auto"`       // codex: --full-auto shortcut
-}
-
 // AuditHookConfig is one synchronous audit boundary executable. Command is
 // executed directly (never through a shell) and receives one JSON event on stdin.
 type AuditHookConfig struct {
@@ -48,12 +41,7 @@ type Config struct {
 	DefaultCWD    string  `json:"default_cwd"`
 	SourceDir     string  `json:"source_dir"` // path to klax source for local builds
 
-	// Legacy field — migrated to Backends["claude"].PermissionMode on load.
-	PermissionMode string `json:"permission_mode,omitempty"`
-
-	// Backend settings.
-	DefaultBackend string                   `json:"default_backend"` // "claude" (default) or "codex"
-	Backends       map[string]BackendConfig `json:"backends"`
+	DefaultBackend string `json:"default_backend"` // "claude" (default) or "codex"
 
 	MaxToken        string  `json:"mx_token"`
 	MaxAllowedUsers []int64 `json:"mx_allowed_users"` // MAX user IDs
@@ -109,26 +97,6 @@ func (c *Config) GetUITitle() string {
 	return "klax"
 }
 
-// BackendFor returns config for a named backend, falling back to legacy fields.
-func (c *Config) BackendFor(name string) BackendConfig {
-	if c.Backends != nil {
-		if bc, ok := c.Backends[name]; ok {
-			if name == "codex" && !bc.FullAuto && bc.Sandbox == "" {
-				bc.Sandbox = "danger-full-access"
-			}
-			return bc
-		}
-	}
-	// Fallback: build from legacy fields.
-	if name == "claude" {
-		return BackendConfig{PermissionMode: c.PermissionMode}
-	}
-	if name == "codex" {
-		return BackendConfig{Sandbox: "danger-full-access"}
-	}
-	return BackendConfig{}
-}
-
 func Dir() string {
 	if d := os.Getenv("KLAX_CONFIG_DIR"); d != "" {
 		return d
@@ -146,12 +114,6 @@ func Load() (*Config, error) {
 	var c Config
 	if err := json.Unmarshal(data, &c); err != nil {
 		return nil, err
-	}
-	// Migrate legacy permission_mode into backends.
-	if c.Backends == nil && c.PermissionMode != "" {
-		c.Backends = map[string]BackendConfig{
-			"claude": {PermissionMode: c.PermissionMode},
-		}
 	}
 	return normalize(&c), nil
 }
@@ -174,15 +136,6 @@ func normalize(c *Config) *Config {
 	}
 	if c.DefaultBackend == "" {
 		c.DefaultBackend = "claude"
-	}
-	if c.Backends == nil {
-		c.Backends = make(map[string]BackendConfig)
-	}
-	if _, ok := c.Backends["claude"]; !ok {
-		c.Backends["claude"] = BackendConfig{}
-	}
-	if _, ok := c.Backends["codex"]; !ok {
-		c.Backends["codex"] = BackendConfig{}
 	}
 	if c.AllowedUsers == nil {
 		c.AllowedUsers = []int64{}

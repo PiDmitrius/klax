@@ -250,9 +250,20 @@ func (s *Store) Replay() (reenqueue, recover []Turn, err error) {
 // InboundLog returns every accepted turn (enq text + files + marker), in turn_seq
 // order, regardless of terminal state — the source for the reload-history merge.
 func (s *Store) InboundLog() ([]Turn, error) {
+	turns, _, err := s.InboundSnapshot()
+	return turns, err
+}
+
+// InboundSnapshot returns the turns and the latest acceptance or completion
+// time (Unix nanoseconds, zero if absent) from the same queue projection.
+func (s *Store) InboundSnapshot() ([]Turn, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.turns()
+	turns, err := s.turns()
+	if err != nil {
+		return nil, 0, err
+	}
+	return turns, s.queue.lastActivity, nil
 }
 
 // turns returns the per-seq Turns (latest state) in turn_seq order, as a copy the caller may
@@ -272,11 +283,12 @@ func (s *Store) turns() ([]Turn, error) {
 // projection reads just the complete records appended since the last read; a path that now
 // holds another file, or a shorter one, is folded again from zero.
 type queueProjection struct {
-	info   os.FileInfo
-	offset int64
-	byseq  map[int64]*Turn
-	maxSeq int64
-	turns  []Turn // sorted snapshot of byseq, rebuilt when a record is folded
+	info         os.FileInfo
+	offset       int64
+	byseq        map[int64]*Turn
+	maxSeq       int64
+	lastActivity int64
+	turns        []Turn // sorted snapshot of byseq, rebuilt when a record is folded
 }
 
 // refreshQueue folds the records appended to queue.jsonl since the last call. A torn line
@@ -360,6 +372,7 @@ func (q *queueProjection) fold(r record) {
 		}
 		t.Origin, t.Read = r.Origin, r.Read
 		t.enqueued = true
+		q.lastActivity = max(q.lastActivity, r.TS)
 	case "run":
 		t.Last, t.Reason = r.Ev, r.Reason
 		t.Backend, t.BackendID, t.PromptDigest, t.FromEvent = r.Backend, r.BackendID, r.PromptDigest, r.FromEvent
@@ -374,6 +387,9 @@ func (q *queueProjection) fold(r record) {
 		}
 	case "done", "err":
 		t.Last, t.Reason, t.CtxWindow = r.Ev, r.Reason, r.CtxWindow
+		if t.enqueued {
+			q.lastActivity = max(q.lastActivity, r.TS)
+		}
 	case "hook":
 		if r.Status != "error" {
 			return
@@ -383,6 +399,7 @@ func (q *queueProjection) fold(r record) {
 		})
 		if r.Hook == "audit.turn.start" {
 			t.Last, t.Reason = "err", r.Reason
+			q.lastActivity = max(q.lastActivity, r.TS)
 		}
 	}
 }

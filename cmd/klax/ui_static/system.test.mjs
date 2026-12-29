@@ -4,18 +4,34 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { setHome, tildePath } from "./base.js";
 import { fmtDate, fmtTime, mdSafe } from "./markdown.js";
+import * as still from "./still.mjs";
 
 function harness(){
   const rows = [];
-  const body = { append: (...values) => rows.push(...values), appendChild() {} };
-  const modal = { classList: { contains: () => true } };
+  function element(){
+    return {
+      children: [], dataset: {}, classList: { contains: () => true },
+      append(...nodes){ this.children.push(...nodes); },
+      replaceChildren(...nodes){ this.children = nodes; },
+    };
+  }
+  const body = {
+    append(...values){
+      for(const row of values){
+        const [label, wrapper] = row.children, value = wrapper.children[0];
+        rows.push({label:label.textContent, value:value.textContent || value});
+      }
+    },
+    replaceChildren(...values){ rows.length = 0; this.append(...values); }
+  };
+  const modal = element();
   const context = vm.createContext({
-    rows, tildePath, fmtDate, fmtTime, isReadOnly: () => true, clearTimeout() {}, setTimeout: () => 0,
-    document: { getElementById: id => id === "sysbody" ? body : modal, createElement: () => ({}) },
+    ...still, rows, tildePath, fmtDate, fmtTime, isReadOnly: () => true, clearTimeout() {}, setTimeout: () => 0,
+    document: { getElementById: id => id === "sysbody" ? body : modal, createElement: element },
   });
   const source = readFileSync(new URL("./system.js", import.meta.url), "utf8")
     .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
-  vm.runInContext(source + '\nrow = (label, value) => ({ label, value });', context);
+  vm.runInContext(source, context);
   return { rows, run: code => vm.runInContext(code, context) };
 }
 
@@ -24,7 +40,7 @@ test("source directory stays absolute in data and is abbreviated for display", (
   setHome("/home/u");
   try {
     h.run('render({ update: { source_dir: "/home/u/work/klax" } })');
-    assert.equal(h.rows.find(r => r.label === "Исходник").value, "~/work/klax");
+    assert.equal(h.rows.find(r => r.label === "Исходники").value, "~/work/klax");
     assert.equal(h.run("lastData.update.source_dir"), "/home/u/work/klax");
   } finally { setHome(""); }
 });
@@ -34,12 +50,12 @@ test("system display orders elapsed time, CPU time, current and peak RSS", () =>
   h.run(`render({ version: "0.9.0", started_at: new Date(2001, 1, 3, 4, 5, 6).toISOString(), uptime_sec: 990,
     cpu_time_sec: 72, rss_bytes: 46.125 * 1024 * 1024, rss_peak_bytes: Math.round(1.1 * 1024 ** 3), platform: "linux/amd64", update: {} })`);
   const values = Object.fromEntries(h.rows.map(r => [r.label, r.value]));
-  assert.equal(values["Запущен"], "2001.02.03 04:05:06");
-  assert.deepEqual(h.rows.slice(2, 6).map(r => r.label), ["Работает", "Занят", "Рабочая RAM", "Максимум RAM"]);
-  assert.equal(values["Работает"], "16 мин 30 с");
-  assert.equal(values["Занят"], "1 мин 12 с");
-  assert.equal(values["Рабочая RAM"], "46.1 МиБ");
-  assert.equal(values["Максимум RAM"], "1.1 ГиБ");
+  assert.equal(values["Запуск"], "2001.02.03 04:05:06");
+  assert.deepEqual(h.rows.slice(2, 6).map(r => r.label), ["Время работы", "Время CPU", "Память", "Пик памяти"]);
+  assert.equal(values["Время работы"], "16 мин 30 с");
+  assert.equal(values["Время CPU"], "1 мин 12 с");
+  assert.equal(values["Память"], "46.1 МиБ");
+  assert.equal(values["Пик памяти"], "1.1 ГиБ");
   assert.equal(Object.hasOwn(values, "Процесс"), false);
 });
 
@@ -47,9 +63,9 @@ test("unavailable resource metrics remain unknown", () => {
   const h = harness();
   h.run('render({ rss_bytes: null, rss_peak_bytes: null, cpu_time_sec: null, update: {} })');
   const values = Object.fromEntries(h.rows.map(r => [r.label, r.value]));
-  assert.equal(values["Рабочая RAM"], "—");
-  assert.equal(values["Максимум RAM"], "—");
-  assert.equal(values["Занят"], "—");
+  assert.equal(values["Память"], "—");
+  assert.equal(values["Пик памяти"], "—");
+  assert.equal(values["Время CPU"], "—");
 });
 
 test("durations retain CPU fractions and carry rounded seconds", () => {

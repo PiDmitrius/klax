@@ -1,57 +1,101 @@
-// modal.js — themed confirm/prompt dialog (replaces native confirm/prompt): Escape and
-// backdrop click cancel, danger styling for destructive OK, focus management. Resolves to
-// false/null on cancel; true (confirm) or the entered string (prompt) on OK.
+// The page stays locked until the last dialog closes, including nested confirmations.
 import { hasCoarsePointer } from "./base.js";
 
-export function showModal(opts){
-  return new Promise(resolve => {
-    const m = document.getElementById("modal");
-    const inp = m.querySelector(".modal-input");
-    const ok = m.querySelector(".modal-ok");
-    const cancel = m.querySelector(".modal-cancel");
-    const box = m.querySelector(".modal-box");
-    const previousFocus = document.activeElement;
-    m.querySelector(".modal-msg").textContent = opts.message || "";
-    if(opts.input){ inp.classList.remove("hidden"); inp.value = opts.value || ""; }
-    else inp.classList.add("hidden");
-    ok.textContent = opts.okText || "OK";
-    ok.classList.toggle("danger", !!opts.danger);
-    m.classList.remove("hidden");
-    // A confirmation owns focus, but no action is implicitly selected: :focus-visible is deliberately
-    // browser/input-modality dependent, so focusing either button made its outline appear at random.
-    // The neutral box is the stable initial target; the first Tab moves to Cancel.
-    setTimeout(() => { if(opts.input){ inp.focus(); inp.select(); } else box.focus({ preventScroll: true }); }, 0);
-    function done(result){
-      m.classList.add("hidden");
-      ok.onclick = cancel.onclick = m.onclick = null;
-      document.removeEventListener("keydown", onKey, true);
-      // Run after the closing click's default action; otherwise some browsers focus the clicked
-      // (now hidden) button again after this handler and undo the restoration.
-      setTimeout(() => {
-        if(typeof opts.returnFocus === "function"){ opts.returnFocus(); return; }
-        const target = opts.returnFocus || previousFocus;
-        const mobileText = hasCoarsePointer() && target && target.matches && target.matches("input, textarea, [contenteditable=true]");
-        if(!mobileText && target && target.isConnected && target.focus){
-          try { target.focus({ preventScroll: true }); } catch(e){ target.focus(); }
-        }
-      }, 0);
-      resolve(result);
-    }
-    function onKey(e){
-      if(e.key === "Escape"){ e.preventDefault(); done(opts.input ? null : false); }
-      else if(opts.input && e.key === "Enter" && e.target === inp){ e.preventDefault(); done(inp.value); }
-      else if(e.key === "Tab"){
-        const items = opts.input ? [inp, cancel, ok] : [cancel, ok];
-        const i = items.indexOf(document.activeElement);
-        const next = e.shiftKey ? (i <= 0 ? items.length - 1 : i - 1) : (i < 0 || i === items.length - 1 ? 0 : i + 1);
-        e.preventDefault(); items[next].focus();
+const dialogs = [];
+let syncCover;
+
+export function setMenuOpen(root, open){
+  const menu = root.querySelector(".sselect-menu");
+  root.classList.toggle("open", open);
+  root.querySelector(".sselect-btn").setAttribute("aria-expanded", String(open));
+  menu.classList.toggle("hidden", !open);
+  if(open) menu.scrollIntoView({block:"nearest", behavior:"smooth"});
+}
+
+export function initDialogs(onCover){
+  syncCover = onCover;
+  document.addEventListener("keydown", e => {
+    const top = dialogs.at(-1);
+    if(!top || e.defaultPrevented) return;
+    if(e.key === "Escape"){
+      e.preventDefault();
+      const menu = top.root.querySelector(".sselect.open");
+      if(menu){ setMenuOpen(menu, false); menu.querySelector(".sselect-btn").focus({preventScroll:true}); }
+      else top.dismiss();
+    } else if(e.key === "Tab"){
+      const items = [...top.root.querySelectorAll("button:enabled, a[href], input:enabled, textarea:enabled")]
+        .filter(el => el.getClientRects().length);
+      const i = items.indexOf(document.activeElement);
+      if(i < 0 || (e.shiftKey ? i === 0 : i === items.length - 1)){
+        e.preventDefault();
+        items[e.shiftKey ? items.length-1 : 0]?.focus();
       }
     }
-    ok.onclick = () => done(opts.input ? inp.value : true);
-    cancel.onclick = () => done(opts.input ? null : false);
-    m.onclick = (e) => { if(e.target === m) done(opts.input ? null : false); };
-    document.addEventListener("keydown", onKey, true);
   });
 }
-export function uiConfirm(message, okText, danger, returnFocus){ return showModal({ message, okText, danger, returnFocus }); }
-export function uiPrompt(message, value){ return showModal({ message, input: true, value }); }
+
+export function openDialog(root, dismiss, {returnFocus = document.activeElement} = {}){
+  const previous = dialogs.at(-1);
+  if(previous) previous.root.inert = true;
+  else {
+    document.getElementById("app").inert = true;
+    syncCover();
+  }
+  dialogs.push({root, dismiss, returnFocus});
+  root.classList.remove("hidden");
+  root.querySelector(".modal-body").scrollTop = 0;
+  // Neither a selection drag ending outside the box nor the rest of a double click that has opened the
+  // dialog is a backdrop click.
+  let backdrop = false;
+  root.onpointerdown = e => { backdrop = e.target === root; };
+  root.onpointerup = e => { backdrop = backdrop && e.target === root; };
+  root.onclick = e => {
+    if((backdrop && e.target === root && e.detail < 2) || e.target.closest(".modal-close")){ dismiss(); return; }
+    const menu = root.querySelector(".sselect.open");
+    if(menu && !menu.contains(e.target)) setMenuOpen(menu, false);
+  };
+  root.querySelector(".modal-box").focus({preventScroll:true});
+}
+
+export function closeDialog(root){
+  if(root.classList.contains("hidden")) return;
+  // A daemon restart can dismiss the system window under its confirmation.
+  while(dialogs.at(-1).root !== root) dialogs.at(-1).dismiss();
+  const {returnFocus} = dialogs.pop();
+  root.onpointerdown = root.onpointerup = root.onclick = null;
+  root.classList.add("hidden");
+  root.inert = false;
+  const previous = dialogs.at(-1);
+  if(previous) previous.root.inert = false;
+  else {
+    document.getElementById("app").inert = false;
+    syncCover();
+  }
+  // Wait for the closing click's default action before restoring focus.
+  setTimeout(() => {
+    if(previous !== dialogs.at(-1)) return;
+    if(typeof returnFocus === "function"){ returnFocus(); return; }
+    if(!returnFocus?.isConnected || returnFocus.closest(".hidden, [inert]")) return;
+    if(hasCoarsePointer() && returnFocus.matches("input, textarea, [contenteditable=true]")) return;
+    returnFocus.focus({preventScroll:true});
+  }, 0);
+}
+
+export function uiConfirm(message, okText, danger){
+  return new Promise(resolve => {
+    const m = document.getElementById("modal");
+    const ok = m.querySelector(".modal-ok");
+    const cancel = m.querySelector(".modal-cancel");
+    m.querySelector(".modal-msg").textContent = message;
+    ok.textContent = okText;
+    ok.classList.toggle("danger", !!danger);
+    function done(result){
+      ok.onclick = cancel.onclick = null;
+      closeDialog(m);
+      resolve(result);
+    }
+    ok.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+    openDialog(m, cancel.onclick);
+  });
+}

@@ -294,19 +294,6 @@ func TestAttachmentsAnyCommandPersistsMode(t *testing.T) {
 	}
 }
 
-func TestSandboxAnyIsRejected(t *testing.T) {
-	d := newTestDaemon(t)
-	chatID := "tg:test"
-	sk := d.sessionKey(chatID)
-	d.store.Ensure(sk, "default", t.TempDir(), d.fallbackScopeDefaults())
-
-	d.handleCommand(chatID, "m1", "/sandbox any")
-
-	if got := d.store.Active(sk).Sandbox; got == "any" {
-		t.Fatal("/sandbox any must not persist an unsupported sandbox mode")
-	}
-}
-
 func TestAttachmentsCommandsRequireAllowListedGroupUser(t *testing.T) {
 	for _, command := range []string{"/attachments", "/attachments any", "/attachments_any"} {
 		if isGroupCommand(command) {

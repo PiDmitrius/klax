@@ -55,7 +55,7 @@ export function initAuth(start){
       input.value = "";
       if(message) message.textContent = "";
       started = true;
-      start();
+      start(access.user);
     } catch(_){ fail("Не удалось связаться с сервером. Попробуйте ещё раз."); }
     finally { checking = false; button.disabled = false; }
   };

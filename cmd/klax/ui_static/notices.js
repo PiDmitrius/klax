@@ -1,4 +1,5 @@
 import { copyText, flashCopied } from "./base.js";
+import { flow } from "./motion.js";
 
 export function noticeSeverity(text, requested){
   if(requested === "error" || requested === "warning" || requested === "info") return requested;
@@ -14,8 +15,6 @@ export function noticeText(text){
   return String(text || "").replace(/^\s*(?:✅|❌|⛔|⚠️?|⏳|🔄)\s*/u, "");
 }
 
-const severityIcon = { info: "ⓘ", warning: "⚠", error: "✕" };
-
 export function dismissNotice(el, immediate){
   if(!el || el._dismissing) return;
   el._dismissing = true;
@@ -26,8 +25,8 @@ export function dismissNotice(el, immediate){
     el.style.height = el.offsetHeight + "px";
     void el.offsetHeight;
     el.classList.add("collapse");
-    el._collapseTimer = setTimeout(() => el.remove(), 300);
-  }, 350);
+    el._collapseTimer = setTimeout(() => el.remove(), 250);
+  }, 450);
 }
 
 export function showNotice(text, opts){
@@ -39,7 +38,9 @@ export function showNotice(text, opts){
   el.className = "notify " + severity;
   el.setAttribute("data-severity", severity);
   const icon = document.createElement("span");
-  icon.className = "notify-icon"; icon.setAttribute("aria-hidden", "true"); icon.textContent = severityIcon[severity];
+  icon.className = severity === "error" ? "notify-icon cross" : "notify-icon";
+  icon.setAttribute("aria-hidden", "true");
+  if(severity !== "error") icon.textContent = severity === "warning" ? "⚠" : "ⓘ";
   const body = document.createElement("span");
   body.className = "notify-text"; body.textContent = cleanText;
   const copy = document.createElement("button");
@@ -50,6 +51,7 @@ export function showNotice(text, opts){
   container.appendChild(el);
   void el.offsetHeight;
   el.classList.add("visible");
+  if(el.previousElementSibling) flow([el], false); // the ones above make room for it
   el._timer = setTimeout(() => dismissNotice(el), severity === "error" ? 7000 : severity === "warning" ? 6000 : 5000);
   const live = container.querySelectorAll(".notify:not(.fade-out)");
   for(let i = 0; i < live.length - 10; i++) dismissNotice(live[i], true);

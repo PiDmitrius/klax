@@ -99,8 +99,8 @@ func TestEnqueueToSessionRendersMessengerDMInReadModel(t *testing.T) {
 	d.enqueueToSession("tg:1", "100", "hi there", nil, klaxID, "") // mapped messenger DM: no nonce
 
 	found := false
-	rows, _, _ := d.readModelBuild("user:alice", sess)
-	for _, ut := range rows {
+	model, _ := d.readModelBuild("user:alice", sess)
+	for _, ut := range model.rows {
 		if ut.Role == "user" && ut.Text == "hi there" {
 			found = true
 		}
@@ -132,8 +132,8 @@ func TestEnqueueToSessionRendersInboundImageAsMarkdown(t *testing.T) {
 	d.enqueueToSession("tg:1", "100", "", []attachment{{filename: "image.png", data: png}}, klaxID, "")
 
 	found := false
-	rows, _, _ := d.readModelBuild("user:alice", sess)
-	for _, ut := range rows {
+	model, _ := d.readModelBuild("user:alice", sess)
+	for _, ut := range model.rows {
 		if ut.Role != "user" {
 			continue
 		}
@@ -174,8 +174,8 @@ func TestAbortSessionMarksQueuedTurnsErrInReadModel(t *testing.T) {
 	}
 
 	errs := 0
-	rows, _, _ := d.readModelBuild("user:alice", sess)
-	for _, ut := range rows {
+	model, _ := d.readModelBuild("user:alice", sess)
+	for _, ut := range model.rows {
 		if ut.State == "err" {
 			errs++
 		}

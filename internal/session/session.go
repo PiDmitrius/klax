@@ -20,9 +20,8 @@ type ScopeDefaults struct {
 	Backend        string `json:"backend,omitempty"`
 	ModelRequested string `json:"model_requested,omitempty"`
 	Think          string `json:"think,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"` // "on" | "off"
-	TTY            bool   `json:"tty,omitempty"`     // drive Claude through klax tty
-	CWD            string `json:"cwd,omitempty"`     // working directory for the next new session
+	TTY            bool   `json:"tty,omitempty"` // drive Claude through klax tty
+	CWD            string `json:"cwd,omitempty"` // working directory for the next new session
 	// YM threads inherit group mode once, then evolve independently. Keep that
 	// per-thread state with the thread's sessions instead of materializing every
 	// discovered thread in config.json's explicit group_chats registry.
@@ -42,8 +41,7 @@ type Session struct {
 	ModelUsed      string `json:"model_used,omitempty"`      // model the backend last reported
 	ModelRequested string `json:"model_requested,omitempty"` // model the user selected
 	Think          string `json:"think,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"` // "on" | "off"
-	TTY            bool   `json:"tty,omitempty"`     // drive Claude through klax tty
+	TTY            bool   `json:"tty,omitempty"` // drive Claude through klax tty
 	ContextWindow  int    `json:"ctx_window,omitempty"`
 	ContextUsed    int    `json:"ctx_used,omitempty"`
 	Messages       int    `json:"messages"` // user message count
@@ -55,9 +53,8 @@ type Session struct {
 	// Durable read positions "<turn_seq>.<block_seq>" per access role: the highest block the user
 	// has read, so unread state survives reloads and restarts; block -1 is the turn's user message.
 	// Empty means nothing read yet.
-	ReadPos      string `json:"read_pos,omitempty"`
-	ReadPosRO    string `json:"read_pos_ro,omitempty"`
-	SystemPrompt string `json:"system_prompt,omitempty"` // additional backend instructions
+	ReadPos   string `json:"read_pos,omitempty"`
+	ReadPosRO string `json:"read_pos_ro,omitempty"`
 }
 
 // FormatReadPos renders a read position.
@@ -449,9 +446,6 @@ func (s *Store) EnsureScopeDefaults(chatID string, fallback ScopeDefaults) *Scop
 	if def.Backend == "" {
 		def.Backend = fallback.Backend
 	}
-	if def.Sandbox == "" {
-		def.Sandbox = fallback.Sandbox
-	}
 	return cloneDefaults(def)
 }
 
@@ -596,9 +590,6 @@ func (s *Store) Ensure(chatID, name, cwd string, defaults ScopeDefaults) *Sessio
 	if def.Backend == "" {
 		def.Backend = defaults.Backend
 	}
-	if def.Sandbox == "" {
-		def.Sandbox = defaults.Sandbox
-	}
 	for _, sess := range cs.Sessions {
 		if sess.Active {
 			return cloneSession(sess)
@@ -615,7 +606,6 @@ func (s *Store) Ensure(chatID, name, cwd string, defaults ScopeDefaults) *Sessio
 		Backend:        def.Backend,
 		ModelRequested: def.ModelRequested,
 		Think:          def.Think,
-		Sandbox:        def.Sandbox,
 		TTY:            def.TTY,
 	}
 	cs.Sessions = append(cs.Sessions, sess)
@@ -630,9 +620,6 @@ func (s *Store) New(chatID, name, cwd string, defaults ScopeDefaults) *Session {
 	if def.Backend == "" {
 		def.Backend = defaults.Backend
 	}
-	if def.Sandbox == "" {
-		def.Sandbox = defaults.Sandbox
-	}
 	for _, sess := range cs.Sessions {
 		sess.Active = false
 	}
@@ -644,7 +631,6 @@ func (s *Store) New(chatID, name, cwd string, defaults ScopeDefaults) *Session {
 		Backend:        def.Backend,
 		ModelRequested: def.ModelRequested,
 		Think:          def.Think,
-		Sandbox:        def.Sandbox,
 		TTY:            def.TTY,
 	}
 	cs.Sessions = append(cs.Sessions, sess)

@@ -4,11 +4,12 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { TurnModel, ordLess } from "./model.js";
 import { cursorEpoch, cursorSeq } from "./events.js";
+import * as still from "./still.mjs";
 
 function harness(){
   const requests = [], painted = [], statuses = [], focused = [];
   const context = vm.createContext({
-    TurnModel, ordLess, cursorEpoch, cursorSeq, console, setTimeout, clearTimeout, AbortController,
+    ...still, TurnModel, ordLess, cursorEpoch, cursorSeq, console, setTimeout, clearTimeout, AbortController,
     api: url => new Promise(resolve => requests.push({ url, resolve })),
     parsePos: () => 0,
     selectionInLog: () => false, saveSelection: () => null, restoreSelection(){},
@@ -19,18 +20,20 @@ function harness(){
   });
   const source = readFileSync(new URL("./app.js", import.meta.url), "utf8")
     .replace(/^import .*;\n/gm, "")
-    .split('\napplyTheme((() =>')[0];
+    .split('\nconst modules = mountLayout(')[0];
   vm.runInContext(source + `
+    const chat = new Chat({querySelector: s => document.getElementById(s.slice(1))}, () => refreshStrip());
+    chat.editor = {input:null, saveDraft(){}, loadDraft(){}};
     sessionList = ["1", "2", "3"].map(id => ({ klax_id: id }));
     after = "1.0";
     loaded[1] = true;
-    rememberScroll = () => {};
-    restoreScroll = () => {};
-    refreshStrip = () => painted.push(["tab", active]);
-    focusComposer = () => focused.push(active);
-    showTranscriptStatus = (message = "", retry = false) => statuses.push([active, message, retry]);
-    rerenderStructural = klaxId => { if(klaxId === active && loaded[klaxId]) painted.push(["log", klaxId]); };
-    globalThis.select = selectSession;
+    chat.rememberScroll = () => {};
+    chat.restoreScroll = () => {};
+    refreshStrip = () => painted.push(["tab", chat.active]);
+    chat.focusComposer = () => focused.push(chat.active);
+    chat.showTranscriptStatus = (message = "", retry = false) => statuses.push([chat.active, message, retry]);
+    chat.rerenderStructural = klaxId => { if(klaxId === chat.active && loaded[klaxId]) painted.push(["log", klaxId]); };
+    globalThis.select = chat.selectSession.bind(chat);
     globalThis.ready = klaxId => !!loaded[klaxId];
     globalThis.read = klaxId => readThrough[klaxId];
     globalThis.setSessions = ids => { sessionList = ids.map(id => ({ klax_id: id })); };
@@ -120,4 +123,47 @@ test("closing a session during initial pagination cannot restore it", async () =
   h.respond(1);
   await first;
   assert.equal(h.context.ready("2"), false);
+});
+
+test("separate timelines keep their scroll, draft and action target across a selection", async () => {
+  const { context } = harness();
+  const Chat = vm.runInContext("Chat", context);
+  const calls = [];
+  context.api = async (path, opts) => {
+    calls.push([path, JSON.parse(opts.body)]);
+    return {ok:true};
+  };
+  context.isReadOnly = () => false;
+  vm.runInContext("loaded[2] = loaded[3] = true", context);
+  function open(){
+    const log = {scrollTop:0, scrollHeight:900, clientHeight:400};
+    const view = new Chat({querySelector: s => s==="#log" ? log : null}, () => {});
+    const drafts = new Map(), input = {value:""};
+    view.editor = {
+      input,
+      saveDraft(id){ drafts.set(id, input.value); },
+      loadDraft(id){ input.value = drafts.get(id) || ""; },
+    };
+    view.showTranscriptStatus = view.focusComposer = view.rerenderStructural = () => {};
+    return view;
+  }
+  const left = open(), right = open();
+  await left.selectSession("1");
+  await right.selectSession("2");
+  left.editor.input.value = "draft";
+  left.log.scrollTop = 90;
+  left.stick = false;
+  right.editor.input.value = "other";
+  right.log.scrollTop = 300;
+  await left.selectSession("3");
+  assert.equal(left.editor.input.value, "");
+  assert.equal(right.active, "2");
+  assert.equal(right.editor.input.value, "other");
+  assert.equal(right.log.scrollTop, 300);
+  assert.equal(left.stopTurn("1", "run", 9), false);
+  await right.stopTurn("2", "enq", 7);
+  assert.deepEqual(calls, [["/api/cancel", {klax_id:"2", turn_seq:7}]]);
+  await left.selectSession("1");
+  assert.equal(left.editor.input.value, "draft");
+  assert.equal(left.log.scrollTop, 90);
 });

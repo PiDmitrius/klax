@@ -137,9 +137,7 @@
         "cwd": {"type": "string", "description": "Backend working directory."},
         "model_requested": {"type": "string", "description": "Explicit per-session model override, when configured."},
         "think": {"type": "string", "description": "Explicit reasoning or thinking override, when configured."},
-        "sandbox": {"type": "string", "description": "Requested backend sandbox mode, when configured."},
-        "tty": {"type": "boolean", "description": "Whether klax launched the backend through its TTY integration."},
-        "system_prompt": {"type": "string", "description": "Additional system prompt appended to the backend's own, supplied by the operator."}
+        "tty": {"type": "boolean", "description": "Whether klax launched the backend through its TTY integration."}
       }
     },
     "result": {

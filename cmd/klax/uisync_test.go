@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/PiDmitrius/klax/internal/config"
 	"github.com/PiDmitrius/klax/internal/history"
 	"github.com/PiDmitrius/klax/internal/ids"
+	"github.com/PiDmitrius/klax/internal/promptcanon"
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
@@ -92,7 +94,7 @@ func (f *syncFixture) attach(klaxID string, id string) {
 	f.write(id)
 }
 
-// write appends transcript lines (user text "u:…", assistant text otherwise) to a session file.
+// write appends transcript lines (user text "u:…", a whole record "{…}", assistant text otherwise) to a session file.
 func (f *syncFixture) write(id string, lines ...string) {
 	f.t.Helper()
 	fh, err := os.OpenFile(filepath.Join(f.dir, id+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
@@ -104,6 +106,8 @@ func (f *syncFixture) write(id string, lines ...string) {
 		var rec string
 		if text, ok := strings.CutPrefix(l, "u:"); ok {
 			rec = fmt.Sprintf(`{"type":"user","message":{"content":%q},"timestamp":"2026-10-04T10:00:%02dZ"}`, text, f.event%60)
+		} else if strings.HasPrefix(l, "{") {
+			rec = l
 		} else {
 			rec = fmt.Sprintf(`{"type":"assistant","message":{"content":[{"type":"text","text":%q}]},"timestamp":"2026-10-04T10:00:%02dZ"}`, l, f.event%60)
 		}
@@ -499,6 +503,83 @@ func TestSyncChangesBatchCancellation(t *testing.T) {
 	})
 }
 
+func TestSyncActivityMatchesReload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSyncFixture(t)
+		at, tabs := f.state()
+		if tabs[0].LastActivity != 0 || strings.Contains(f.do("GET", "/api/state", "").Body.String(), "last_activity") {
+			t.Fatal("empty session has activity")
+		}
+		st := f.d.sessionStore("user:alice", f.klaxID)
+		var latest int64
+		check := func(step string, want int64) {
+			t.Helper()
+			c := f.changes(at)
+			at = c.At
+			var patch uiSessionInfo
+			for _, e := range c.Events {
+				if e.Tabs != nil {
+					t.Fatalf("%s changed manual order", step)
+				}
+				if e.Tab != nil {
+					if err := json.Unmarshal(e.Tab, &patch); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			published := want
+			if want == latest {
+				published = 0
+			}
+			if _, fresh := f.state(); fresh[0].LastActivity != want || patch.LastActivity != published {
+				t.Fatalf("%s: patch %d, state %d, want %d after %d", step, patch.LastActivity, fresh[0].LastActivity, want, latest)
+			}
+			latest = want
+		}
+		later := func() int64 {
+			time.Sleep(100 * time.Millisecond) // the order within a second counts as well
+			return time.Now().UnixNano()
+		}
+		record := func(role, content string, at int64) {
+			f.write("s1", fmt.Sprintf(`{"type":%q,"message":{"content":%s},"timestamp":%q}`, role, content, time.Unix(0, at).Format(time.RFC3339Nano)))
+		}
+
+		seq, _, _, _, err := st.Enqueue("ui:alice", "", "", "queued", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted := time.Now().UnixNano()
+		check("accepted", accepted)
+		if err := st.MarkRunMeta(seq, "claude", "s1", promptcanon.Digest("queued"), 0); err != nil {
+			t.Fatal(err)
+		}
+		record("user", `"queued"`, later())
+		if !f.d.reconcileBindings("user:alice", f.klaxID, "claude", "s1", "/tmp/proj") {
+			t.Fatal("the turn is not bound to its record")
+		}
+		check("started", accepted)
+		record("assistant", `[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"ls"}}]`, later())
+		check("tool call", accepted)
+		said := later()
+		record("assistant", `[{"type":"text","text":"progress"}]`, said)
+		check("message", said)
+		record("assistant", `[{"type":"tool_use","id":"b","name":"Bash","input":{"command":"ls"}}]`, later())
+		check("tool call after the message", said)
+		later()
+		if err := st.MarkErr(seq, turnErrBackendFailed, 0); err != nil {
+			t.Fatal(err)
+		}
+		check("ended", time.Now().UnixNano())
+
+		f.d.sessStores = nil
+		f.d.uiHub = newUIHub()
+		f.s.tokens["tok"] = uiAccess{User: "alice", ReadOnly: true}
+		if _, fresh := f.state(); fresh[0].LastActivity != latest {
+			t.Fatalf("new reader got %d, want %d", fresh[0].LastActivity, latest)
+		}
+	})
+}
+
 func TestSyncRenameSendsOnlyTheName(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
@@ -723,7 +804,11 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 		f.d.store.UpdateSession("user:test", klaxID, func(s *session.Session) { s.BackendID = id })
 	}
 	big := f.d.store.New("user:test", "big", f.dir, session.ScopeDefaults{Backend: "codex"}).KlaxID
-	_, marker, _, _, err := f.d.getRunner("user:test", big).store.Enqueue("ui:test", "", "n", "question", nil)
+	store := f.d.getRunner("user:test", big).store
+	seq, marker, _, _, err := store.Enqueue("ui:test", "", "n", "question", nil)
+	if err == nil {
+		err = errors.Join(store.MarkRun(seq), store.MarkDone(seq, 0))
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -754,7 +839,7 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	unread := func(klaxID string) int {
+	tab := func(klaxID string) uiSessionInfo {
 		t.Helper()
 		var state struct{ Sessions []uiSessionInfo }
 		if err := json.Unmarshal([]byte(get("/api/state")), &state); err != nil {
@@ -762,16 +847,16 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 		}
 		for _, s := range state.Sessions {
 			if s.KlaxID == klaxID {
-				return s.Unread
+				return s
 			}
 		}
 		t.Fatalf("no session %s", klaxID)
-		return 0
+		return uiSessionInfo{}
 	}
-	early := unread(big)
+	early := tab(big)
 	notIndexed("state")
-	if early != 0 {
-		t.Fatalf("unread before indexing = %d", early)
+	if early.Unread != 0 || early.LastActivity == 0 {
+		t.Fatalf("before indexing: unread %d, activity %d", early.Unread, early.LastActivity)
 	}
 	if w := get("/api/transcript?klax_id=" + f.klaxID); !strings.Contains(w, "answer small") {
 		t.Fatalf("window = %s", w)
@@ -786,7 +871,7 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 	if w := get("/api/transcript?klax_id=" + big); !strings.Contains(w, "answer big") {
 		t.Fatalf("window = %s", w)
 	}
-	if unread(big) == 0 {
-		t.Fatal("the indexed session has no unread count")
+	if ready := tab(big); ready.Unread == 0 || ready.LastActivity != early.LastActivity {
+		t.Fatalf("after indexing: unread %d, activity %d", ready.Unread, ready.LastActivity)
 	}
 }

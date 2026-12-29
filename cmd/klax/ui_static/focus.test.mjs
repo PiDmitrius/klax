@@ -12,10 +12,11 @@ function harness(coarse){
   };
   const document = { visibilityState: "visible", activeElement: null, getElementById: () => input };
   const source = readFileSync(new URL("./app.js", import.meta.url), "utf8")
-    .replace(/^import .*;\n/gm, "").split('\napplyTheme((() =>')[0];
+    .replace(/^import .*;\n/gm, "").split('\nconst modules = mountLayout(')[0];
   const context = vm.createContext({ TurnModel, document, hasCoarsePointer: () => coarse });
-  vm.runInContext(source, context);
-  return { calls, input, document, select: () => context.focusComposer(), show: () => context.resetMobileComposerFocus() };
+  const chat = vm.runInContext(source + "\nnew Chat({querySelector: () => null})", context);
+  chat.editor = {input};
+  return { calls, input, document, select: () => chat.focusComposer(), show: () => chat.resetMobileComposerFocus() };
 }
 
 test("mobile initial selection clears pre-existing composer focus without opening the keyboard", () => {

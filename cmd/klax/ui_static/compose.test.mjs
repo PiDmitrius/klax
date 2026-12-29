@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import { bindButtonActivation } from "./base.js";
+import * as still from "./still.mjs";
 
 let pageCounter=0;
 function composer(store = new Map()){
@@ -19,6 +20,7 @@ function composer(store = new Map()){
       click(){ this.clicks=(this.clicks||0)+1; },
       setAttribute(k,v){ attributes[k]=v; },
       getAttribute(k){ return attributes[k]; },
+      getBoundingClientRect(){ return {height:0}; },
       focus(){ ctx.document.activeElement=this; this.fire("focus"); },
       blur(){ this.blurs=(this.blurs||0)+1; if(ctx.document.activeElement===this) ctx.document.activeElement=null; },
       children: [],
@@ -38,16 +40,38 @@ function composer(store = new Map()){
     get length(){ return store.size; },
   };
   let active = 42;
-  const deps = {getActive:()=>active, readOnly:()=>false, notice:s=>notices.push(s)};
+  const deps = {getActive:()=>active, readOnly:()=>false, offline:()=>false, notice:s=>notices.push(s)};
   const source=readFileSync(new URL("./compose.js",import.meta.url),"utf8").replace(/^import .*;$/gm,"").replace(/export /g,"");
-  const ctx={document:{getElementById:id=>elements[id]||null,createElement:()=>element("chip")}, api:(...args)=>{ apiCalls.push(args); return new Promise((resolve,reject)=>{ pending.push({resolve,reject}); args[1].signal.addEventListener("abort",()=>reject(new Error("aborted"))); }); },localStorage,crypto:{randomUUID:()=>pageID},AbortController,FormData,URL,getToken:()=>"",hasCoarsePointer:()=>false,bindButtonActivation,performance:{now:()=>1},setTimeout:(fn,ms)=>{if(ms===3000) cancelCallback=fn; return setTimeout(fn,ms);},clearTimeout};
-  runInNewContext(source+"\nthis.inspectFiles=()=>files.length; this.initialize=initCompose; this.access=updateComposerAccess; this.submit=send;",ctx);
-  ctx.initialize(deps);
+  const ctx={...still, document:{getElementById:id=>elements[id]||null,createElement:()=>element("chip")}, api:(...args)=>{ apiCalls.push(args); return new Promise((resolve,reject)=>{ pending.push({resolve,reject}); args[1].signal.addEventListener("abort",()=>reject(new Error("aborted"))); }); },localStorage,crypto:{randomUUID:()=>pageID},AbortController,FormData,Blob,URL,attachLimit:()=>100,getToken:()=>"",hasCoarsePointer:()=>false,bindButtonActivation,performance:{now:()=>1},setTimeout:(fn,ms)=>{if(ms===3000) cancelCallback=fn; return setTimeout(fn,ms);},clearTimeout};
+  runInNewContext(source,ctx);
+  const root={querySelector:s=>elements[s.slice(1)]||null};
+  const editor=ctx.initCompose(root,deps);
+  ctx.inspectFiles=()=>elements.chips.children.length;
+  ctx.access=editor.updateComposerAccess;
+  ctx.submit=editor.send;
+  ctx.loadDraft=editor.loadDraft;
+  ctx.saveDraft=editor.saveDraft;
   return {ctx,elements,apiCalls,pending,notices,store,localStorage,deps,
     revealCancel(){ cancelCallback(); },
     switchTo(next){ ctx.saveDraft(active); active=next; ctx.loadDraft(active); ctx.access(false); },
   };
 }
+
+// A picked file; the test ends its reading: read() with its bytes, lose() with an error.
+function picked(name,text,size=text.length){
+  const file={name,size,type:"text/plain",reads:0};
+  const bytes=new Promise((resolve,reject)=>{ file.read=()=>resolve(new TextEncoder().encode(text).buffer); file.lose=()=>reject(new Error("gone")); });
+  file.arrayBuffer=()=>{ file.reads++; return bytes; };
+  return file;
+}
+const settled=()=>new Promise(resolve=>setTimeout(resolve,2));
+function choose(h,...files){ h.elements.file.files=files; h.elements.file.fire("change"); }
+async function attach(h,text){
+  const file=picked("note.txt",text);
+  file.read(); choose(h,file); await settled();
+}
+const chips=h=>h.elements.chips.children.map(c=>c.querySelector(".nm").textContent);
+const sentFiles=body=>Promise.all(body.getAll("files").map(async f=>f.name+"="+await f.text()));
 
 test("protected composer disables controls and rejects keyboard, send and attachment events",async()=>{
   const {ctx,elements,apiCalls,deps}=composer();
@@ -105,6 +129,24 @@ test("one pending send keeps the exact draft read-only and blocks every input pa
   assert.equal(elements.input.readOnly,false);
   assert.equal(elements.sendbtn.disabled,false);
   assert.equal(h.store.size,0);
+});
+
+test("two editors send to their own sessions and unlock independently",async()=>{
+  const {ctx,elements,apiCalls,pending}=composer();
+  const input={value:"second",addEventListener(){}};
+  const other=ctx.initCompose({querySelector:s=>s==="#input"?input:null},{getActive:()=>73,readOnly:()=>false,offline:()=>false});
+  const first=ctx.submit(), second=other.send();
+  assert.deepEqual(apiCalls.map(([,opts])=>{
+    const {klax_id,text}=JSON.parse(opts.body);
+    return [klax_id,text];
+  }),[[42,"hello"],[73,"second"]]);
+  pending[1].resolve({status:204}); await second;
+  assert.equal(input.value,"");
+  assert.equal(input.readOnly,false);
+  assert.equal(elements.input.value,"hello");
+  assert.equal(elements.input.readOnly,true);
+  pending[0].resolve({status:204}); await first;
+  assert.equal(elements.input.value,"");
 });
 
 for(const failure of ["http", "network", "body", "unexpected-success", "timeout"]){
@@ -169,8 +211,7 @@ test("failed attachment send retains files and access changes survive completion
   const h=composer();
 
   h.elements.input.value="";
-  h.elements.file.files=[new Blob(["contents"],{type:"text/plain"})];
-  h.elements.file.fire("change");
+  await attach(h,"contents");
   const flight=h.ctx.submit(h.deps);
   h.elements.chips.children[0].querySelector(".rm").fire("click");
   assert.equal(h.ctx.inspectFiles(),1);
@@ -184,6 +225,104 @@ test("failed attachment send retains files and access changes survive completion
   assert.equal(h.apiCalls[1][1].body.get("nonce"),h.apiCalls[0][1].body.get("nonce"));
   h.pending[1].resolve({status:204}); await retry;
   assert.equal(h.ctx.inspectFiles(),0);
+});
+
+test("attachments go as the copies read when they were added, in the order of choosing",async()=>{
+  const h=composer(), {elements}=h;
+  const [red,green,blue,pasted,dropped]=["red","green","blue","pasted","dropped"].map(text=>picked(text==="pasted"?"":"screen.png",text));
+  choose(h,red,green,blue);
+  elements.input.fire("paste",{clipboardData:{items:[{kind:"string"},{kind:"file",getAsFile:()=>pasted}]}});
+  elements.cbar.fire("drop",{dataTransfer:{files:[dropped]}});
+  for(const file of [dropped,blue,pasted,green,red]){ file.read(); await settled(); }
+  assert.deepEqual(chips(h),["screen.png","screen.png","screen.png","pasted.png","screen.png"]);
+  elements.chips.children[1].querySelector(".rm").fire("click");
+  const want=["screen.png=red","screen.png=blue","pasted.png=pasted","screen.png=dropped"];
+  const first=h.ctx.submit();
+  assert.deepEqual(await sentFiles(h.apiCalls[0][1].body),want);
+  h.pending[0].reject(new Error("offline")); await first;
+  const retry=h.ctx.submit();
+  assert.deepEqual(await sentFiles(h.apiCalls[1][1].body),want);
+  h.pending[1].resolve({status:204}); await retry;
+  assert.deepEqual([red,green,blue,pasted,dropped].map(f=>f.reads),[1,1,1,1,1]);
+});
+
+test("a message sent at once waits for its files, also from a session left behind",async()=>{
+  const h=composer(), slow=picked("slow.txt","slow"), quick=picked("quick.txt","quick");
+  choose(h,slow,quick); quick.read();
+  const flight=h.ctx.submit();
+  assert.equal(h.elements.input.readOnly,true);
+  await settled();
+  assert.equal(h.apiCalls.length,0);
+  h.switchTo(7);
+  assert.deepEqual(chips(h),[]);
+  await attach(h,"other");
+  slow.read(); await settled();
+  assert.deepEqual(chips(h),["note.txt"]);
+  assert.equal(h.apiCalls.length,1);
+  assert.equal(h.apiCalls[0][1].body.get("klax_id"),"42");
+  assert.deepEqual(await sentFiles(h.apiCalls[0][1].body),["slow.txt=slow","quick.txt=quick"]);
+  h.pending[0].resolve({status:204}); await flight;
+  h.switchTo(42);
+  assert.deepEqual(chips(h),[]);
+});
+
+test("a file that cannot be read is named and taken out, and its message stays",async()=>{
+  const h=composer(), good=picked("good.txt","good"), bad=picked("bad.txt","bad");
+  choose(h,bad,good); good.read();
+  const flight=h.ctx.submit();
+  bad.lose(); await flight; await settled();
+  assert.equal(h.apiCalls.length,0);
+  assert.equal(h.notices.length,1);
+  assert.match(h.notices[0],/«bad\.txt»/);
+  assert.equal(h.elements.input.value,"hello");
+  assert.equal(h.elements.input.readOnly,false);
+  assert.deepEqual(chips(h),["good.txt"]);
+  const retry=h.ctx.submit();
+  assert.deepEqual(await sentFiles(h.apiCalls[0][1].body),["good.txt=good"]);
+  h.pending[0].resolve({status:204}); await retry;
+});
+
+for(const end of ["read","lose"]){
+  test(`a slow file shows by name and can be removed before its reading ends: ${end}`,async()=>{
+    const h=composer(), slow=picked("slow.txt","slow");
+    choose(h,slow);
+    assert.deepEqual(chips(h),[]);
+    await settled();
+    assert.deepEqual(chips(h),["slow.txt"]);
+    h.elements.chips.children[0].querySelector(".rm").fire("click");
+    await attach(h,"kept");
+    slow[end](); await settled();
+    assert.deepEqual(chips(h),["note.txt"]);
+    assert.deepEqual(h.notices,[]);
+    const flight=h.ctx.submit();
+    assert.deepEqual(await sentFiles(h.apiCalls[0][1].body),["note.txt=kept"]);
+    h.pending[0].resolve({status:204}); await flight;
+  });
+}
+
+test("cancelling a send unlocks the composer while a file is still being read",async()=>{
+  const h=composer(), slow=picked("slow.txt","slow");
+  choose(h,slow);
+  const flight=h.ctx.submit(); h.revealCancel(); h.elements.sendbtn.fire("click"); await flight;
+  assert.equal(h.apiCalls.length,0);
+  assert.equal(h.elements.input.readOnly,false);
+  slow.read(); await settled();
+  const retry=h.ctx.submit();
+  assert.deepEqual(await sentFiles(h.apiCalls[0][1].body),["slow.txt=slow"]);
+  h.pending[0].resolve({status:204}); await retry;
+});
+
+test("attachments past the request limit are refused by name and never read",async()=>{
+  const h=composer(), a=picked("a.txt","a",60), b=picked("b.txt","b",41), c=picked("c.txt","c",40);
+  [a,b,c].forEach(f=>f.read());
+  choose(h,a,b,c); await settled();
+  assert.deepEqual(chips(h),["a.txt","c.txt"]);
+  assert.equal(b.reads,0);
+  assert.equal(h.notices.length,1);
+  assert.match(h.notices[0],/«b\.txt»/);
+  h.elements.chips.children[0].querySelector(".rm").fire("click");
+  choose(h,b); await settled();
+  assert.deepEqual(chips(h),["c.txt","b.txt"]);
 });
 
 test("storage refusal leaves the draft editable and sends no request",async()=>{
@@ -455,6 +594,50 @@ test("independent browser tabs cannot overwrite drafts for the same session",()=
   assert.deepEqual(entries(first).map(e=>e.text).sort(),["first tab edit","second tab"]);
 });
 
+for(const text of ["", "with a file"]){
+  test(`attachments of an unconfirmed message are named once after a reload: text=${!!text}`,async()=>{
+    const h=composer(); typeDraft(h,text);
+    await attach(h,"contents");
+    const flight=h.ctx.submit(); h.pending[0].reject(new Error("offline")); await flight;
+    const next=composer(h.store), notices=[];
+    const recover=()=>next.ctx.recoverOutbox({isLive:()=>true,notice:s=>notices.push(s)});
+    assert.equal(recover(),text?1:0);
+    assert.match(notices.at(-1),/«note\.txt».*Проверьте, дошло ли сообщение/);
+    assert.equal(notices.length,text?2:1);
+    if(text) return;
+    recover();
+    assert.equal(notices.length,1);
+    assert.equal(h.store.size,0);
+  });
+}
+
+for(const end of ["cancel","lose"]){
+  test(`a message whose request never went out stays an unsent draft: ${end}`,async()=>{
+    const h=composer(), slow=picked("slow.txt","slow");
+    typeDraft(h,"draft"); choose(h,slow);
+    const flight=h.ctx.submit();
+    if(end==="lose") slow.lose(); else { h.revealCancel(); h.elements.sendbtn.fire("click"); }
+    await flight;
+    assert.equal(h.apiCalls.length,0);
+    assert.deepEqual(entries(h).map(e=>[e.text,e.sent,e.files]),[["draft",false,undefined]]);
+    const notices=[];
+    assert.equal(composer(h.store).ctx.recoverOutbox({isLive:()=>true,notice:s=>notices.push(s)}),1);
+    assert.equal(notices.length,1);
+  });
+}
+
+test("an unconfirmed message stays marked while it is sent again",async()=>{
+  const h=composer(); typeDraft(h,"text"); await attach(h,"contents");
+  const first=h.ctx.submit(); h.pending[0].reject(new Error("offline")); await first;
+  const [sent]=entries(h);
+  h.elements.input.fire("input"); h.switchTo(7); h.switchTo(42);
+  assert.deepEqual(entries(h),[sent]);
+  const retry=h.ctx.submit();
+  assert.deepEqual(entries(h),[sent]);
+  h.pending[1].resolve({status:204}); await retry;
+  assert.equal(h.store.size,0);
+});
+
 test("two tabs editing the same recovered draft preserve both versions",()=>{
   const original=composer(); typeDraft(original,"original");
   const first=restored(original.store), second=restored(original.store);
@@ -532,13 +715,13 @@ for(const text of ["", "unchanged text"]){
   for(const edit of ["add", "remove"]){
     test(`attachment ${edit} after cancellation rotates nonce: text=${!!text}`,async()=>{
       const h=composer(); typeDraft(h,text);
-      h.elements.file.files=[new Blob(["first"],{type:"text/plain"})]; h.elements.file.fire("change");
+      await attach(h,"first");
       const first=h.ctx.submit(h.deps); h.revealCancel(); h.elements.sendbtn.fire("click"); await first;
       if(edit==="add"){
-        h.elements.file.files=[new Blob(["second"],{type:"text/plain"})]; h.elements.file.fire("change");
+        await attach(h,"second");
       } else {
         h.elements.chips.children[0].querySelector(".rm").fire("click");
-        if(!text){ h.elements.file.files=[new Blob(["replacement"],{type:"text/plain"})]; h.elements.file.fire("change"); }
+        if(!text) await attach(h,"replacement");
       }
       h.switchTo(7); h.switchTo(42);
       const second=h.ctx.submit(h.deps);
@@ -641,8 +824,7 @@ for(const outcome of ["accept", "reject", "cancel", "timeout"]){
     assert.equal(h.elements.input.readOnly,false);
     assert.equal(h.elements.cbar.getAttribute("aria-busy"),"false");
     typeDraft(h,"second draft");
-    h.elements.file.files=[new Blob(["attachment"],{type:"text/plain"})];
-    h.elements.file.fire("change");
+    await attach(h,"attachment");
     assert.equal(h.ctx.inspectFiles(),1);
     const second=h.ctx.submit(h.deps);
     assert.equal(h.apiCalls.length,2);
@@ -676,6 +858,16 @@ for(const outcome of ["accept", "reject", "cancel", "timeout"]){
     assert.equal(h.elements.input.readOnly,false);
   });
 }
+
+test("the send button names a lost connection, but not while it is busy",async()=>{
+  const h=composer(), {ctx,elements:{sendbtn},deps}=h;
+  deps.offline=()=>true; ctx.access(false);
+  assert.equal(sendbtn.title,"Отправить — нет соединения с сервером");
+  const flight=ctx.submit(deps);
+  assert.equal(sendbtn.title,"Отправка…");
+  deps.offline=()=>false; h.pending[0].resolve({status:204}); await flight;
+  assert.equal(sendbtn.getAttribute("aria-label"),"Отправить");
+});
 
 test("background cancellation timer and completion preserve mobile editing in another session",async()=>{
   const h=composer(); h.ctx.hasCoarsePointer=()=>true;

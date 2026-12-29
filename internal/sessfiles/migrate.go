@@ -36,7 +36,6 @@ type legacySession struct {
 	ModelOverride          string   `json:"model_override"`
 	ThinkOverride          string   `json:"think_override"`
 	EffortOverride         string   `json:"effort_override"`
-	Sandbox                string   `json:"sandbox"`
 	ClaudeTTY              bool     `json:"claude_tty"`
 	ContextWindow          int      `json:"ctx_window"`
 	ContextUsed            int      `json:"ctx_used"`
@@ -46,14 +45,12 @@ type legacySession struct {
 	ReadThroughBlock       int      `json:"read_through_block"`
 	ReaderReadThroughTurn  int64    `json:"reader_read_through_turn"`
 	ReaderReadThroughBlock int      `json:"reader_read_through_block"`
-	AppendSystemPrompt     string   `json:"append_system_prompt"`
 }
 
 type legacyDefaults struct {
 	Backend             string `json:"backend"`
 	Model               string `json:"model"`
 	Think               string `json:"think"`
-	Sandbox             string `json:"sandbox"`
 	ClaudeTTY           bool   `json:"claude_tty"`
 	CWD                 string `json:"cwd"`
 	GroupMode           *bool  `json:"group_mode"`
@@ -263,12 +260,11 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 			out[i] = &session.Session{
 				KlaxID: mapping[key][i].KlaxID, BackendID: o.ID, Name: o.Name, CWD: o.CWD,
 				LastUsed: o.LastUsed, Active: o.Active, Backend: o.Backend,
-				ModelUsed: o.Model, ModelRequested: o.ModelOverride, Think: think, Sandbox: o.Sandbox,
+				ModelUsed: o.Model, ModelRequested: o.ModelOverride, Think: think,
 				TTY: o.ClaudeTTY, ContextWindow: o.ContextWindow, ContextUsed: o.ContextUsed,
 				Messages: o.Messages, Groups: o.Groups,
-				ReadPos:      session.FormatReadPos(o.ReadThroughTurn, o.ReadThroughBlock),
-				ReadPosRO:    session.FormatReadPos(o.ReaderReadThroughTurn, o.ReaderReadThroughBlock),
-				SystemPrompt: o.AppendSystemPrompt,
+				ReadPos:   session.FormatReadPos(o.ReadThroughTurn, o.ReadThroughBlock),
+				ReadPosRO: session.FormatReadPos(o.ReaderReadThroughTurn, o.ReaderReadThroughBlock),
 			}
 		}
 		chats[key] = &session.ChatSessions{Sessions: out}
@@ -280,7 +276,7 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 			mode = "any"
 		}
 		scope[key] = &session.ScopeDefaults{
-			Backend: o.Backend, ModelRequested: o.Model, Think: o.Think, Sandbox: o.Sandbox,
+			Backend: o.Backend, ModelRequested: o.Model, Think: o.Think,
 			TTY: o.ClaudeTTY, CWD: o.CWD, GroupMode: o.GroupMode, GroupVerbose: o.GroupVerbose,
 			GroupAttachmentMode: mode,
 		}

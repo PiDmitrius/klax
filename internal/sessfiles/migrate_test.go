@@ -20,7 +20,7 @@ const legacyStoreJSON = `{
        "model": "claude-sonnet-x", "model_override": "sonnet", "think_override": "high", "claude_tty": true,
        "ctx_window": 200000, "ctx_used": 1000, "messages": 3, "groups": ["dev"],
        "read_through_turn": 42, "read_through_block": 3, "reader_read_through_turn": 40, "reader_read_through_block": 1,
-       "append_system_prompt": "Answer in Russian.", "rl_status": "allowed"},
+       "rl_status": "allowed"},
       {"id": "", "name": "dup", "cwd": "/w", "created": 1775462460, "effort_override": "low"},
       {"id": "", "name": "nodir", "cwd": "/w", "created": 1783809967}
     ]},
@@ -99,7 +99,7 @@ func checkMigrated(t *testing.T, dir string) {
 	w := alice[0]
 	if w.BackendID != "89c19fb7" || w.ModelUsed != "claude-sonnet-x" || w.ModelRequested != "sonnet" || w.Think != "high" ||
 		!w.TTY || w.ContextWindow != 200000 || w.ReadPos != "42.3" || w.ReadPosRO != "40.1" ||
-		w.SystemPrompt != "Answer in Russian." || w.Messages != 3 || len(w.Groups) != 1 || !w.Active {
+		w.Messages != 3 || len(w.Groups) != 1 || !w.Active {
 		t.Fatalf("converted session = %+v", w)
 	}
 	if alice[1].Think != "low" {

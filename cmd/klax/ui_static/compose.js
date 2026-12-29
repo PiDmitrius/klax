@@ -5,8 +5,11 @@
 // retry nonce) is PER SESSION: app.js stashes it on tab switch and restores it on return,
 // so a draft typed in one tab never shows up in another. One request may be in flight per session;
 // the composer is read-only during it, and only HTTP 204 clears the submitted draft.
+// An attachment is read once, when it is added: its chip and every request show that copy, whatever
+// becomes of the original.
 
-import { api, apiError, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
+import { api, apiError, attachLimit, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
+import { MOTION_MS, flow, resize, dissolve } from "./motion.js";
 
 // Phones have no practical Shift+Enter gesture, so their primary coarse pointer changes plain Enter
 // into a newline and leaves sending to the visible button. Ctrl/Cmd+Enter remains an explicit send
@@ -43,18 +46,15 @@ const SENDTAB = randTab();
 let nonceCtr = 0;
 function newNonce(){ return SENDTAB + "-" + (++nonceCtr); }
 const pendingSends = new Map();
-let getActive = () => "", accessReadOnly = false;
-let files = [];                 // staged { file, name, url? } for the next send (url = lazy thumb blob)
-let attachmentsChanged = false;
-let retryNonce = "";            // outbox nonce this live composer currently corresponds to ("" = none)
 const drafts = {};              // klaxId -> { text, files, nonce } — stashed composer state per tab
 const recoveryQueues = {};      // klaxId -> remaining recovered drafts, each retaining its ORIGINAL nonce
 
 // One durable outbox holds typed and submitted text, scoped by identity. Text is immutable per
 // nonce: edits write a new entry before removing the previous one, so browser tabs cannot overwrite
-// each other's edits. Sending marks the same entry sent; retries keep its nonce. Only acceptance or
-// an explicit edit/discard removes it. Storage failure preserves the prior entry and blocks sending.
-// Attachments remain in memory; localStorage stores no blobs.
+// each other's edits. A request marks the entry sent and names its attachments, which remain in memory
+// (localStorage stores no blobs); a message without text gets its entry only then. Retries keep the
+// nonce. Only acceptance or an explicit edit/discard removes an entry. Storage failure preserves the
+// prior one and blocks sending.
 const OB_PREFIX = "klax_outbox.";
 const LEGACY_OB_PREFIX = "klax_ob."; // entries addressing numeric sessions, which no longer exist
 const OB_CAP = 500; // hard bound on retained unconfirmed entries per identity (never evicted — refused beyond)
@@ -84,64 +84,36 @@ function outboxDrop(nonce){
 function discardUnsent(entry){ return entry.sent === false && outboxDrop(entry.nonce); }
 export function outboxList(prefix = OB_PREFIX){ const p = prefix + idTag() + "."; const out = []; obScan(k => { if(k.indexOf(p) === 0){ try { const e = JSON.parse(localStorage.getItem(k)); if(e) out.push(e); } catch(_){} } }); return out; }
 
-function persistDraft(klaxId, text, transmitted = false){
-  if(!klaxId) return false;
-  const previous = retryNonce;
-  const cur = previous ? outboxGet(previous) : null;
-  if(!text){
-    if(cur && !outboxDrop(previous)) return false;
-    retryNonce = transmitted ? (!attachmentsChanged && previous) || newNonce() : "";
-    attachmentsChanged = false;
-    return true;
-  }
-  if(!sendTabSecure) return false;
-  if(!transmitted && !attachmentsChanged && cur && cur.text === text) return true;
-  const reuse = transmitted && !attachmentsChanged && previous && (!cur || cur.text === text);
-  const nonce = reuse ? previous : newNonce();
-  if(!outboxPut({ klax_id: klaxId, text, nonce, sent: transmitted, at: (cur && cur.at) || Date.now() })){
-    if(!cur && !transmitted) retryNonce = "";
-    return false;
-  }
-  retryNonce = nonce;
-  attachmentsChanged = false;
-  if(previous && previous !== nonce) outboxDrop(previous);
-  return true;
+const quoted = names => names.map(name => "«" + name + "»").join(", ");
+
+// Thumb blob URLs are cached on the staged entry and re-created lazily after a release,
+// so tab switches and send/rollback cycles do not leak object URLs.
+function thumbURL(f){
+  if(!f.url && f.file && /^image\//.test(f.file.type)) f.url = URL.createObjectURL(f.file);
+  return f.url || "";
+}
+function releaseThumb(f){
+  const {url} = f;
+  delete f.url;
+  if(url) setTimeout(() => URL.revokeObjectURL(url), 2 * MOTION_MS); // its chip is still fading out
 }
 
-export function updateComposerAccess(readOnly){
-  accessReadOnly = readOnly;
-  const ta = document.getElementById("input");
-  const sending = pendingSends.get(getActive());
-  const locked = readOnly || !!sending;
-  const canCancel = !!sending && sending.cancelReady;
-  if(ta){
-    // Mobile editing resumes through a fresh user tap, never through focus retained across a lock.
-    if(locked && hasCoarsePointer() && document.activeElement === ta) ta.blur();
-    if(ta.readOnly !== locked) ta.readOnly = locked;
-  }
-  const bar = document.getElementById("cbar");
-  if(bar){
-    bar.classList.toggle("read-only", locked);
-    bar.setAttribute("aria-busy", String(!!sending));
-    bar.inert = readOnly;
-    bar.querySelectorAll("input, textarea, button").forEach(el => {
-      const disabled = readOnly || (!!sending && el.id !== "input" && !(el.id === "sendbtn" && canCancel));
-      if(el.disabled !== disabled) el.disabled = disabled;
-    });
-  }
-  const btn = document.getElementById("sendbtn");
-  if(btn){
-    btn.classList.toggle("cancel-send", canCancel);
-    btn.title = canCancel ? "Отменить ожидание отправки" : sending ? "Отправка…" : "Отправить";
-    btn.setAttribute("aria-label", btn.title);
-  }
+export function dropDraft(klaxId, confirmedDeletion = false){
+  const d = drafts[klaxId];
+  if(d){ delete drafts[klaxId]; d.files.forEach(releaseThumb); }
+  delete recoveryQueues[klaxId];
+  if(confirmedDeletion){ for(const entry of outboxList()){ if(entry.klax_id === klaxId) discardUnsent(entry); } }
 }
 
-export function initCompose(deps){
-  getActive = deps.getActive;
-  const ta = document.getElementById("input");
-  const fileInput = document.getElementById("file");
-  const bar = document.getElementById("cbar");
+export function initCompose(root, deps){
+  const { getActive } = deps;
+  let accessReadOnly = deps.readOnly();
+  let files = [];                 // staged { name, size, read, file?, url? }: file is the copy once read, url its lazy thumb
+  let attachmentsChanged = false;
+  let retryNonce = "";            // outbox nonce this live composer currently corresponds to ("" = none)
+  const ta = root.querySelector("#input");
+  const fileInput = root.querySelector("#file");
+  const bar = root.querySelector("#cbar");
   let storageFailed = false;
   if(ta){
     autoGrow(ta);
@@ -151,173 +123,264 @@ export function initCompose(deps){
     ta.addEventListener("input", () => {
       autoGrow(ta);
       if(pendingSends.has(getActive()) || deps.readOnly()) return;
-      const klaxId = deps.getActive();
+      const klaxId = getActive();
       const saved = persistDraft(klaxId, ta.value);
       if(!saved && !storageFailed && deps.notice) deps.notice("Не удалось сохранить черновик в браузере. Не закрывайте страницу; скопируйте текст.");
       storageFailed = !saved;
-      if(saved && !ta.value && !files.length) showNextRecovered(klaxId, deps);
+      if(saved && !ta.value && !files.length) showNextRecovered(klaxId);
     });
-    ta.addEventListener("keydown", e => { if(composerEnterSends(e, hasCoarsePointer())){ e.preventDefault(); send(deps); } });
+    ta.addEventListener("keydown", e => { if(composerEnterSends(e, hasCoarsePointer())){ e.preventDefault(); send(); } });
     ta.addEventListener("paste", e => {
       if(pendingSends.has(getActive()) || deps.readOnly()){ e.preventDefault(); return; }
-      let added = false;
+      const picked = [];
       for(const it of (e.clipboardData && e.clipboardData.items) || []){
-        if(it.kind === "file"){ const f = it.getAsFile(); if(f){ files.push({ file: f, name: f.name || "pasted.png" }); added = true; } }
+        if(it.kind === "file"){ const f = it.getAsFile(); if(f) picked.push(f); }
       }
-      if(added){ attachmentsChanged = true; renderChips(); }
+      stage(picked);
     });
   }
-  if(fileInput) fileInput.addEventListener("change", () => { if(pendingSends.has(getActive()) || deps.readOnly()) return; for(const f of fileInput.files){ files.push({ file: f, name: f.name }); attachmentsChanged = true; } fileInput.value = ""; renderChips(); });
+  if(fileInput) fileInput.addEventListener("change", () => { if(pendingSends.has(getActive()) || deps.readOnly()) return; stage(fileInput.files); fileInput.value = ""; });
   if(bar){
     ["dragover","dragenter"].forEach(ev => bar.addEventListener(ev, e => { e.preventDefault(); if(pendingSends.has(getActive()) || deps.readOnly()) return; bar.classList.add("drag"); }));
     ["dragleave","drop"].forEach(ev => bar.addEventListener(ev, e => { e.preventDefault(); bar.classList.remove("drag"); }));
-    bar.addEventListener("drop", e => { if(pendingSends.has(getActive()) || deps.readOnly()) return; for(const f of (e.dataTransfer && e.dataTransfer.files) || []){ files.push({ file: f, name: f.name }); attachmentsChanged = true; } renderChips(); });
+    bar.addEventListener("drop", e => { if(pendingSends.has(getActive()) || deps.readOnly()) return; stage((e.dataTransfer && e.dataTransfer.files) || []); });
   }
-  const btn = document.getElementById("sendbtn");
+  const btn = root.querySelector("#sendbtn");
   if(btn) bindButtonActivation(btn, () => {
     if(deps.readOnly()) return;
     const sending = pendingSends.get(getActive());
     if(sending){ if(sending.cancelReady) sending.controller.abort("cancelled"); }
-    else send(deps);
+    else send();
   });
-  const ab = document.getElementById("attachbtn");
+  const ab = root.querySelector("#attachbtn");
   if(ab && fileInput) ab.addEventListener("click", () => { if(!pendingSends.has(getActive()) && !deps.readOnly()) fileInput.click(); });
-}
-
-function autoGrow(ta){
-  const sizer = document.getElementById("inputSizer");
-  if(sizer) sizer.textContent = (ta && ta.value ? ta.value : "") + "\u200b";
-}
-
-// Thumb blob URLs are cached on the staged entry and re-created lazily after a release,
-// so tab switches and send/rollback cycles do not leak object URLs.
-function thumbURL(f){
-  if(!f.url && /^image\//.test(f.file.type)) f.url = URL.createObjectURL(f.file);
-  return f.url || "";
-}
-function releaseThumb(f){ if(f.url){ URL.revokeObjectURL(f.url); delete f.url; } }
-
-// saveDraft/loadDraft move the live composer state to/from the per-session stash on tab
-// switches; dropDraft forgets a closed session's draft. loadDraft releases the thumbs of
-// whatever was live: if that state was stashed, its thumbs are re-minted on restore.
-export function saveDraft(klaxId){
-  if(!klaxId) return;
-  const ta = document.getElementById("input");
-  drafts[klaxId] = { text: ta ? ta.value : "", files, nonce: retryNonce, attachmentsChanged };
-}
-export function loadDraft(klaxId){
-  const d = klaxId ? drafts[klaxId] : null;
-  if(klaxId) delete drafts[klaxId];
-  files.forEach(releaseThumb);
-  const ta = document.getElementById("input");
-  if(ta){ ta.value = d ? d.text : ""; autoGrow(ta); }
-  files = d ? d.files : [];
-  retryNonce = d ? d.nonce : "";
-  attachmentsChanged = !!(d && d.attachmentsChanged);
-  renderChips();
-}
-export function dropDraft(klaxId, confirmedDeletion = false){
-  const d = drafts[klaxId];
-  if(d){ delete drafts[klaxId]; d.files.forEach(releaseThumb); }
-  delete recoveryQueues[klaxId];
-  if(confirmedDeletion){ for(const entry of outboxList()){ if(entry.klax_id === klaxId) discardUnsent(entry); } }
-}
-
-function renderChips(){
-  const chips = document.getElementById("chips");
-  if(!chips) return;
-  chips.classList.toggle("hidden", files.length === 0);
-  chips.innerHTML = "";
-  files.forEach((f, i) => {
-    const c = document.createElement("div");
-    c.className = "chip";
-    const thumb = thumbURL(f);
-    c.innerHTML = (thumb ? '<img alt="">' : '<span class="ic">📎</span>') + '<span class="nm"></span><span class="rm">✕</span>';
-    c.querySelector(".nm").textContent = f.name;
-    if(thumb) c.querySelector("img").src = thumb;
-    c.querySelector(".rm").addEventListener("click", () => {
-      if(pendingSends.has(getActive()) || accessReadOnly) return;
-      releaseThumb(f);
-      files.splice(i, 1); attachmentsChanged = true; renderChips();
-    });
-    chips.appendChild(c);
-  });
-}
-
-async function send(deps){
-  if(pendingSends.has(getActive()) || deps.readOnly()) return;
-  const ta = document.getElementById("input");
-  const text = ta ? ta.value : "";
-  const staged = files.slice();
-  if(!text.trim() && !staged.length) return;
-  const klaxId = deps.getActive();
-  if(!klaxId) return;
-
-  if(!persistDraft(klaxId, text, true)){
-    if(deps.notice) deps.notice("Не удалось сохранить сообщение локально — отправка отменена. Черновик остаётся во вводе.");
-    return;
-  }
-  const nonce = retryNonce;
-  const controller = new AbortController();
-  const sending = { controller, cancelReady: false };
-  pendingSends.set(klaxId, sending);
   updateComposerAccess(accessReadOnly);
-  const cancelTimer = setTimeout(() => {
-    if(pendingSends.get(klaxId) !== sending) return;
-    sending.cancelReady = true;
-    updateComposerAccess(accessReadOnly);
-  }, 3000);
-  let accepted = false;
-  try {
-    let r;
-    if(staged.length){
-      const fd = new FormData();
-      fd.append("klax_id", klaxId); fd.append("text", text); fd.append("nonce", nonce); fd.append("read", "true");
-      staged.forEach(f => fd.append("files", f.file, f.name));
-      r = await api("/api/send", { method: "POST", body: fd, signal: controller.signal });
-    } else {
-      r = await api("/api/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ klax_id: klaxId, text, nonce, read: true }), signal: controller.signal });
-    }
-    if(controller.signal.aborted) return;
-    accepted = r.status === 204;
-    if(!accepted && deps.notice) deps.notice(await apiError(r, "Отправка не подтверждена — сообщение сохранено во вводе"));
-  } catch(e){
-    if(deps.notice) deps.notice(controller.signal.reason === "cancelled"
-      ? "Ожидание отменено. Черновик сохранён; сообщение могло быть принято сервером."
-      : "Отправка не подтверждена — сообщение сохранено во вводе. Можно повторить отправку.");
-  } finally {
-    clearTimeout(cancelTimer);
-    pendingSends.delete(klaxId);
-    updateComposerAccess(accessReadOnly);
-  }
-  if(!accepted) return;
-  outboxDrop(nonce);
-  if(deps.getActive() === klaxId){
-    if(ta){ ta.value = ""; autoGrow(ta); }
-    files.forEach(releaseThumb); files = []; retryNonce = ""; renderChips();
-    if(deps.onAfterSend) deps.onAfterSend();
-  } else {
-    const d = drafts[klaxId];
-    if(d){ d.files.forEach(releaseThumb); delete drafts[klaxId]; }
-  }
-  showNextRecovered(klaxId, deps);
-}
 
-// Each confirmed recovery reveals the next original message with its own retry nonce.
-function showNextRecovered(klaxId, deps){
-  const q = recoveryQueues[klaxId];
-  if(!q || !q.length) return;
-  const next = q[0];
-  if(deps.getActive() === klaxId){
-    const ta = document.getElementById("input");
-    if(!ta || ta.value || files.length) return;
-    q.shift(); ta.value = next.text; retryNonce = next.nonce; autoGrow(ta); renderChips();
-  } else {
-    const d = drafts[klaxId];
-    if(d && (d.text || d.files.length)) return;
-    q.shift(); drafts[klaxId] = next;
+  // persistDraft keeps the message of the composer in the outbox. The same message stays the same entry,
+  // whatever a request has marked in it.
+  function persistDraft(klaxId, text, sending = false){
+    if(!klaxId) return false;
+    const previous = retryNonce;
+    const cur = previous ? outboxGet(previous) : null;
+    if(!attachmentsChanged && cur && cur.text === text) return true;
+    if(!text && !sending){
+      if(cur && !outboxDrop(previous)) return false;
+      retryNonce = "";
+      attachmentsChanged = false;
+      return true;
+    }
+    if(!sendTabSecure) return false;
+    const nonce = sending && !attachmentsChanged && !cur && previous || newNonce();
+    if(text && !outboxPut({ klax_id: klaxId, text, nonce, sent: false, at: (cur && cur.at) || Date.now() })){
+      if(!cur && !sending) retryNonce = "";
+      return false;
+    }
+    retryNonce = nonce;
+    attachmentsChanged = false;
+    if(previous && previous !== nonce) outboxDrop(previous);
+    return true;
   }
-  if(!q.length) delete recoveryQueues[klaxId];
+
+  function updateComposerAccess(readOnly){
+    accessReadOnly = readOnly;
+    const sending = pendingSends.get(getActive());
+    const locked = readOnly || !!sending;
+    const canCancel = !!sending && sending.cancelReady;
+    if(ta){
+      // Mobile editing resumes through a fresh user tap, never through focus retained across a lock.
+      if(locked && hasCoarsePointer() && document.activeElement === ta) ta.blur();
+      if(ta.readOnly !== locked) ta.readOnly = locked;
+    }
+    if(bar){
+      bar.classList.toggle("read-only", locked);
+      bar.setAttribute("aria-busy", String(!!sending));
+      bar.inert = readOnly;
+      bar.querySelectorAll("input, textarea, button").forEach(el => {
+        const disabled = readOnly || (!!sending && el.id !== "input" && !(el.id === "sendbtn" && canCancel));
+        if(el.disabled !== disabled) el.disabled = disabled;
+      });
+    }
+    if(btn){
+      if(btn.classList.contains("cancel-send") !== canCancel) dissolve(btn, () => btn.classList.toggle("cancel-send", canCancel));
+      btn.title = canCancel ? "Отменить ожидание отправки" : sending ? "Отправка…" : "Отправить" + (deps.offline() ? " — нет соединения с сервером" : "");
+      btn.setAttribute("aria-label", btn.title);
+    }
+  }
+
+  function autoGrow(ta){
+    const sizer = root.querySelector("#inputSizer");
+    if(sizer) sizer.textContent = (ta && ta.value ? ta.value : "") + "\u200b";
+  }
+
+  // saveDraft/loadDraft move the live composer state to/from the per-session stash on tab
+  // switches; dropDraft forgets a closed session's draft. loadDraft releases the thumbs of
+  // whatever was live: if that state was stashed, its thumbs are re-minted on restore.
+  function saveDraft(klaxId){
+    if(!klaxId) return;
+    drafts[klaxId] = { text: ta ? ta.value : "", files, nonce: retryNonce, attachmentsChanged };
+  }
+  function loadDraft(klaxId){
+    const d = klaxId ? drafts[klaxId] : null;
+    const text = d ? d.text : "", next = d ? d.files : [];
+    if(klaxId) delete drafts[klaxId];
+    const show = () => {
+      files.forEach(releaseThumb);
+      if(ta){ ta.value = text; autoGrow(ta); }
+      files = next;
+      paintChips();
+    };
+    if((ta && ta.value !== text) || files.length || next.length) dissolve(root, show); else show();
+    retryNonce = d ? d.nonce : "";
+    attachmentsChanged = !!(d && d.attachmentsChanged);
+  }
+
+  // Picked files take their places at once and show when all are read; slow ones show by name before.
+  function stage(picked){
+    const home = files, added = [], refused = [];
+    let room = attachLimit() - files.reduce((sum, f) => sum + f.size, 0);
+    for(const file of picked){
+      const f = { name: file.name || "pasted.png", size: file.size };
+      if(f.size > room){ refused.push(f); continue; }
+      room -= f.size;
+      f.read = file.arrayBuffer().then(data => { f.file = new Blob([data], { type: file.type }); }, () => {});
+      added.push(f);
+    }
+    const names = list => quoted(list.map(f => f.name));
+    if(refused.length && deps.notice) deps.notice("Не удалось приложить " + names(refused) + ": все вложения вместе — не больше " + Math.floor(attachLimit() / 2 ** 20) + " МиБ.");
+    if(!added.length) return;
+    files.push(...added);
+    attachmentsChanged = true;
+    const show = () => { if(files === home) renderChips(); };
+    const slow = setTimeout(show, MOTION_MS);
+    Promise.all(added.map(f => f.read)).then(() => {
+      clearTimeout(slow);
+      const lost = added.filter(f => !f.file && home.includes(f));
+      for(const f of lost) home.splice(home.indexOf(f), 1);
+      if(lost.length && deps.notice) deps.notice("Не удалось прочитать " + names(lost) + ". Приложите заново.");
+      show();
+    });
+  }
+
+  // The row of files opens for the first one, closes after the last one and dissolves in between.
+  function renderChips(){
+    const chips = root.querySelector("#chips");
+    const shown = !chips.classList.contains("hidden") && !chips.inert;
+    if(!files.length){
+      if(shown) flow([chips], true, paintChips);
+      return;
+    }
+    if(shown){ dissolve(chips, paintChips); return; }
+    const closing = chips.inert;
+    paintChips();
+    if(!closing) flow([chips], false);
+  }
+  function paintChips(){
+    const chips = root.querySelector("#chips");
+    if(!chips) return;
+    if(files.length && chips.inert) flow([chips], false); // it opens back
+    chips.classList.toggle("hidden", files.length === 0);
+    chips.innerHTML = "";
+    files.forEach(f => {
+      const c = document.createElement("div");
+      c.className = "chip";
+      const thumb = thumbURL(f);
+      c.innerHTML = (thumb ? '<img alt="">' : '<span class="ic">📎</span>') + '<span class="nm"></span><button type="button" class="rm cross" title="Убрать вложение" aria-label="Убрать вложение"></button>';
+      c.querySelector(".nm").textContent = f.name;
+      if(thumb) c.querySelector("img").src = thumb;
+      const rm = c.querySelector(".rm");
+      rm.disabled = pendingSends.has(getActive()) || accessReadOnly;
+      rm.addEventListener("click", () => {
+        const i = files.indexOf(f);
+        if(i < 0 || pendingSends.has(getActive()) || accessReadOnly) return;
+        releaseThumb(f);
+        files.splice(i, 1); attachmentsChanged = true; renderChips();
+      });
+      chips.appendChild(c);
+    });
+  }
+
+  async function send(){
+    if(pendingSends.has(getActive()) || deps.readOnly()) return;
+    const text = ta ? ta.value : "";
+    const staged = files.slice();
+    if(!text.trim() && !staged.length) return;
+    const klaxId = getActive();
+    if(!klaxId) return;
+
+    const refuse = () => { if(deps.notice) deps.notice("Не удалось сохранить сообщение локально — отправка отменена. Черновик остаётся во вводе."); };
+    if(!persistDraft(klaxId, text, true)) return refuse();
+    const nonce = retryNonce;
+    const controller = new AbortController();
+    const sending = { controller, cancelReady: false };
+    pendingSends.set(klaxId, sending);
+    updateComposerAccess(accessReadOnly);
+    const cancelTimer = setTimeout(() => {
+      if(pendingSends.get(klaxId) !== sending) return;
+      sending.cancelReady = true;
+      updateComposerAccess(accessReadOnly);
+    }, 3000);
+    let accepted = false, posted = false;
+    try {
+      if(staged.some(f => !f.file)){
+        await Promise.race([Promise.all(staged.map(f => f.read)), new Promise((_, stop) => controller.signal.addEventListener("abort", stop))]);
+        if(staged.some(f => !f.file)) return; // stage names the unread one and takes it out
+      }
+      // From here on the server may take the message, whatever becomes of the answer.
+      posted = outboxPut({ at: Date.now(), ...outboxGet(nonce), klax_id: klaxId, text, nonce, sent: true, files: staged.map(f => f.name) });
+      if(!posted) return refuse();
+      let r;
+      if(staged.length){
+        const fd = new FormData();
+        fd.append("klax_id", klaxId); fd.append("text", text); fd.append("nonce", nonce); fd.append("read", "true");
+        staged.forEach(f => fd.append("files", f.file, f.name));
+        r = await api("/api/send", { method: "POST", body: fd, signal: controller.signal });
+      } else {
+        r = await api("/api/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ klax_id: klaxId, text, nonce, read: true }), signal: controller.signal });
+      }
+      if(controller.signal.aborted) return;
+      accepted = r.status === 204;
+      if(!accepted && deps.notice) deps.notice(await apiError(r, "Отправка не подтверждена — сообщение сохранено во вводе"));
+    } catch(e){
+      if(deps.notice) deps.notice(controller.signal.reason === "cancelled"
+        ? posted ? "Ожидание отменено. Черновик сохранён; сообщение могло быть принято сервером." : "Отправка отменена. Черновик сохранён."
+        : "Отправка не подтверждена — сообщение сохранено во вводе. Можно повторить отправку.");
+    } finally {
+      clearTimeout(cancelTimer);
+      pendingSends.delete(klaxId);
+      updateComposerAccess(accessReadOnly);
+    }
+    if(!accepted) return;
+    outboxDrop(nonce);
+    if(getActive() === klaxId){
+      dissolve(bar, () => resize(root, "height", () => {
+        if(ta){ ta.value = ""; autoGrow(ta); }
+        files.forEach(releaseThumb); files = []; retryNonce = ""; paintChips();
+      }));
+      if(deps.onAfterSend) deps.onAfterSend();
+    } else {
+      const d = drafts[klaxId];
+      if(d){ d.files.forEach(releaseThumb); delete drafts[klaxId]; }
+    }
+    showNextRecovered(klaxId);
+  }
+
+  // Each confirmed recovery reveals the next original message with its own retry nonce.
+  function showNextRecovered(klaxId){
+    const q = recoveryQueues[klaxId];
+    if(!q || !q.length) return;
+    const next = q[0];
+    if(getActive() === klaxId){
+      if(!ta || ta.value || files.length) return;
+      q.shift(); ta.value = next.text; retryNonce = next.nonce; autoGrow(ta); renderChips();
+    } else {
+      const d = drafts[klaxId];
+      if(d && (d.text || d.files.length)) return;
+      q.shift(); drafts[klaxId] = next;
+    }
+    if(!q.length) delete recoveryQueues[klaxId];
+  }
+
+  return { input: ta, saveDraft, loadDraft, updateComposerAccess, send };
 }
 
 // recoverOutbox restores typed and submitted text before the first session is selected;
@@ -336,10 +399,13 @@ export function recoverOutbox(deps, observedBeforeRequest = []){
   const list = outboxList().sort((a, b) => (a.at || 0) - (b.at || 0));
   const isLive = deps && deps.isLive;
   const groups = new Map(); // target klaxId -> separate original drafts, in submission order
+  const lost = []; // attachments of submitted messages: they lived in the page
   let orphaned = outboxList(LEGACY_OB_PREFIX).filter(e => e.text).length;
   for(const e of list){
-    if(!e || !e.text){ outboxDrop(e && e.nonce); continue; } // nothing recoverable (no text)
-    if(isLive && !isLive(e.klax_id)){
+    const live = !isLive || isLive(e.klax_id);
+    if(live) lost.push(...e.files || []);
+    if(!e.text){ outboxDrop(e.nonce); continue; } // nothing recoverable (no text)
+    if(!live){
       if(!discardable.has(e.nonce) || !discardUnsent(e)) orphaned++;
       continue;
     }
@@ -354,9 +420,10 @@ export function recoverOutbox(deps, observedBeforeRequest = []){
     if(entries.length) recoveryQueues[target] = entries;
     recovered += 1 + entries.length;
   }
-  if(recovered && deps && deps.notice){
-    deps.notice("Восстановлено черновиков: " + recovered);
+  if(deps && deps.notice){
+    if(recovered) deps.notice("Восстановлено черновиков: " + recovered);
+    if(lost.length) deps.notice("Вложения не восстановлены: " + quoted(lost) + ". Проверьте, дошло ли сообщение, и приложите их заново.", "warning");
+    if(orphaned) deps.notice("Сохранено сообщений без доступной сессии: " + orphaned);
   }
-  if(orphaned && deps && deps.notice) deps.notice("Сохранено сообщений без доступной сессии: " + orphaned);
   return recovered;
 }

@@ -276,20 +276,16 @@ copy any bytes they need before the hook returns.
   "cwd": "/work/project",
   "model_requested": "sonnet",
   "think": "high",
-  "sandbox": "on",
-  "tty": false,
-  "system_prompt": "Answer in Russian."
+  "tty": false
 }
 ```
 
 - `backend` is the selected backend implementation.
 - `backend_id` is the backend's session identity when known.
 - `cwd` is the backend working directory.
-- `model_requested`, `think`, `sandbox`, and `system_prompt` are explicit
-  launch overrides and are omitted when unset. `system_prompt` is appended to
-  the backend's own system prompt.
+- `model_requested` and `think` are explicit launch overrides and are omitted
+  when unset.
 - `tty` says whether klax used its TTY integration.
-- `sandbox` is the klax session override, `on` or `off`, rather than a backend-native policy name.
 
 The backend-reported effective model belongs in `result.model_used`.
 

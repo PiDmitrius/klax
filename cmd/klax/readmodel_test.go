@@ -208,7 +208,7 @@ func TestReadModelCarriesContextOnTurn(t *testing.T) {
 	}
 	items := []history.Item{
 		bindReadModelTurn(t, sr.store, seq, 1, "u"),
-		{Role: "assistant", Text: "a", CtxUsed: 144_000, Event: 2},
+		{Role: "assistant", Text: "a", CtxUsed: 144_000, ModelUsed: "alpha", Event: 2},
 		{Role: "user", Text: "native", Event: 3},
 		{Role: "assistant", Text: "b", CtxUsed: 150_000, Event: 4},
 	}
@@ -225,6 +225,9 @@ func TestReadModelCarriesContextOnTurn(t *testing.T) {
 	if turns[1].CtxUsed != 150_000 || turns[1].CtxWindow != 0 {
 		t.Fatalf("unrecorded turn context = %d/%d, want 150000/0", turns[1].CtxUsed, turns[1].CtxWindow)
 	}
+	if turns[0].ModelUsed != "alpha" || turns[1].ModelUsed != "" {
+		t.Fatalf("turn models = %q, %q", turns[0].ModelUsed, turns[1].ModelUsed)
+	}
 }
 
 // A codex turn whose final token_count lands on a trailing tool-only assistant item must
@@ -234,14 +237,14 @@ func TestReadModelContextFromToolOnlyBlock(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	items := []history.Item{
 		{Role: "user", Text: "u"},
-		{Role: "assistant", Tools: []history.ToolCall{{Name: "Exec", Label: "$ echo hi"}}, CtxUsed: 142_000, CtxWindow: 258_400},
+		{Role: "assistant", Tools: []history.ToolCall{{Name: "Exec", Label: "$ echo hi"}}, CtxUsed: 142_000, CtxWindow: 258_400, ModelUsed: "tool-model"},
 	}
 	turns := testRM(d, klaxID, items, false)
 	if len(turns) != 1 {
 		t.Fatalf("want 1 turn, got %+v", turns)
 	}
-	if turns[0].CtxUsed != 142_000 || turns[0].CtxWindow != 258_400 {
-		t.Fatalf("tool-only turn context = %d/%d, want 142000/258400", turns[0].CtxUsed, turns[0].CtxWindow)
+	if turns[0].CtxUsed != 142_000 || turns[0].CtxWindow != 258_400 || turns[0].ModelUsed != "tool-model" {
+		t.Fatalf("tool-only turn context = %+v", turns[0])
 	}
 }
 

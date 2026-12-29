@@ -1,33 +1,34 @@
 import { api, apiError, copyText, flashCopied, tildePath } from "./base.js";
 import { fmtDate, fmtTime } from "./markdown.js";
 import { isReadOnly } from "./auth.js";
-import { uiConfirm } from "./modal.js";
+import { openDialog, closeDialog, setMenuOpen, uiConfirm } from "./modal.js";
+import { presets } from "./layout.js";
+import { dissolve } from "./motion.js";
 
 const $ = id => document.getElementById(id);
 let refreshTimer = 0;
 let notify = () => {};
 let lastData = null;
 let seenCheckError = "";
+let revealUpdates = false;
 
 function codeValue(value){
-  const el = document.createElement("code"); el.className = "syscode"; el.textContent = value || "—";
-  el.title = "Копировать";
-  el.onclick = () => copyText(value || "", () => flashCopied(el));
+  const el = document.createElement("button");
+  el.className = "syscode"; el.textContent = value; el.title = "Копировать";
+  el.onclick = () => copyText(value, () => flashCopied(el));
   return el;
 }
 
-function row(label, value, opts){
-  opts = opts || {};
-  const el = document.createElement("div"); el.className = "sysrow";
-  if(opts.title) el.title = opts.title;
-  const k = document.createElement("span"); k.className = "syskey"; k.textContent = label;
-  const group = document.createElement("span"); group.className = "sysvalgroup";
-  let v = opts.copy ? codeValue(value) : opts.link ? document.createElement("a") : document.createElement("span");
-  if(!opts.copy){ v.className = "sysval"; v.textContent = value || "—"; }
-  if(opts.link){ v.href = opts.link; v.target = "_blank"; v.rel = "noopener noreferrer"; }
-  if(!opts.noValue) group.appendChild(v);
-  if(opts.button) group.appendChild(opts.button);
-  el.append(k, group); return el;
+function row(label, value, heading = false, hint = ""){
+  const el = document.createElement("div");
+  el.className = heading ? "sysline sysheading" : "sysline sysrow";
+  const k = document.createElement(heading ? "strong" : "span");
+  k.textContent = label;
+  if(hint) k.title = hint;
+  const v = document.createElement("span");
+  v.append(value || "—");
+  el.append(k, v);
+  return el;
 }
 
 function elapsed(sec){
@@ -46,38 +47,51 @@ function ram(bytes){
 function render(data){
   lastData = data;
   const body = $("sysbody"), u = data.update || {};
-  body.textContent = "";
-  body.append(
-    row("Версия", "v" + data.version, { copy: true }),
-    row("Запущен", fmtDate(data.started_at) + " " + fmtTime(data.started_at)),
-    row("Работает", elapsed(data.uptime_sec)),
-    row("Занят", elapsed(data.cpu_time_sec), { title: "Суммарное процессорное время klax по всем потокам" }),
-    row("Рабочая RAM", ram(data.rss_bytes)),
-    row("Максимум RAM", ram(data.rss_peak_bytes), { title: "Пиковая RAM процесса klax с момента запуска" }),
-    row("Платформа", data.platform)
+  dissolve(body.parentElement);
+  const version = codeValue("v" + data.version);
+  if($("sysversion").textContent !== version.textContent) dissolve($("sysversion"), () => $("sysversion").replaceChildren(version));
+  const check = document.createElement("button");
+  check.id = "syscheck";
+  check.disabled = isReadOnly() || !!u.checking || !!u.running;
+  check.textContent = u.checking ? "Проверяется…" : "Проверить";
+  check.onclick = checkUpdates;
+  const updates = row("Обновления", check, true);
+  body.replaceChildren(
+    row("Служба", data.platform, true),
+    row("Запуск", fmtDate(data.started_at) + " " + fmtTime(data.started_at)),
+    row("Время работы", elapsed(data.uptime_sec)),
+    row("Время CPU", elapsed(data.cpu_time_sec), false, "Суммарное процессорное время по всем потокам"),
+    row("Память", ram(data.rss_bytes), false, "Резидентная память процесса"),
+    row("Пик памяти", ram(data.rss_peak_bytes), false, "Пиковая резидентная память с момента запуска"),
+    updates
   );
-  body.appendChild(Object.assign(document.createElement("div"), { className: "syssep" }));
-  if(u.source_dir) body.append(row("Исходник", tildePath(u.source_dir), { copy: true }));
-  const check = document.createElement("button"); check.id = "syscheck"; check.className = "syscheck";
-  check.disabled = isReadOnly() || !!u.checking; check.textContent = u.checking ? "Проверяется…" : "Проверить"; check.onclick = checkUpdates;
-  body.append(row("Обновления", "", { noValue: true, button: check }));
-  if((u.releases || []).length){
-    const list = document.createElement("div"); list.className = "sysreleases";
-    for(const release of (u.releases || [])){
-      const item = document.createElement("div"); item.className = "sysrelease";
-      const bullet = document.createElement("span"); bullet.className = "sysbullet"; bullet.setAttribute("aria-hidden", "true"); bullet.textContent = "•";
-      const age = release.url ? document.createElement("a") : document.createElement("span"); age.className = "sysage"; age.textContent = release.age || "";
-      if(release.url){ age.href = release.url; age.target = "_blank"; age.rel = "noopener noreferrer"; }
-      const action = document.createElement("button"); action.className = "sysaction" + (release.action === "update" ? " update" : "");
-      action.dataset.tag = release.tag; action.dataset.action = release.action; action.disabled = isReadOnly() || !!u.running;
-      action.dataset.source = release.source;
-      action.textContent = actionLabel(release.action);
-      action.onclick = installFound;
-      item.append(bullet, codeValue(release.tag), age, action); list.appendChild(item);
+  if(u.source_dir) body.append(row("Исходники", codeValue(tildePath(u.source_dir))));
+  if(u.running) body.append(row("Установка", "Выполняется…"));
+  for(const release of u.releases || []){
+    const item = document.createElement("div"); item.className = "sysrelease";
+    const info = document.createElement("div");
+    const age = document.createElement(release.url ? "a" : "span");
+    age.className = "sysage"; age.textContent = release.age;
+    if(release.url){ age.href = release.url; age.target = "_blank"; age.rel = "noopener noreferrer"; }
+    info.append(codeValue(release.tag), age);
+    const action = document.createElement("button");
+    action.className = "sysaction" + (release.action === "update" ? " update" : "");
+    action.dataset.tag = release.tag; action.dataset.action = release.action;
+    action.dataset.source = release.source;
+    action.disabled = isReadOnly() || !!u.running;
+    action.textContent = actionLabel(release.action);
+    action.onclick = installFound;
+    item.append(info, action); body.appendChild(item);
+  }
+  if(!u.releases?.length && u.checked && !u.checking && !u.check_error){
+    const empty = document.createElement("div");
+    empty.className = "sysage"; empty.textContent = "Релизы не найдены"; body.appendChild(empty);
+  }
+  if(revealUpdates && !u.checking){
+    revealUpdates = false;
+    if(u.checked && !u.check_error && $("viewmenu").classList.contains("hidden")){
+      updates.scrollIntoView({block:"start"});
     }
-    body.appendChild(list);
-  } else if(u.checked && !u.checking){
-    const empty = document.createElement("div"); empty.className = "sysrelease-empty"; empty.textContent = "Релизы не найдены"; body.appendChild(empty);
   }
   if(u.check_error && u.check_error !== seenCheckError){
     seenCheckError = u.check_error;
@@ -93,10 +107,19 @@ async function refresh(){
     const r = await api("/api/system");
     if(!r.ok) throw new Error(await apiError(r, ""));
     render(await r.json());
-  } catch(e){ $("sysbody").textContent = "Не удалось получить состояние klax"; }
+  } catch(e){
+    revealUpdates = false;
+    dissolve($("sysbody").parentElement);
+    $("sysbody").textContent = "Не удалось получить состояние klax";
+  }
 }
 
-function close(){ clearTimeout(refreshTimer); $("sysmodal").classList.add("hidden"); }
+function close(){
+  clearTimeout(refreshTimer);
+  setMenuOpen($("viewselect"), false);
+  revealUpdates = false;
+  closeDialog($("sysmodal"));
+}
 
 function actionLabel(action){ return ({ update: "Обновить", install: "Установить", reinstall: "Переустановить" }[action] || "Установить"); }
 
@@ -113,12 +136,13 @@ function errorNotice(title, error){
 
 async function checkUpdates(){
   if(isReadOnly()) return;
+  revealUpdates = true;
   const b = $("syscheck"); if(b){ b.disabled = true; b.textContent = "Проверяется…"; }
   try {
     const r = await api("/api/system/check", { method: "POST" });
     if(!r.ok) throw new Error(await apiError(r, ""));
     refresh();
-  } catch(e){ notify(errorNotice("Ошибка проверки обновлений", e), { error: true }); refresh(); }
+  } catch(e){ revealUpdates = false; notify(errorNotice("Ошибка проверки обновлений", e), { error: true }); refresh(); }
 }
 
 async function installFound(event){
@@ -147,10 +171,30 @@ export function systemRestartNotice(kind, runningVersion){
   return (kind === "installed" ? "Установлен klax " : "Запущен klax ") + tag;
 }
 
-export function initSystem({ notice }){
-  notify = notice || (() => {});
-  $("sysbtn").onclick = () => { $("sysmodal").classList.remove("hidden"); $("sysbody").textContent = "Загрузка…"; refresh(); };
-  $("sysclose").onclick = close; $("sysok").onclick = close;
-  $("sysmodal").onclick = e => { if(e.target === $("sysmodal")) close(); };
-  document.addEventListener("keydown", e => { if(e.key === "Escape" && !$("sysmodal").classList.contains("hidden")) close(); });
+export function initSystem(button, { notice, current, onView }){
+  notify = notice;
+  const modal = $("sysmodal"), menu = $("viewmenu");
+  for(const preset of presets){
+    const option = document.createElement("button");
+    option.className = "sselect-opt"; option.textContent = preset.label;
+    option.dataset.value = preset.name;
+    option.onclick = () => {
+      close();
+      onView(preset);
+    };
+    menu.appendChild(option);
+  }
+  button.onclick = () => {
+    $("viewname").textContent = current().label;
+    for(const option of menu.children){
+      const selected = option.dataset.value === current().name;
+      option.classList.toggle("sel", selected);
+      option.setAttribute("aria-pressed", String(selected));
+    }
+    $("sysversion").textContent = "";
+    $("sysbody").textContent = "Загрузка…";
+    openDialog(modal, close, {returnFocus: button});
+    refresh();
+  };
+  $("viewbtn").onclick = () => setMenuOpen($("viewselect"), menu.classList.contains("hidden"));
 }

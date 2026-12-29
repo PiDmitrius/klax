@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"time"
 
 	"github.com/PiDmitrius/klax/internal/history"
@@ -29,6 +30,7 @@ type uiTurn struct {
 	Blocks    []uiBlock `json:"blocks,omitempty"`
 	CtxUsed   int       `json:"ctx_used,omitempty"`
 	CtxWindow int       `json:"ctx_window,omitempty"`
+	ModelUsed string    `json:"model_used,omitempty"`
 	Read      bool      `json:"read,omitempty"` // user turns: the writer already read its own message
 	event     int64     // transcript record of the row's lead; positions turn groups (ord)
 	queueOnly bool      // a durable turn the transcript has not recorded
@@ -309,6 +311,7 @@ func (d *daemon) userRow(store *sessfiles.Store, sk string, klaxID string, g gro
 			if b.CtxUsed > 0 {
 				ut.CtxUsed = b.CtxUsed
 				ut.CtxWindow = b.CtxWindow
+				ut.ModelUsed = b.ModelUsed
 				if ut.CtxWindow == 0 && ok {
 					ut.CtxWindow = matched.CtxWindow
 				}
@@ -411,26 +414,46 @@ func mergeQueueOnlyTurns(base, missing []uiTurn) []uiTurn {
 // user turn's block at index bi is unread when (turn.Seq, bi) sorts strictly after (throughTurn,
 // throughBlock); a never-read session is (0,0) ⇒ every block unread (uniform for UI- and
 // messenger-originated sessions). A user message is unread at (turn.Seq, -1) unless the writer typed
-// it in the web UI (Read) and the viewer is that writer; standalone non-durable rows (Seq==0) are skipped,
-// so the count is >0 exactly when a divider would show (badge↔line invariant) and a trailing notice
-// can never wedge the badge >0.
+// it in the web UI (Read) and the viewer is that writer. A message waiting in the queue, or taken off
+// it, does not count: it stands past the output the running turn is still to give. Standalone
+// non-durable rows (Seq==0) are skipped, so the count is >0 exactly when a divider would show
+// (badge↔line invariant) and a trailing notice can never wedge the badge >0.
 func unreadAfter(turns []uiTurn, throughTurn int64, throughBlock int, readOnly bool) int {
 	n := 0
 	for _, t := range turns {
 		if t.Role != "user" || t.Seq <= 0 {
 			continue
 		}
-		if (readOnly || !t.Read) && t.Seq > throughTurn {
-			n++
-		}
+		waited := t.State == "enq"
 		for bi, b := range t.Blocks {
 			if b.Kind == "cancelled" {
+				waited = true
 				continue // the user's own action, possibly past a still-running turn — never unread
 			}
 			if t.Seq > throughTurn || (t.Seq == throughTurn && bi > throughBlock) {
 				n++
 			}
 		}
+		if (readOnly || !t.Read) && !waited && t.Seq > throughTurn {
+			n++
+		}
 	}
 	return n
+}
+
+// lastMessage is the time of the agent's latest message in the durable turns. Unlike a tool call, a
+// message raises the session in the sidebar: with several agents at work the calls would keep the
+// list moving.
+func lastMessage(turns []uiTurn) int64 {
+	for _, t := range slices.Backward(turns) {
+		if t.Seq <= 0 {
+			continue
+		}
+		for _, b := range slices.Backward(t.Blocks) {
+			if at, err := time.Parse(time.RFC3339, b.Time); err == nil && b.Role == "assistant" {
+				return at.UnixNano()
+			}
+		}
+	}
+	return 0
 }

@@ -354,8 +354,9 @@ func TestQueueProjectionFollowsAppends(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if turns, _ := b.InboundLog(); len(turns) != 1 || turns[0].Last != "enq" {
-		t.Fatalf("b before run = %+v", turns)
+	firstTurns, accepted, err := b.InboundSnapshot()
+	if err != nil || len(firstTurns) != 1 || firstTurns[0].Last != "enq" || accepted == 0 || accepted != firstTurns[0].TS {
+		t.Fatalf("b before run = %+v, activity %d, err %v", firstTurns, accepted, err)
 	}
 	if err := a.MarkRunMeta(seq, "codex", "s", "d", 0); err != nil {
 		t.Fatal(err)
@@ -391,8 +392,35 @@ func TestQueueProjectionFollowsAppends(t *testing.T) {
 	if err := os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
-	if turns, _ := a.InboundLog(); len(turns) != 1 || turns[0].Last != "enq" {
+	if turns, activity, err := a.InboundSnapshot(); err != nil || len(turns) != 1 || turns[0].Last != "enq" || activity != accepted {
 		t.Fatalf("a after replacement = %+v", turns)
+	}
+}
+
+func TestQueueActivity(t *testing.T) {
+	q := queueProjection{byseq: make(map[int64]*Turn)}
+	for _, step := range []struct {
+		event            string
+		seq, stamp, want int64
+	}{
+		{"reserve", 1, 1, 0}, {"done", 9, 2, 0},
+		{"enq", 1, 3, 3}, {"run", 1, 4, 3}, {"bind", 1, 5, 3},
+		{"enq", 2, 6, 6}, {"done", 1, 7, 7}, {"hook", 1, 8, 7},
+		{"err", 2, 9, 9}, {"enq", 3, 8, 9},
+	} {
+		q.fold(record{Ev: step.event, Seq: step.seq, TS: step.stamp})
+		if q.lastActivity != step.want {
+			t.Fatalf("after %s %d: activity %d, want %d", step.event, step.seq, q.lastActivity, step.want)
+		}
+	}
+	for _, step := range []struct {
+		hook        string
+		stamp, want int64
+	}{{"audit.turn.finish", 11, 9}, {"audit.turn.start", 12, 12}} { // only a failed start ends the turn
+		q.fold(record{Ev: "hook", Seq: 3, TS: step.stamp, Hook: step.hook, Status: "error"})
+		if q.lastActivity != step.want {
+			t.Fatalf("after a failed %s: activity %d, want %d", step.hook, q.lastActivity, step.want)
+		}
 	}
 }
 

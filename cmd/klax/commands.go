@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/PiDmitrius/klax/internal/config"
 	"github.com/PiDmitrius/klax/internal/pathutil"
@@ -55,8 +54,6 @@ func normalizeCommand(cmd string, args []string) (string, []string) {
 		return "/__set_model", []string{cmd[len("/m_"):]}
 	case strings.HasPrefix(cmd, "/t_") && len(cmd) > len("/t_"):
 		return "/__set_think", []string{cmd[len("/t_"):]}
-	case strings.HasPrefix(cmd, "/sandbox_") && len(cmd) > len("/sandbox_"):
-		return "/__set_sandbox", []string{cmd[len("/sandbox_"):]}
 	case strings.HasPrefix(cmd, "/tty_") && len(cmd) > len("/tty_"):
 		return "/tty", append([]string{cmd[len("/tty_"):]}, args...)
 	case strings.HasPrefix(cmd, "/v_") && len(cmd) > len("/v_"):
@@ -103,16 +100,14 @@ func sessionCreatedText(cfg *config.Config, chatID string, def *session.ScopeDef
 	if think == "" {
 		think = "по умолчанию"
 	}
-	sandbox := effectiveSandboxMode(def, sess)
 	tty := claudeTTYLabel(sess)
 	return fmt.Sprintf(
-		"✅ Новая сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🔒 Sandbox: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\nНастроить: /settings",
+		"✅ Новая сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\nНастроить: /settings",
 		html.EscapeString(sess.Name),
 		sessionModeLabel(chatID),
 		backend,
 		model,
 		think,
-		sandbox,
 		tty,
 	)
 }
@@ -127,16 +122,14 @@ func sessionSwitchedText(cfg *config.Config, chatID string, def *session.ScopeDe
 	if think == "" {
 		think = "по умолчанию"
 	}
-	sandbox := effectiveSandboxMode(def, sess)
 	tty := claudeTTYLabel(sess)
 	return fmt.Sprintf(
-		"📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🔒 Sandbox: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\n%s",
+		"📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\n%s",
 		html.EscapeString(sess.Name),
 		sessionModeLabel(chatID),
 		backend,
 		model,
 		think,
-		sandbox,
 		tty,
 		sessionsText,
 	)
@@ -290,33 +283,6 @@ func (d *daemon) handleThinkSet(chatID, msgID, sk, alias string) {
 	})
 	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
 		sess.Think = alias
-	})
-	if sess == nil {
-		return
-	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
-}
-
-func (d *daemon) handleSandboxSet(chatID, msgID, sk, mode string) {
-	sess := d.store.Active(sk)
-	if sess == nil {
-		d.sendMessage(chatID, msgID, "Нет активной сессии")
-		return
-	}
-	if mode != "on" && mode != "off" {
-		d.sendMessage(chatID, msgID, d.sandboxText(sk, sess))
-		return
-	}
-	if d.isSessionBusy(sk, sess.KlaxID) {
-		d.sendMessage(chatID, msgID, sessionBusyText)
-		return
-	}
-	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-		def.Sandbox = mode
-	})
-	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-		sess.Sandbox = mode
 	})
 	if sess == nil {
 		return
@@ -504,16 +470,6 @@ func (d *daemon) deleteInactiveSessions(sk string) (deleted, aborted int, err er
 	return deleted, aborted, nil
 }
 
-// argPayload returns everything after the first whitespace-delimited word in text.
-// Handles @botname suffixes correctly: "/prompt@bot hello" → "hello".
-func argPayload(text string) string {
-	i := strings.IndexFunc(text, unicode.IsSpace)
-	if i == -1 {
-		return ""
-	}
-	return strings.TrimLeftFunc(text[i:], unicode.IsSpace)
-}
-
 func (d *daemon) handleCommand(chatID, msgID, text string) {
 	parts := strings.Fields(text)
 	cmd := parts[0]
@@ -645,33 +601,6 @@ func (d *daemon) handleCommand(chatID, msgID, text string) {
 		d.saveStore()
 		d.sendMessage(chatID, msgID, fmt.Sprintf("📂 <code>%s</code>", html.EscapeString(pathutil.TildePathsInText(sess.CWD))))
 
-	case "/prompt":
-		sess := d.store.Active(sk)
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
-		}
-		if len(parts) < 2 {
-			if sess.SystemPrompt == "" {
-				d.sendMessage(chatID, msgID, "Системный промпт не задан.")
-			} else {
-				d.sendMessage(chatID, msgID, fmt.Sprintf("📝 <code>%s</code>", html.EscapeString(sess.SystemPrompt)))
-			}
-			return
-		}
-		if d.isSessionBusy(sk, sess.KlaxID) {
-			d.sendMessage(chatID, msgID, sessionBusyText)
-			return
-		}
-		sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-			sess.SystemPrompt = argPayload(text)
-		})
-		if sess == nil {
-			return
-		}
-		d.saveStore()
-		d.sendMessage(chatID, msgID, fmt.Sprintf("📝 <code>%s</code>", html.EscapeString(sess.SystemPrompt)))
-
 	case "/model", "/models", "/m":
 		sess := d.store.Active(sk)
 		if sess == nil {
@@ -691,14 +620,6 @@ func (d *daemon) handleCommand(chatID, msgID, text string) {
 			return
 		}
 		d.sendMessage(chatID, msgID, d.thinkText(sk, sess))
-
-	case "/sandbox":
-		sess := d.store.Active(sk)
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
-		}
-		d.sendMessage(chatID, msgID, d.sandboxText(sk, sess))
 
 	case "/tty":
 		mode := ""
@@ -795,9 +716,6 @@ func (d *daemon) handleCommand(chatID, msgID, text string) {
 
 	case "/__set_think":
 		d.handleThinkSet(chatID, msgID, sk, args[0])
-
-	case "/__set_sandbox":
-		d.handleSandboxSet(chatID, msgID, sk, args[0])
 
 	case "/__switch_session":
 		d.handleSessionSwitch(chatID, msgID, sk, args[0])

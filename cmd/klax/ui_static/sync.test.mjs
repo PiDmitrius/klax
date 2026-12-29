@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { TurnModel, ordLess, applyMerge } from "./model.js";
 import { cursorEpoch, cursorSeq } from "./events.js";
+import * as still from "./still.mjs";
 import { apiError, retryDelay, syncInterval } from "./base.js";
 globalThis.document = { getElementById: () => ({ textContent: JSON.stringify({request_ms:10000,retry_min_ms:625,retry_max_ms:5000,sync_ms:250}) }) };
 import { pos, parsePos, decodePos, answerBlock, readPositions } from "./render.js";
@@ -13,24 +14,28 @@ function harness(epoch = null){
   const notices = [], homes = [];
   const stored = new Map(epoch === null ? [] : [["klax_server_epoch", epoch]]);
   const context = vm.createContext({
-    TurnModel, ordLess, applyMerge, apiError, syncInterval, cursorEpoch, cursorSeq, pos, parsePos, decodePos, answerBlock, readPositions, console, setTimeout, clearTimeout, AbortController,
+    ...still, TurnModel, ordLess, applyMerge, apiError, syncInterval, cursorEpoch, cursorSeq, pos, parsePos, decodePos, answerBlock, readPositions, console, setTimeout, clearTimeout, AbortController,
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
     api: url => new Promise(resolve => requests.push({ url, resolve })),
     selectionInLog: () => false, saveSelection: () => null, restoreSelection(){}, isReadOnly: () => true, filterScope: l => l, parseHash: () => ({}),
-    reconcileSessions() {}, renderChip() {}, showNotice: value => notices.push(value), systemRestartNotice: (kind, version) => ({ kind, version }),
+    strip: {reconcileSessions() {}}, maybeRefreshSettings(){}, renderChip() {}, showNotice: value => notices.push(value), systemRestartNotice: (kind, version) => ({ kind, version }),
     writeHash() {}, storageKey: () => "session", loadDraft() {}, saveDraft() {}, setHome: value => homes.push(value),
     sessionStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) },
     document: { visibilityState: "visible", getElementById: () => null, querySelector: () => null },
   });
   const source = readFileSync(new URL("./app.js", import.meta.url), "utf8")
     .replace(/^import .*;\n/gm, "")
-    .split('\napplyTheme((() =>')[0];
+    .split('\nconst modules = mountLayout(')[0];
   vm.runInContext(source + `
+    setDegraded = () => {};
+    const chat = new Chat({querySelector: s => document.getElementById(s.slice(1))}, () => refreshStrip());
+    chat.editor = {input:null, saveDraft(){}, loadDraft(){}};
     sessionList = [{ klax_id: "1" }];
     after = "1.10";
     refreshStrip = () => {};
-    showTranscriptStatus = () => {};
-    rerenderStructural = () => {};
+    chat.showTranscriptStatus = () => {};
+    chat.rerenderStructural = () => {};
+    chat.resumeRead = () => {};
     host.onAffected = () => {};
     setEmptyScope = () => {};
     globalThis.ensureLineLoadedActual = ensureLineLoaded;
@@ -254,6 +259,17 @@ test("a newer window that needs older history pages it in while a superseded pag
   await page;
 });
 
+test("a refreshed window repaints the unread counts without waiting for another event", async () => {
+  const h = harness();
+  const load = h.run("loadTranscript('1')");
+  h.respond(0, { at: "1.10", from: null, to: null, more: false, groups: [group(5, ["a"])] });
+  await load;
+  h.run("readThrough[1] = pos(5, 0); globalThis.painted = []; refreshStrip = () => painted.push(badgeCount('1')); reloadWindow('1')");
+  h.respond(1, { at: "1.11", from: null, to: null, more: false, groups: [group(5, ["a", "b"])] });
+  for(let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.run("painted.at(-1)"), 1);
+});
+
 test("a resync raises a kept read watermark from the snapshot", async () => {
   const h = harness();
   h.run("parsePos = s => s === '9.0' ? 9e6 : 1e6");
@@ -269,7 +285,7 @@ test("a resync raises a kept read watermark from the snapshot", async () => {
 
 test("published read positions confirm local progress without another report", async () => {
   const h = harness();
-  h.run("active = '1'; readThrough[1] = pos(2, 3)");
+  h.run("chat.active = '1'; readThrough[1] = pos(2, 3)");
   for(const read_pos of ["2.3", "3.0", "1.0"]){
     await h.run(`onSessionsList([{ klax_id: "1", read_pos: "${read_pos}" }])`);
     h.run("flushRead('1')");
@@ -280,7 +296,7 @@ test("published read positions confirm local progress without another report", a
 
 test("a published read position drops a pending read retry", async () => {
   const h = harness();
-  h.run(`active = "1"; readThrough[1] = pos(2, 3); flushRead("1")`);
+  h.run(`chat.active = "1"; readThrough[1] = pos(2, 3); flushRead("1")`);
   h.respond(0, null, false);
   await new Promise(resolve => setImmediate(resolve));
   await h.run('onSessionsList([{ klax_id: "1", read_pos: "2.3" }])');
@@ -324,7 +340,7 @@ test("a resync refreshes a held session in place", async () => {
 
 test("a refresh keeps the old view when paging back fails, then swaps and renders once", async () => {
   const h = harness();
-  h.run("globalThis.renders = 0; rerenderStructural = () => { renders++; }");
+  h.run("globalThis.renders = 0; chat.rerenderStructural = () => { renders++; }");
   const load = h.run("loadTranscript('1')");
   h.respond(0, { at: "1.10", from: null, to: null, more: false, groups: [group(2, []), group(5, ["a"])] });
   await load;
@@ -350,15 +366,15 @@ test("a refresh keeps the old view when paging back fails, then swaps and render
 
 test("switching to a tab whose window is being refreshed shows loading until it is done", async () => {
   const h = harness();
-  h.run(`globalThis.statuses = []; showTranscriptStatus = (m = '') => statuses.push(m); sessionList = [{ klax_id: "1" }, { klax_id: "2" }]`);
+  h.run(`globalThis.statuses = []; chat.showTranscriptStatus = (m = '') => statuses.push(m); sessionList = [{ klax_id: "1" }, { klax_id: "2" }]`);
   const load = h.run("loadTranscript('2')");
   h.respond(0, { at: "1.10", from: null, to: null, more: false, groups: [group(5, ["a"])] });
   await load;
-  h.run("loaded[2] = true; active = '1'");
+  h.run("loaded[2] = true; chat.active = '1'");
   const refresh = h.run("refreshWindow('2')");
-  await h.run("selectSession('2')");
+  await h.run("chat.selectSession('2')");
   assert.equal(h.run("statuses.at(-1)"), "Загрузка истории…");
-  await h.run("selectSession('2')");
+  await h.run("chat.selectSession('2')");
   assert.equal(h.run("statuses.at(-1)"), "Загрузка истории…");
   h.respond(1, { at: "1.11", from: null, to: null, more: false, groups: [group(5, ["a"])] });
   await refresh;
@@ -371,13 +387,14 @@ test("the visible message keeps its offset when history grows above it", () => {
     globalThis.fake = { shift: 0 };
     const node = (key, top) => ({ dataset: { renderKey: key }, getBoundingClientRect: () => ({ top: top + fake.shift - log.scrollTop, bottom: top + 50 + fake.shift - log.scrollTop }) });
     const log = { scrollTop: 300, getBoundingClientRect: () => ({ top: 0 }) };
-    const col = { children: [node("turn:1", 0), node("turn:2", 280), node("turn:3", 400)] };
-    document.getElementById = id => id === "log" ? log : col;
+    const col = { children: [node("turn:1", 300), node("turn:2", 360), node("turn:3", 440)] };
+    chat.log = log; chat.col = col; chat.viewport = {getBoundingClientRect: () => ({ top: 52 })};
     globalThis.fakeLog = log;
   `);
-  const anchor = h.run("viewAnchor()");
+  const anchor = h.run("chat.viewAnchor()");
   assert.equal(anchor.key, "turn:2");
-  h.run("fake.shift = 700; restoreAnchor(" + JSON.stringify(anchor) + ")");
+  assert.equal(anchor.offset, 8);
+  h.run("fake.shift = 700; chat.restoreAnchor(" + JSON.stringify(anchor) + ")");
   assert.equal(h.run("fakeLog.scrollTop"), 1000);
 });
 
@@ -402,7 +419,7 @@ test("closing the active session stops its pending refresh", async () => {
   const load = h.run("loadTranscript('1')");
   h.respond(0, { at: "1.10", from: null, to: null, more: false, groups: [group(5, ["a"])] });
   await load;
-  h.run("loaded[1] = true; active = '1'; neighborIn = () => 0; markRead = () => {}; dropDraft = () => {}");
+  h.run("loaded[1] = true; chat.active = '1'; neighborIn = () => 0; dropDraft = () => {}");
   const refresh = h.run("refreshWindow('1')");
   h.respond(1, {}, false);
   await refresh;

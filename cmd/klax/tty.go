@@ -78,9 +78,6 @@ func parseTTYArgs(args []string) (driver.Options, error) {
 		case "--permission-mode":
 			opts.PermissionMode, err = needValue(i, a)
 			i++
-		case "--append-system-prompt":
-			opts.AppendSystemPrompt, err = needValue(i, a)
-			i++
 		case "--disallowed-tools", "--disallowedTools":
 			opts.DisallowedTools, err = needValue(i, a)
 			i++

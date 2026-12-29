@@ -16,7 +16,7 @@ export function cursorSeq(c){ return Number(String(c || "").split(".")[1]) || 0;
 //   after()                        the cursor
 //   apply(events, at)              apply a response's events in order, then advance after to at
 //   resync()                       reload from a snapshot (resolves when done)
-//   onAuthFail, onHealth(ok, fails)
+//   onHealth(ok, fails)
 export async function changesLoop(host){
   let attempt = 0, fails = 0, nowait = false;
   const health = ok => { fails = ok ? 0 : fails + 1; if(host.onHealth) host.onHealth(ok, fails); };
@@ -27,7 +27,7 @@ export async function changesLoop(host){
       cut = () => { woken = true; ac.abort(); };
       const r = await api("/api/changes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(nowait ? { after, nowait } : { after }), signal: ac.signal }, true);
       cut = null;
-      if(r.status === 401){ if(host.onAuthFail) host.onAuthFail(); return; }
+      if(r.status === 401) return; // api asks for the token
       if(!r.ok) throw new Error("changes HTTP " + r.status);
       const data = await r.json();
       if(data.resync || cursorEpoch(data.at) !== cursorEpoch(after)) await host.resync();

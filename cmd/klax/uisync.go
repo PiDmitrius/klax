@@ -542,27 +542,25 @@ func (d *daemon) uiDetectLocked(user, sk string, u *uiUserSync) uint64 {
 	h := d.uiHub
 	var evs []uiPending
 	sessions := d.store.SessionsFor(sk)
-	live := make(map[string]bool, len(sessions))
-	rowsOf := make(map[string][]uiTurn, len(sessions))
+	models := make(map[string]sessionModel, len(sessions))
 	for _, sess := range sessions {
-		live[sess.KlaxID] = true
-		rows, build, ok := d.readModelBuild(sk, sess)
-		rowsOf[sess.KlaxID] = rows
+		model, ok := d.readModelBuild(sk, sess)
+		models[sess.KlaxID] = model
 		if !ok {
 			continue
 		}
 		p := u.pub[sess.KlaxID]
-		if p != nil && p.build == build {
+		if p != nil && p.build == model.build {
 			continue
 		}
-		groups := groupRows(sess.KlaxID, rows)
+		groups := groupRows(sess.KlaxID, model.rows)
 		if p != nil {
 			evs = append(evs, diffGroups(sess.KlaxID, p.groups, groups)...)
 		}
-		u.pub[sess.KlaxID] = &uiPubSession{build: build, groups: groups}
+		u.pub[sess.KlaxID] = &uiPubSession{build: model.build, groups: groups}
 	}
 	for klaxID := range u.pub {
-		if !live[klaxID] {
+		if _, live := models[klaxID]; !live {
 			delete(u.pub, klaxID)
 			d.dropReadModel(sk, klaxID)
 		}
@@ -571,7 +569,7 @@ func (d *daemon) uiDetectLocked(user, sk string, u *uiUserSync) uint64 {
 		if !u.roles[role] {
 			continue
 		}
-		tabs, tabEvs := diffTabs(role, u.tabs[role], d.sessionsSnapshot(sk, sessions, rowsOf, role == roleRO))
+		tabs, tabEvs := diffTabs(role, u.tabs[role], d.sessionsSnapshot(sk, sessions, models, role == roleRO))
 		u.tabs[role] = tabs
 		evs = append(evs, tabEvs...)
 	}

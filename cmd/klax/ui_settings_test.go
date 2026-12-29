@@ -170,10 +170,8 @@ func TestValidateSettingsPatchTreatsGroupsAsFreeWhileBusy(t *testing.T) {
 		"backend": {Backend: str("codex")},
 		"model":   {ModelRequested: str("")},
 		"think":   {Think: str("")},
-		"sandbox": {Sandbox: str("on")},
 		"tty":     {TTY: &on},
 		"cwd":     {CWD: str(t.TempDir())},
-		"prompt":  {SystemPrompt: str("x")},
 	}
 	for name, patch := range runAffecting {
 		if _, err := (&daemon{}).validateSettingsPatch(cur, "claude", true, patch); err == nil {

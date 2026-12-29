@@ -46,9 +46,7 @@ type Execution struct {
 	CWD            string `json:"cwd"`
 	ModelRequested string `json:"model_requested,omitempty"`
 	Think          string `json:"think,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"`
 	TTY            bool   `json:"tty"`
-	SystemPrompt   string `json:"system_prompt,omitempty"`
 }
 
 type Tokens struct {
