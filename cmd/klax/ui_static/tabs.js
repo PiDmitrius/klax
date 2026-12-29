@@ -28,7 +28,7 @@ const folderName = path => tildePath(path) || "Без каталога";
 const groupName = name => name || "Без группы";
 const compare = new Intl.Collator("ru", {numeric:true, sensitivity:"base"}).compare;
 const PIN_GLYPH = '<svg width="11" height="11" viewBox="0 0 11 11" stroke="currentColor" aria-hidden="true">'
-  + '<circle cx="5.5" cy="2.4" r="1.9"/><path stroke="none" fill-opacity="1" d="M4.9 4.5h1.2l-.4 6.2h-.4z"/></svg>';
+  + '<path d="M4.5 1.5a1 1 0 0 1 2 0V4a1 1 0 0 1-2 0z"/><path stroke="none" fill-opacity="1" d="M4.9 4.5h1.2l-.4 6.2h-.4z"/></svg>';
 
 // What the search looks for in the texts on the screen: every word, each in any of them. A path from
 // the server matches as it is shown. The longer words go first, so that highlight tints them whole.
