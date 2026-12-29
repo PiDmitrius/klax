@@ -27,8 +27,8 @@ const sessionName = s => s.name || ("сессия " + s.klax_id);
 const folderName = path => tildePath(path) || "Без каталога";
 const groupName = name => name || "Без группы";
 const compare = new Intl.Collator("ru", {numeric:true, sensitivity:"base"}).compare;
-const PIN_GLYPH = '<svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-  + '<path transform="rotate(45 12 12)" d="M8.5 5.7h7M9.5 5.7l-.3 4.9-3 3.6h11.6l-3-3.6-.3-4.9M12 14.2v7.5"/></svg>';
+const PIN_GLYPH = '<svg width="11" height="11" viewBox="0 0 11 11" stroke="currentColor" aria-hidden="true">'
+  + '<circle cx="5.5" cy="2.4" r="1.9"/><path stroke="none" fill-opacity="1" d="M4.9 4.5h1.2l-.4 6.2h-.4z"/></svg>';
 
 // What the search looks for in the texts on the screen: every word, each in any of them. A path from
 // the server matches as it is shown. The longer words go first, so that highlight tints them whole.

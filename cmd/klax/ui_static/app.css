@@ -273,7 +273,6 @@
   .layout-panel .layout-row::after { content: ""; position: absolute; inset: 100% 0 auto; height: 6px; background: var(--panel);
                                      border-bottom: 1px solid var(--border); pointer-events: none; opacity: 0; transition: opacity .25s; }
   .layout-panel .layout-row:has(+ .overflow-top)::after { opacity: 1; }
-  .layout-panel .layout-row > .plus { margin-right: 6px; } /* on the same axis as the section buttons */
   .layout-panel .scopebtn { max-width: 110px; }
   .layout-panel .scopemenu { width: 220px; }
   [data-module="search"] { position: relative; flex: 1; min-width: 0; }
@@ -320,18 +319,19 @@
   .layout-panel .tab.lifted:not(.active) > .frame { background: var(--tool-bg); }
   /* It fades by colour. With `opacity` the rows below would flicker (see --fade). */
   .pin { --quiet: color-mix(in srgb, var(--muted) 55%, var(--panel));
-         display: flex; align-items: center; justify-content: center; flex: none; width: 26px; padding: 0;
+         position: relative; display: flex; align-items: center; justify-content: center; flex: none; width: 18px; padding: 0; outline-offset: -2px;
          border: 0; background: none; color: var(--quiet); transition: color .25s, visibility .25s; }
-  .pin svg { fill: currentColor; fill-opacity: 0; transition: fill-opacity .25s; }
+  /* The margin puts the needle on whole pixels, a little further from the border than from the frame. */
+  .pin svg { margin-right: 1px; fill: currentColor; fill-opacity: 0; transition: fill-opacity .25s; }
   :is(.tab.pinned, .pinned > .folder-head) .pin svg { fill-opacity: 1; }
-  /* The pins stand in one column at the right edge. Without a pointer or the keyboard focus that of a session
-     shows for the open one and the pinned ones. */
-  .folder-head > .pin { position: relative; height: 34px; }
+  /* The pins stand in one column at the right edge, as wide as the margin at the left of the frame of a session. Without
+     a pointer or the keyboard focus the pin of a session shows for the open one and the pinned ones. */
+  .folder-head > .pin { height: 34px; margin-left: -4px; }
   .tab > .pin { align-self: stretch; margin-left: auto; }
   .tab:not(.pinned, .active, :has(:focus-visible)) .pin { color: transparent; visibility: hidden; }
   .tab.pinned { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .dragging-tab section:not(.collapsed) { overflow: visible; }
-  .folder-head { position: relative; display: flex; align-items: center; min-width: 0; padding: 4px 5px; gap: 4px;
+  .folder-head { position: relative; display: flex; align-items: center; min-width: 0; padding: 4px 0 4px 5px; gap: 4px;
                  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   /* The label is as wide as its content, like the frame of a session, and answers for the whole heading. */
   .folder-head button:first-child { flex: 0 1 auto; margin-right: auto; min-width: 0; display: flex; align-items: center; gap: 6px;
@@ -350,14 +350,14 @@
   .folder-head button:disabled { pointer-events: none; }
   .folder-head button:disabled::before { opacity: 0; }
   /* The names of the sessions stand under the name in the heading, as far from their dots as that is from its icon. */
-  .layout-panel .tab { align-items: center; gap: 4px; padding: 2px 0 2px 13px; margin: 0 5px 2px;
+  .layout-panel .tab { align-items: center; padding: 2px 0 2px 13px; margin: 0 0 2px 5px;
                        transition: margin .25s ease-in-out, translate .25s ease-out, scale .25s, z-index 0s .25s; }
   .layout-panel .tab:nth-last-child(1 of :not(.leaving)) { margin-bottom: 6px; }
   .layout-panel .frame { flex: 0 1 auto; }
   .layout-panel .tname { flex-shrink: 1; max-width: none; }
   /* The directory a session is found by, when no heading shows it. The frame draws back for it (highlight in tabs.js)
      and keeps 200 px with the edges of the row, or a long directory would leave nothing of the name. */
-  .tpath { position: absolute; inset: 0 30px 0 auto; max-width: calc(100% - 200px); display: flex; align-items: center;
+  .tpath { position: absolute; inset: 0 18px 0 auto; max-width: calc(100% - 200px); display: flex; align-items: center;
            font-size: 12px; color: var(--tool-fg); }
   .tpath .sought { overflow: hidden; text-overflow: ellipsis; }
   /* What the search looks through and the tints behind what it has found. */
@@ -396,6 +396,7 @@
   }
   @media (any-pointer: coarse) {
     .layout-panel .tab { min-height: 44px; }
+    .tpath.hidden + .pin::after { content: ""; position: absolute; inset: 0 0 0 -8px; } /* a finger needs more, and the frame ends in a padding */
   }
   @media (max-width: 760px) {
     [data-module="filters"] { grid-template-rows: 38px; }
