@@ -153,6 +153,7 @@ class Chat {
     this.bottomJumpFrame = 0;
     this.slide = null;
     this.lifting = null;
+    this.hung = null;
     this.tapped = null;
     this.stick = true;
     this.gestureItems = null;
@@ -226,9 +227,15 @@ class Chat {
       if(this.bottomJumpFrame) return;
       // A growing composer covers the end of the chat until the observer below has followed.
       if(this.stick && !this.gestureItems && composerRoot?.offsetHeight > lastH) return;
-      if(!this.slide || this.gestureItems) this.stick = this.atBottom(); // on the way it can be there for a moment
+      const {hung, stick} = this;
+      if(!this.slide && !hung || this.gestureItems) this.stick = this.atBottom(); // on the way it can be there for a moment
+      if(hung && this.gestureItems){
+        // The reader has come to the end from the place of the text.
+        if(this.stick && !stick && log.scrollTop > this.readTop) this.readTop = Math.min(this.readTop, hung.top);
+        hung.top = Infinity; // the text stays where the finger leaves it
+      }
       if(log.scrollTop < this.room + 300) this.dropRoom(); // before it comes in sight
-      if(this.active) this.scrollTopFor[this.active] = log.scrollTop - this.room;
+      if(this.active) this.scrollTopFor[this.active] = this.place() - this.room;
       // Auto-load older history: only while the user is scrolled UP (not `stick`) and nearing the top of
       // what's loaded. The `!stick` guard is essential: when the whole window fits the viewport (short
       // window / small screen) the view is simultaneously "at the bottom" (stick → capWindow evicts) AND
@@ -256,6 +263,7 @@ class Chat {
     bindButtonActivation(this.down, () => this.jumpToBottom());
     bindButtonActivation(this.up, () => {
       this.releaseBottomJump();
+      this.drop();
       this.gestureItems = null;
       this.unreadTarget()?.scrollIntoView({ block: "start", behavior: "smooth" });
     });
@@ -285,6 +293,7 @@ class Chat {
           this.scheduleReadProgress();
         });
       }
+      log.addEventListener("scrollend", () => this.lifting?.descend?.());
     }
     document.addEventListener("keydown", e => {
       if(e.defaultPrevented || e.target.closest("input, textarea, select, [contenteditable]")) return;
@@ -328,7 +337,7 @@ class Chat {
     const col = this.col;
     // pin to the settled bottom, not the animation-inflated scrollHeight — pinning to the
     // inflated max overshoots, then snaps back when the slide finishes.
-    if(sc){
+    if(sc && !this.hung){ // a hanging text comes there itself
       sc.scrollTop = Math.max(0, (col ? col.offsetHeight : sc.scrollHeight) - sc.clientHeight);
       this.readTop = sc.scrollTop;
     }
@@ -336,6 +345,7 @@ class Chat {
   }
   jumpToBottom(){
     this.releaseBottomJump();
+    this.drop();
     const log = this.log;
     if(!log) return;
     const from = log.scrollTop;
@@ -373,6 +383,7 @@ class Chat {
   }
   rememberScroll(klaxId){
     const log = this.log;
+    this.drop();
     if(klaxId && klaxId === this.shownSession && loaded[klaxId] && log) this.scrollTopFor[klaxId] = log.scrollTop - this.room;
   }
   restoreScroll(klaxId){
@@ -419,6 +430,7 @@ class Chat {
 
   draw(klaxId, live){
     const {log, col} = this;
+    this.drop();
     if(!live) this.dropRoom();
     const keyed = el => el?.dataset.renderKey, place = el => el.getBoundingClientRect().top - col.getBoundingClientRect().top;
     const rows = live ? Array.from(col.children).filter(keyed).map(el => [keyed(el), place(el)]) : [];
@@ -480,6 +492,7 @@ class Chat {
     if(!this.room) return;
     this.log.scrollTop -= this.room;
     this.readTop -= this.room; // the reader has passed nothing
+    if(this.hung) this.hung.top -= this.room;
     this.room = 0;
     this.col.querySelector("#more").style.marginTop = "";
   }
@@ -569,6 +582,7 @@ class Chat {
   viewAnchor(line){
     const log = this.log, col = this.col;
     if(!log || !col) return null;
+    this.drop(); // a hanging text is not in its place
     const {top, bottom} = this.viewport.getBoundingClientRect();
     if(line && line.getBoundingClientRect().top < bottom){
       const pos = dividerPos(line);
@@ -663,6 +677,7 @@ class Chat {
   }
 
   preserveReadingPosition(change, panel){
+    if(this.hung) this.lifting.ride();
     const selection = saveSelection(this.col);
     let hold;
     this.still(() => {
@@ -677,12 +692,30 @@ class Chat {
     if(way) this.whileSliding(way, hold);
   }
 
+  // place is where the chat is scrolled to, or will be once a hanging text has come down.
+  place(){
+    const {log, hung} = this, {scrollTop} = log;
+    if(!hung) return scrollTop;
+    return this.stick ? Math.max(0, scrollTop + this.settledDistance(log)) : Math.min(scrollTop, hung.top);
+  }
+
+  // drop takes a hanging text to its place at once.
+  drop(){
+    if(!this.hung) return;
+    const {log} = this, top = this.place();
+    this.hung = null;
+    if(Math.abs(log.scrollTop - top) > 1) log.scrollTop = this.readTop = top; // a write would stop a coasting text
+    this.col.style.marginBottom = "";
+  }
+
   // lift gives the app its `margins` for the on-screen keyboard, which sets off at the time `start`.
   // The chat and the composer go along with it as pictures, the last line in sight at the composer. On the way the chat
   // has its full height, and the header covers what goes out at the top. The layout with the margins is tried at the
-  // start, to know the way, and taken once in place. Without a `start` the way begins with the next frame. A `calm` way
-  // does not keep up with the keyboard, the chat comes down after it.
-  lift(app, margins, start, calm){
+  // start, to know the way, and taken once in place. Without a `start` the way begins with the next frame, and the
+  // composer waits for `lead` ms.
+  // When the keyboard leaves, the eyes are on the text, and they would lose it on the way. So it hangs where it is, with
+  // room below, until the keyboard has gone, and then comes down.
+  lift(app, margins, start, lead = 0){
     const {viewport, composer, col, log, shownSession: shown, editor: {input}} = this;
     const filters = app.querySelector('[data-module="filters"]'); // in a docked panel they are over the keyboard as well
     const seen = () => [col.getBoundingClientRect().top, composer.getBoundingClientRect().bottom, filters?.getBoundingClientRect().bottom];
@@ -696,6 +729,8 @@ class Chat {
     };
     const stop = () => {
       for(const a of this.lifting?.moves || []) a.cancel();
+      this.drop();
+      app.classList.remove("lowering");
       this.lifting = null;
     };
     this.resetReadScroll();
@@ -715,19 +750,46 @@ class Chat {
       if(this.liveDirty) this.scheduleLiveRerender(this.active);
       if(this.tapped) this.showActions(...this.tapped);
     };
-    const [duration, easing] = calm ? [450, "ease-in-out"] : [300, "cubic-bezier(.22, .16, .15, 1)"]; // as the keyboard of iOS moves
-    const moves = [], move = (el, way = box) => {
-      const a = el.animate({transform: way.map(y => `translateY(${y}px)`), easing}, {duration, fill: "both"});
+    // The browser scrolls the text down itself: at the full rate of the screen and by its whole pixels. A finger and a
+    // coasting text go first. If the news of the end does not come, the text goes to its place at once.
+    let late;
+    const descend = () => {
+      if(this.lifting !== lifting) return;
+      lifting.descend = descend;
+      clearTimeout(late);
+      late = setTimeout(() => this.readTouching ? descend() : land(), 1000);
+      if(this.readTouching || this.readScrolling) return;
+      const top = this.place();
+      if(Math.abs(log.scrollTop - top) < 2) return land();
+      this.gestureItems = null; // this is not the reader's scroll
+      log.scrollTo({top, behavior: "smooth"});
+    };
+    // As the keyboard of iOS moves. A leaving one is gone 90 ms after the composer. That wait is a step of the way:
+    // WebKit can lose the end of an `endDelay`.
+    const steps = margins ? [0, 300] : [...new Set([0, lead]), lead + 300, lead + 390];
+    const duration = steps.at(-1), easing = "cubic-bezier(.22, .16, .15, 1)";
+    const moves = [], move = (el, [from, to] = box) => {
+      const a = el.animate(steps.map(ms => ({transform: `translateY(${ms > lead ? to : from}px)`, offset: ms / duration, easing})), {duration, fill: "both"});
       const begun = start ?? moves[0]?.startTime ?? null; // what joins later goes along with the rest
       if(begun !== null) a.startTime = begun;
-      if(el === composer) a.onfinish = land;
+      if(el === composer) a.onfinish = margins ? land : descend;
       moves.push(a);
     };
+    const ride = el => {
+      move(el);
+      if(box.some((y, i) => Math.abs(y - text[i]) > .1)) move(col, text.map((y, i) => y - box[i])); // a short chat goes less
+    };
+    const lifting = this.lifting = {moves, move};
     move(composer);
-    move(viewport);
     if(filters) move(filters, row);
-    if(box.some((y, i) => Math.abs(y - text[i]) > .1)) move(col, text.map((y, i) => y - box[i])); // a short chat goes less
-    this.lifting = {moves, move};
+    if(margins) return ride(viewport);
+    app.classList.add("lowering");
+    for(const jump of [this.down, this.up]) move(jump);
+    this.hung = {top: log.scrollTop};
+    col.style.marginBottom = "100dvh"; // room to hang in
+    log.scrollTop = this.readTop = log.scrollTop - text[0];
+    lifting.ride = () => { this.drop(); ride(log); }; // a docked panel on its way does not leave the text in place
+    if(this.slide) lifting.ride();
   }
 
   // showActions shows the copy button and the time of `msg`, or hides those in sight. While the chat goes along with
@@ -788,6 +850,7 @@ class Chat {
       if(!this.readTouching || e.type === "touchend" && e.touches.length) return;
       this.readTouching = false;
       this.scheduleReadProgress();
+      this.lifting?.descend?.();
     };
     log.addEventListener("touchstart", e => {
       this.resetReadScroll();
@@ -1048,7 +1111,7 @@ class Chat {
   }
 
   // toggleToBottom shows the down-arrow affordance only when the user has scrolled up.
-  toggleToBottom(){ const b = this.down; if(b) b.classList.toggle("hidden", !loaded[this.active] || this.atBottom()); }
+  toggleToBottom(){ const b = this.down; if(b && !this.hung) b.classList.toggle("hidden", !loaded[this.active] || this.atBottom()); }
 }
 
 function loadTranscript(klaxId){
@@ -1614,7 +1677,7 @@ function initKeyboard(app){
     try { localStorage.setItem("klax_keyboard", JSON.stringify(heights)); } catch(e){}
   };
   const covered = () => document.activeElement === input && !zoomed() ? body.clientHeight - view.height : 0;
-  const fit = (start, calm) => {
+  const fit = (start, lead) => {
     let keys = covered();
     if(keys > 1){ know(keys); expect(false); }
     else if(coming) keys = heights[body.clientWidth];
@@ -1622,7 +1685,7 @@ function initKeyboard(app){
     const next = keys > 1 ? `${shift}px max(0px, ${keys - shift}px - env(safe-area-inset-bottom, 0px))` : "";
     if(next === margins) return;
     margins = next;
-    chat.lift(app, margins, start, calm);
+    chat.lift(app, margins, start, lead);
   };
   const expect = on => {
     clearTimeout(coming);
@@ -1636,11 +1699,11 @@ function initKeyboard(app){
     if(!zoomed() && !input.readOnly) input.focus({preventScroll:true});
   });
   // The keyboard of iOS sets off so many ms after the event, or before it when the news comes from the system: its own ✓
-  // or a new size. When it leaves, the page lets it go first and follows from its place, without a jump. After a tap on
-  // the page the eyes are on the chat, and there it goes down calmly: at the speed of the keyboard the text would jerk.
+  // or a new size. When it leaves, the page lets it go first and follows from its place, without a jump: after a tap on
+  // the page it sets off 49 ms later than by ✓.
   input.addEventListener("focus", e => { expect(!input.readOnly && !zoomed()); fit(e.timeStamp + 12); });
-  input.addEventListener("blur", e => { expect(false); fit(undefined, e.timeStamp - touched < 400); });
-  document.addEventListener("pointerup", e => { touched = e.timeStamp; }, true);
+  input.addEventListener("blur", e => { expect(false); fit(undefined, e.timeStamp - touched < 400 ? 49 : 0); });
+  for(const type of ["pointerdown", "pointerup"]) document.addEventListener(type, e => { touched = e.timeStamp; }, true);
   for(const type of ["resize", "scroll"]) view.addEventListener(type, e => fit(e.timeStamp - 35));
 }
 

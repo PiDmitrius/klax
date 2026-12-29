@@ -15,7 +15,7 @@ function harness(){
   log.getBoundingClientRect = () => ({ top: 0, bottom: log.clientHeight });
   const col = { offsetHeight: 2000, classList: { add(){}, toggle(){} }, querySelector: () => ({}), querySelectorAll: () => [], replaceChildren: () => calls.push("clear") };
   const logEvents = {}, documentEvents = {};
-  log.addEventListener = (name, fn) => { logEvents[name] = fn; };
+  log.addEventListener = (name, fn) => { const was = logEvents[name]; logEvents[name] = e => { was?.(e); fn(e); }; };
   const arm = (fn, delay) => { const id = ++nextTimer; timers.set(id, { fn, at: now + delay }); return id; };
   const context = vm.createContext({
     performance: { now: () => now }, window: {innerHeight: 600}, TurnModel, calls, pos, decodePos, answerBlock, readPositions, textOf, isReadOnly: () => false, apiError, syncInterval, fadeOutDivider: () => false,
@@ -697,7 +697,7 @@ test("while the composer has the focus, the app takes the part of the page above
     const stored = {};
     globalThis.localStorage = {getItem: key => stored[key] ?? null, setItem(key, value){ stored[key] = value; }};
     let last = [];
-    chat.lift = (app, margins, start, calm) => { last = [margins, start === undefined ? "the next frame" : start - performance.now(), ...calm ? ["calm"] : []]; };
+    chat.lift = (app, margins, start, lead) => { last = [margins, start === undefined ? "the next frame" : start - performance.now(), ...lead ? [lead] : []]; };
     globalThis.fire = (event, view = {}, focused = true) => {
       Object.assign(window.visualViewport, view);
       document.activeElement = focused ? input : null;
@@ -727,8 +727,14 @@ test("while the composer has the focus, the app takes the part of the page above
     ["view resize", {height:482}, true, []],
     ["view resize", {height:444}, true, [room(0, 408), late]],     // a taller one after all
     ["page pointerup", {}, true, []],
-    ["input blur", {}, false, ["", "the next frame", "calm"]],     // a tap on the page is about to close it
+    ["input blur", {}, false, ["", "the next frame", 49]],         // a tap on the page is about to close it
     ["view resize", {height:400}, false, []],                      // it serves another field
+  ]);
+  h.tick(1000);
+  play([
+    ["input focus", {height:444}, true, [room(0, 408), 12]],
+    ["page pointerdown", {}, true, []],
+    ["input blur", {}, false, ["", "the next frame", 49]],         // the message is being sent before the finger leaves
   ]);
   assert.deepEqual(h.run("JSON.parse(localStorage.getItem('klax_keyboard'))[393]"), 408);
   h.run("document.body.clientWidth = 852");
@@ -753,71 +759,149 @@ function lifting(from, content = 2000){
     globalThis.Range = class {};
     chat.col.children = [];
     chat.col.offsetHeight = ${content};
-    let scrolled = ${from}; // a browser keeps it within the range
+    let scrolled = ${from}, room = 0, aim; // of a smooth scroll, which a write ends
     Object.defineProperty(chat.log, "scrollTop", {
       get: () => scrolled,
-      set(y){ scrolled = Math.max(0, Math.min(y, chat.col.offsetHeight - chat.log.clientHeight)); },
+      set(y){ aim = undefined; scrolled = Math.max(0, Math.min(y, chat.col.offsetHeight + room - chat.log.clientHeight)); }, // a browser keeps it within the range
     });
-    chat.editor.input = {clientHeight:46, scrollTop:0};
+    chat.log.scrollTo = ({top}) => { aim = top; };
+    chat.col.style = {set marginBottom(value){ room = value ? 800 : 0; chat.log.scrollTop = scrolled; }};
     const last = value => Number(/-?[\\d.]+/.exec(value)), box = root.getBoundingClientRect, ways = new Set();
-    const animate = el => ({transform}, {duration}) => {
-      const [from, to] = transform.map(last), way = {el, from, to, duration, startTime:null,
+    const animate = el => (frames, {duration}) => {
+      const steps = frames.map(({transform, offset}) => [Math.round(offset * duration), last(transform)]), way = {el, from:steps[0][1], to:steps.at(-1)[1], steps, startTime:null,
         play(){ ways.add(way); }, cancel(){ ways.delete(way); way.startTime = null; }, get playState(){ return ways.has(way) ? "running" : "idle"; }};
       way.play();
       return way;
     };
     const at = el => [...ways].filter(way => way.el === el).reduce((sum, way) => sum + way.to, 0);
     root.getBoundingClientRect = () => { const {top, bottom} = box(), y = at(root); return {top:top + y, bottom:bottom + y}; };
-    chat.composer.getBoundingClientRect = () => ({bottom:box().bottom + draft + at(chat.composer)});
-    chat.col.getBoundingClientRect = () => ({top:at(root) + at(chat.col) - chat.log.scrollTop});
-    for(const el of [root, chat.col, chat.composer]) el.animate = animate(el);
-    const app = {querySelector:() => null, style:{set marginBlock(value){
+    const composer = {offsetHeight:60, getBoundingClientRect:() => ({bottom:box().bottom + draft + at(composer)})};
+    chat.col.getBoundingClientRect = () => ({top:at(root) + at(chat.log) + at(chat.col) - scrolled});
+    chat.down = {classList:{toggle(name, on){ chat.down.hidden = on; }}};
+    chat.up = {classList:{toggle(){}, add(){}}};
+    const names = new Map([[root, "chat"], [chat.log, "log"], [chat.col, "text"], [composer, "composer"], [chat.down, "down"], [chat.up, "up"]]);
+    for(const el of names.keys()) el.animate = animate(el);
+    chat.editor.input = {clientHeight:46, scrollTop:0};
+    initCompose = () => chat.editor;
+    window.addEventListener = showNotice = () => {};
+    bindButtonActivation = (button, press) => { button.press = press; };
+    chat.status = {querySelector:() => ({addEventListener(){}})};
+    ResizeObserver = class { observe(){} disconnect(){} };
+    chat.mount(composer);
+    const app = {querySelector:() => null, classList:{add(){}, remove(){}}, style:{set marginBlock(value){
       chat.log.clientHeight = value ? 264 : 600;
       chat.log.scrollTop = scrolled;
     }}};
     chat.stick = chat.atBottom();
-    globalThis.lift = (on, calm) => { chat.lift(app, on ? "room" : "", calm ? undefined : 0, calm); return [...ways].map(({el, from, to}) => [el === root ? "chat" : el === chat.col ? "text" : "composer", from, to]); };
-    globalThis.land = () => { [...ways].find(way => way.onfinish).onfinish(); return [chat.log.scrollTop, chat.log.clientHeight, ways.size, chat.lifting]; };
+    chat.toggleToBottom();
+    globalThis.lift = (on, lead) => { chat.lift(app, on ? "room" : "", on ? 0 : undefined, lead); return [...ways].map(({el, from, to}) => [names.get(el), from, to]); };
+    globalThis.finish = () => { [...ways].find(way => way.onfinish).onfinish(); };
+    globalThis.state = () => [chat.log.scrollTop, chat.log.clientHeight, ways.size, chat.lifting];
   `);
   const plain = code => JSON.parse(JSON.stringify(h.run(code)));
-  return Object.assign(h, {lift: (on, calm = false) => plain(`lift(${on}, ${calm})`), land: () => plain("land()")});
+  // The browser scrolls to its aim, or a part of the way.
+  const glide = (part = 1) => {
+    h.run(`scrolled += ((aim ?? scrolled) - scrolled) * ${part}`);
+    h.logEvents.scroll();
+    if(part === 1) h.logEvents.scrollend();
+  };
+  const land = () => { h.run("finish()"); if(h.run("aim") !== undefined) glide(); return plain("state()"); };
+  return Object.assign(h, {lift: (on, lead) => plain(`lift(${on}, ${lead})`), glide, land,
+    touch: () => h.logEvents.touchstart({target:{addEventListener(){}}}),
+    release: () => h.documentEvents.touchend({type:"touchend", touches:[]}),
+    pull(y){ h.log.scrollTop += y; h.logEvents.scroll(); }});
 }
+const alone = [["composer", -336, 0], ["down", -336, 0], ["up", -336, 0]]; // the buttons keep to the composer
 
-test("the last line in sight goes along with the composer over the keyboard and comes back", () => {
+test("the last line in sight goes up along with the composer, and comes down once the keyboard has gone", () => {
   for(const [from, up] of [[900, 1236], [1300, 1636], [1390, 1726], [1400, 1736]]){ // the last one is the end
     const h = lifting(from);
     assert.deepEqual(h.lift(true), [["composer", 0, -336], ["chat", 0, -336]]);
     assert.deepEqual([h.log.scrollTop, h.log.clientHeight], [from, 600]); // on the way the chat has its full height
     assert.deepEqual(h.land(), [up, 264, 0, null]);
-    assert.deepEqual(h.lift(false), [["composer", -336, 0], ["chat", -336, 0]]);
-    assert.deepEqual(h.land(), [from, 600, 0, null]);
+    assert.deepEqual(h.lift(false), alone);
+    h.logEvents.scroll();
+    assert.deepEqual([h.log.scrollTop, h.log.clientHeight], [up, 600]); // the text hangs where it was
+    h.run("finish()");
+    assert.deepEqual([h.log.scrollTop, h.run("aim"), h.run("chat.stick")], [up, from, from === 1400]);
+    h.glide(.5);
+    assert.deepEqual([h.log.scrollTop, h.run("chat.stick"), h.run("chat.scrollTopFor[1]"), h.run("chat.down.hidden")], [from + 168, from === 1400, from, from === 1400]);
+    h.glide();
+    assert.deepEqual([JSON.parse(JSON.stringify(h.run("state()"))), h.run("room")], [[from, 600, 0, null], 0]);
   }
 });
 
 test("the end of the way counts once even if the browser reports it twice", () => {
   const h = lifting(900);
-  h.lift(true);
-  h.run("globalThis.finish = [...ways].find(way => way.onfinish).onfinish; finish(); finish()");
+  h.run("globalThis.twice = () => { const {onfinish} = [...ways].find(way => way.onfinish); onfinish(); onfinish(); }");
+  h.lift(true); h.run("twice()");
   assert.equal(h.log.scrollTop, 1236);
+  h.lift(false); h.run("twice()"); h.glide();
+  assert.deepEqual([h.log.scrollTop, h.run("chat.lifting")], [900, null]);
 });
 
-test("after a tap on the page the chat comes down calmly, and the tapped message changes once it is in place", () => {
-  const h = lifting(900), ways = () => JSON.parse(JSON.stringify(h.run("[...ways].map(way => [way.to, way.duration, way.startTime])")));
-  h.lift(true); h.land();
+test("after a tap on the page the composer waits for the keyboard, and the tapped message for the chat", () => {
+  const h = lifting(900), steps = () => JSON.parse(JSON.stringify(h.run("[...ways].map(way => way.steps)")));
+  h.lift(true);
+  assert.deepEqual(steps(), Array(2).fill([[0, 0], [300, -336]]));
+  h.land();
   h.run(`
     const has = new Set(), msg = {classList:{contains:name => has.has(name), add:name => has.add(name), remove:name => has.delete(name)}};
     chat.log.querySelectorAll = () => has.size ? [msg] : [];
     globalThis.tap = () => { chat.showActions(msg); return has.size; };
   `);
-  assert.deepEqual(h.lift(false, true), [["composer", -336, 0], ["chat", -336, 0]]);
-  assert.deepEqual(ways(), [[0, 450, null], [0, 450, null]]);
+  h.lift(false);
+  assert.deepEqual(steps(), Array(3).fill([[0, -336], [300, 0], [390, 0]])); // it is gone a little later
+  h.land(); h.lift(true); h.land(); h.lift(false, 49);
+  assert.deepEqual(steps(), Array(3).fill([[0, -336], [49, -336], [349, 0], [439, 0]]));
   assert.equal(h.run("tap()"), 0);
   h.run("for(const way of ways) way.startTime = 50; chat.lifting.move(chat.composer)");
-  assert.deepEqual([...h.run("[...ways].map(way => way.startTime)")], [50, 50, 50]); // the former draft of another session joins in
-  assert.deepEqual([...h.land(), h.run("has.size")], [900, 600, 0, null, 1]);
+  assert.deepEqual([...h.run("[...ways].map(way => way.startTime)")], Array(4).fill(50)); // the former draft of another session joins in
+  h.run("finish()");
+  assert.equal(h.run("has.size"), 0);
+  h.glide();
+  assert.deepEqual([h.log.scrollTop, h.run("has.size")], [900, 1]);
   assert.equal(h.run("tap()"), 0); // at rest it changes at once
-  h.lift(true); h.land(); h.lift(false, true); h.lift(true); // back to the composer at once
-  assert.deepEqual([ways(), h.land()[0], ways()], [[[-336, 300, 0], [-336, 300, 0]], 1236, []]);
+});
+
+test("a text that hangs or comes down gives way to the finger and to a cut", () => {
+  const start = from => { const h = lifting(from); h.lift(true); h.land(); h.lift(false); return h; };
+  // From the end of the chat or 500 px above it, the finger moves the text by so many px and lets it coast for so many
+  // more. It stays there, but not past the end.
+  for(const [from, way, coast, want] of [[900, 0, 0, 900], [900, -150, 0, 1086], [900, 100, 0, 1336], [900, 300, 0, 1400], [900, -100, -500, 636],
+                                         [1400, 0, 0, 1400], [1400, -150, 0, 1400], [1400, -150, -400, 1186], [1400, 60, 0, 1400]])
+    for(const early of [true, false]){ // before the keyboard has gone and after
+      const h = start(from), coasting = on => h.run(`chat.readScrolling = ${on}`);
+      if(!early) h.run("finish()");
+      h.touch();
+      if(!early) h.run("aim = undefined"); // stopped
+      if(way) h.pull(way);
+      if(early) h.run("finish()");
+      assert.equal(h.run("aim"), undefined);
+      if(coast) coasting(true);
+      h.release();
+      if(coast){ assert.equal(h.run("aim"), undefined); h.pull(coast); coasting(false); h.logEvents.scrollend(); }
+      if(h.run("chat.lifting")) h.glide();
+      assert.deepEqual([h.log.scrollTop, h.run("chat.lifting"), h.run("room")], [want, null, 0], [from, way, coast, early].join());
+    }
+  const touched = start(900); // the finger only rests, and what then goes out of sight below has not been passed by the reader
+  touched.run("finish()"); touched.touch(); touched.release();
+  touched.run("chat.readItems = new Map([[1, {el:{getBoundingClientRect:() => ({top:1700 - chat.log.scrollTop, bottom:1780 - chat.log.scrollTop})}}]]); chat.sampleRead()");
+  touched.glide();
+  assert.deepEqual([touched.log.scrollTop, touched.run("chat.readItems.get(1).done")], [900, undefined]);
+  // The scroll is cut short and no news of it comes, or the news of its end does not.
+  const cut = start(900);
+  cut.run("finish()"); cut.glide(.5);
+  cut.tick(999);
+  assert.equal(cut.log.scrollTop, 1068);
+  cut.tick(1);
+  assert.deepEqual([cut.log.scrollTop, cut.run("chat.lifting")], [900, null]);
+  // Not under the finger, even if a dialog or another session has taken the touch away from the reader.
+  const held = start(900);
+  held.run("finish()"); held.touch(); held.tick(5000);
+  assert.equal(held.log.scrollTop, 1236);
+  held.run("chat.resetReadScroll()"); held.release(); held.tick(1000);
+  assert.deepEqual([held.log.scrollTop, held.run("chat.lifting")], [900, null]);
 });
 
 test("a jump to the end counts as read while the keyboard is on its way", () => {
@@ -835,26 +919,32 @@ test("a jump to the end counts as read while the keyboard is on its way", () => 
 });
 
 test("a finger reads on while the keyboard is on its way", () => {
-  // 500 px lead to the end. What the keyboard has pushed out at the top does not count.
-  for(const [on, way, done] of [[true, 0, []], [true, 200, [2]], [true, 500, [1, 2, 3]], [false, 0, []], [false, 200, [1]], [false, 500, [1, 2, 3]]]){
-    const h = lifting(900), touch = () => h.logEvents.touchstart({target:{addEventListener(){}}}), off = () => h.documentEvents.touchend({type:"touchend", touches:[]});
+  // 500 px lead to the end, or 164 while the text hangs. What the keyboard has pushed out at the top does not count.
+  for(const [on, way, done, from = 900] of [[true, 0, []], [true, 200, [2]], [true, 500, [1, 2, 3]], [false, 0, []], [false, 100, []], [false, 200, [1, 2, 3]],
+                                            [false, 20, [1, 2, 3], 1200]]){ // here it hangs beyond the end already
+    const h = lifting(from);
     if(!on){ h.lift(true); h.land(); }
     h.lift(on);
     h.run(`
-      chat.toggleToBottom = () => {};
-      chat.initReadTouch(chat.log);
       const item = (top, bottom) => ({el:{getBoundingClientRect:() => { const y = at(root) - chat.log.scrollTop; return {top:top + y, bottom:bottom + y}; }}});
       chat.readItems = new Map([[1, item(1000, 1080)], [2, item(1300, 1380)], [3, item(1880, 1960)]]);
-      globalThis.pull = y => { chat.log.scrollTop += y; chat.stick = chat.atBottom(); chat.sampleRead(chat.gestureItems); };
       globalThis.read = () => [...chat.readItems].filter(([, item]) => item.done).map(([n]) => n);
     `);
-    touch(); h.run(`pull(${way / 2}); chat.sampleRead(); pull(${way / 2})`); off();
-    touch(); h.run("pull(-40)"); off(); // once more, and back
+    h.touch(); h.pull(way / 2); h.run("chat.sampleRead()"); h.pull(way / 2); h.release();
+    h.touch(); h.pull(-40); h.release(); // once more, and back
     h.tick(200);
     assert.deepEqual([...h.run("read()")], done);
     h.land();
     h.tick(200);
     assert.deepEqual([...h.run("read()")], done);
+  }
+  // On the way back from beyond the end nothing has been reached, however the browser divides it.
+  for(const moves of [[-200], [-20, -180]]){
+    const h = lifting(1200);
+    h.lift(true); h.land(); h.lift(false);
+    h.run("chat.readItems = new Map([[1, {el:{getBoundingClientRect:() => ({top:1000 - chat.log.scrollTop, bottom:1080 - chat.log.scrollTop})}}]])");
+    h.touch(); moves.forEach(h.pull); h.release();
+    assert.deepEqual([h.log.scrollTop, h.run("chat.readItems.get(1).done")], [1336, undefined]);
   }
 });
 
@@ -862,6 +952,7 @@ test("the end of the way leaves a smooth scroll alone", () => {
   const h = lifting(900);
   h.lift(true); h.land(); h.lift(false);
   h.run(`
+    chat.drop(); // the way to the unread line begins at the place of the text
     const {get, set} = Object.getOwnPropertyDescriptor(chat.log, "scrollTop");
     Object.defineProperty(chat.log, "scrollTop", {get, set(y){ calls.push(y); set(y); }});
     const {set:lay} = Object.getOwnPropertyDescriptor(app.style, "marginBlock");
@@ -876,51 +967,89 @@ test("the text goes less than the composer where it has no more to go", () => {
   const short = lifting(0, 400); // 200 px of the log are free
   assert.deepEqual(short.lift(true), [["composer", 0, -336], ["chat", 0, -336], ["text", 0, 200]]);
   assert.deepEqual(short.land(), [136, 264, 0, null]);
-  assert.deepEqual(short.lift(false), [["composer", -336, 0], ["chat", -336, 0], ["text", 200, 0]]);
+  assert.deepEqual([short.lift(false), short.log.scrollTop], [alone, 136]);
+  assert.deepEqual(short.land(), [0, 600, 0, null]);
   const first = lifting(900);
   first.lift(true); first.land();
   first.run("chat.log.scrollTop = 100; chat.stick = false"); // to the beginning of the chat, over the keyboard
-  assert.deepEqual(first.lift(false), [["composer", -336, 0], ["chat", -336, 0], ["text", 236, 0]]);
+  assert.deepEqual([first.lift(false), first.log.scrollTop], [alone, 100]);
   assert.deepEqual(first.land(), [0, 600, 0, null]);
 });
 
 test("whatever comes on the way of the keyboard, the chat stays where it is seen", () => {
+  const down = (from, content) => { const h = lifting(from, content); h.lift(true); h.land(); h.lift(false); return h; };
   const turned = lifting(900); // the keyboard turns back
   turned.lift(true);
-  assert.deepEqual(turned.lift(false), [["composer", -336, 0], ["chat", -336, 0]]);
+  assert.deepEqual([turned.lift(false), turned.log.scrollTop], [alone, 1236]);
   assert.deepEqual(turned.land(), [900, 600, 0, null]);
+  for(const part of [0, .25]){ // while the text hangs and while it comes down
+    const again = down(900);
+    if(part){ again.run("finish()"); again.glide(part); }
+    assert.deepEqual(again.lift(true), [["composer", 0, -336], ["chat", 0, -336], ["text", -336 * (1 - part), 0]]);
+    assert.deepEqual([again.run("room"), ...again.land()], [0, 1236, 264, 0, null]);
+  }
   const manual = lifting(900);
   manual.lift(true);
   manual.run("chat.log.scrollTop -= 50");
   assert.deepEqual(manual.land(), [1186, 264, 0, null]);
-  const sent = lifting(900);
-  sent.lift(true); sent.land(); sent.lift(false);
+  const sent = down(900);
   sent.run("chat.afterSend()");
+  assert.equal(sent.log.scrollTop, 1236); // no sooner than the keyboard has gone
   assert.deepEqual(sent.land(), [1400, 600, 0, null]);
   // Another session comes in at its own place, and at its end if that is where it was left.
   for(const [on, place, height, following] of [[true, 700, 264, false], [false, 700, 600, false], [false, 1400, 600, true]]){
-    const switched = lifting(900);
-    if(!on){ switched.lift(true); switched.land(); }
-    switched.lift(on);
-    switched.run(`chat.active = chat.shownSession = 2; chat.log.scrollTop = ${place}; chat.stick = false`);
+    const switched = on ? lifting(900) : down(900);
+    if(on) switched.lift(true);
+    switched.run(`chat.rememberScroll(1); chat.active = chat.shownSession = 2; chat.log.scrollTop = ${place}; chat.stick = false`);
+    assert.equal(switched.run("chat.scrollTopFor[1]"), 900);
     assert.deepEqual([...switched.land(), switched.run("chat.stick")], [place, height, 0, null, following]);
   }
   const answered = lifting(1400);
   answered.lift(true);
   answered.run("chat.col.offsetHeight += 100; chat.stickToBottom()");
   assert.deepEqual(answered.land(), [1836, 264, 0, null]);
+  // The buttons lead from the place of the text.
+  for(const name of ["down", "up"]){
+    const pressed = down(900);
+    pressed.run(`chat.unreadTarget = () => null; chat.${name}.press()`);
+    assert.deepEqual([pressed.log.scrollTop, pressed.run("room")], [900, 0], name);
+  }
+  // The room of the messages taken off the top goes, or an earlier page comes in above.
+  const trimmed = down(1000);
+  trimmed.run('chat.room = 800; chat.col.querySelector = () => ({style:{}}); chat.dropRoom()');
+  assert.equal(trimmed.log.scrollTop, 536);
+  assert.equal(trimmed.land()[0], 200);
+  const older = down(900);
+  older.run('chat.col.children = [{dataset:{renderKey:"turn:1"}, getBoundingClientRect:() => ({top:850 - chat.log.scrollTop, bottom:950 - chat.log.scrollTop})}]');
+  assert.deepEqual(JSON.parse(JSON.stringify(older.run("chat.viewAnchor()"))), {key:"turn:1", offset:-50});
+  const asked = down(1400);
+  asked.run(`
+    globalThis.saveSelection = restoreSelection = renderSession = () => {};
+    chat.col.querySelector = () => null;
+    chat.stick = false; chat.draw(1); chat.stick = true; // as loadOlder does, on request
+    chat.log.scrollTop = 0;
+  `);
+  asked.logEvents.scroll();
+  assert.deepEqual(asked.land(), [0, 600, 0, null]);
 });
 
-test("a panel that slides along with the keyboard keeps its line whatever the draft does", () => {
-  const h = lifting(900);
-  h.run(`
-    ResizeObserver = class { observe(){} disconnect(){} };
-    chat.whileSliding({finished:new Promise(() => {})}, chat.holdPlace("bottom"));
-  `);
-  h.lift(true);
-  h.run("draft = 40; chat.slide.step()"); // it takes two more lines
-  assert.equal(h.log.scrollTop, 860);
-  assert.equal(h.land()[0], 1196);
+test("a docked panel takes the text along with the composer", () => {
+  const plain = value => JSON.parse(JSON.stringify(value)), along = [...alone, ["log", -336, 0]];
+  const slides = `chat.whileSliding({finished:new Promise(() => {})}, chat.holdPlace("bottom"));`;
+  const pressed = lifting(900); // its button closes the keyboard and then moves the panel
+  pressed.lift(true); pressed.land(); pressed.lift(false);
+  pressed.run("saveSelection = restoreSelection = () => {}; chat.preserveReadingPosition(() => {})");
+  assert.deepEqual(plain(pressed.run("[...ways].map(({el, from, to}) => [names.get(el), from, to])")), along);
+  assert.deepEqual([pressed.log.scrollTop, pressed.run("room"), ...pressed.land()], [900, 0, 900, 600, 0, null]);
+  const moving = lifting(900);
+  moving.lift(true); moving.land(); moving.run(slides);
+  assert.deepEqual([moving.lift(false), moving.log.scrollTop], [along, 900]);
+  const line = lifting(900);
+  line.run(slides);
+  line.lift(true);
+  line.run("draft = 40; chat.slide.step()"); // the draft takes two more lines
+  assert.equal(line.log.scrollTop, 860);
+  assert.equal(line.land()[0], 1196);
 });
 
 test("two visible timelines advance independently without editor focus", () => {

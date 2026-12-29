@@ -78,6 +78,10 @@
   .layout-column:not(.layout-panel) > .layout-row,
   .layout-row:has(> .layout-row)::before { box-shadow: 0 5px 10px -6px var(--bar-shadow); }
   #composer { box-shadow: 0 -5px 10px -6px var(--bar-shadow); }
+  /* On its way down after the on-screen keyboard the field has the chat behind it, and covers it below itself as well,
+     without a seam. */
+  #app.lowering { overflow: clip; }
+  #app.lowering #composer::after { content: ""; position: absolute; inset: calc(100% - 1px) 0 auto; height: 100dvh; background: inherit; }
   #composer, [data-module="filters"] {
     --input-line: calc(1.4 * var(--touch-input-size, 1em));
     --input-pad: 11px;

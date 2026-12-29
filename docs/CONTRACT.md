@@ -228,8 +228,9 @@ expresses it, so an entry can be checked and can be proven stale.
 
 25. **The app leaves the on-screen keyboard its part of the page.** While the composer has the
     focus, `#app` takes what is left above it (`initKeyboard` in `app.js`). The header stays
-    where it is. The chat and the composer go along with the keyboard as pictures, and the page
-    takes its new layout once they are in place (`Chat.lift`): neither layout nor scrolling can
-    keep up with the keyboard evenly. After a tap on the page they come down slower than the
-    keyboard, as the eyes are on the text. The composer takes the focus without scrolling, or iOS
-    shifts the whole page.
+    where it is. The chat and the composer go up along with the keyboard as pictures, and the
+    page takes its new layout once they are in place (`Chat.lift`): neither layout nor scrolling
+    can keep up with the keyboard evenly. When the keyboard leaves, only the composer follows it.
+    The eyes are on the text, so that stays where it is until the keyboard has gone, and then the
+    browser scrolls it down. While a docked panel slides, the text goes along with the composer.
+    The composer takes the focus without scrolling, or iOS shifts the whole page.
