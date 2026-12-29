@@ -301,7 +301,8 @@ test("strip resize preserves manual browsing and centering yields to a drag", ()
     scrollTo(options) { scrolls.push(options); this.scrollLeft = options.left; },
   };
   const flags = new Map();
-  const wrap = { classList: { toggle: (name, on) => flags.set(name, on) } };
+  let scrolled;
+  const wrap = { scrollTop: 0, classList: { toggle: (name, on) => flags.set(name, on), remove: name => flags.set(name, false) }, addEventListener(name, fn) { scrolled = fn; } };
   const context = vm.createContext({
     document: {
       getElementById: id => id === "tabs" ? strip : id === "tabswrap" ? wrap : null,
@@ -328,6 +329,18 @@ test("strip resize preserves manual browsing and centering yields to a drag", ()
   vm.runInContext("nav.dragging = false; nav.centerActiveTab(true);", context);
   assert.equal(strip.scrollLeft, 410);
   assert.equal(scrolls.length, 1);
+  flags.clear();
+  vm.runInContext("nav.folders = {};", context); // the list in a sidebar has an edge at the top instead
+  for(const [top, cut] of [[1, false], [2, true], [0, false], [-30, false]]){ // iOS pulls it past the top
+    wrap.scrollTop = top;
+    scrolled();
+    assert.deepEqual([...flags], [["overflow-top", cut]]);
+  }
+  wrap.scrollTop = 60;
+  scrolled();
+  strip.replaceChildren = () => {};
+  vm.runInContext("nav.setFolders(null);", context); // another interface starts from the top
+  assert.equal(flags.get("overflow-top"), false);
 });
 
 test("badge width changes hold a visible active tab without reclaiming manual browsing", () => {
@@ -358,7 +371,7 @@ test("badge width changes hold a visible active tab without reclaiming manual br
     .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
   vm.runInContext(source + `
     let unread = {};
-    const nav = new TabStrip({querySelector: () => document.getElementById("tabs"), classList:{toggle(){}}}, {unread: id => unread[id] || 0});
+    const nav = new TabStrip({querySelector: () => document.getElementById("tabs"), classList:{toggle(){}}, addEventListener(){}}, {unread: id => unread[id] || 0});
     nav.sessions = ["a", "b", "c", "d", "e"].map(klax_id => ({ klax_id }));
     nav.renderTabs("e");
   `, context);

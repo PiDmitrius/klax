@@ -239,6 +239,7 @@ export class TabStrip {
       if(this.centerTarget !== null && Math.abs(tabs.scrollLeft - this.centerTarget) < 1) this.centerTarget = null;
       this.updateTabOverflow();
     }, { passive: true });
+    this.wrap.addEventListener("scroll", () => this.updateTabOverflow(), { passive: true });
     const releaseCenter = () => { this.centerTarget = null; };
     tabs.addEventListener("pointerdown", releaseCenter, { passive: true });
     tabs.addEventListener("keydown", releaseCenter);
@@ -271,6 +272,7 @@ export class TabStrip {
     this.renderedScope = null;
     this.centerTarget = null;
     this.strip.replaceChildren();
+    this.wrap.classList.remove("overflow-top"); // it is back at the top, and no event tells so
     if(!modules) return;
     this.filter = "";
     this.keepRead = "";
@@ -411,7 +413,7 @@ export class TabStrip {
     const panel = this.wrap.getBoundingClientRect();
     const visible = copies.some(el => {
       const r = el.getBoundingClientRect();
-      return r.top >= panel.top && r.bottom <= panel.bottom;
+      return r.top >= panel.top + 8 && r.bottom <= panel.bottom; // the line above the list covers its first 7 px
     });
     if(!visible) copies[0].scrollIntoView({block:"nearest", behavior});
   }
@@ -646,9 +648,9 @@ export class TabStrip {
   }
 
   updateTabOverflow(){
-    if(this.folders) return;
     const {strip, wrap} = this;
     if(!strip || !wrap) return;
+    if(this.folders){ wrap.classList.toggle("overflow-top", wrap.scrollTop > 1); return; }
     const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
     wrap.classList.toggle("overflow-left", strip.scrollLeft > 1);
     wrap.classList.toggle("overflow-right", strip.scrollLeft < max - 1);

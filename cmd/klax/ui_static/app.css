@@ -269,6 +269,10 @@
   /* The search is level with the name of the session that floats over the chat. */
   .layout-split .layout-panel .layout-row { border: 0; padding-right: calc(10px + env(safe-area-inset-right));
                                            padding-block: calc(env(safe-area-inset-top) + var(--bar-edge) + var(--bar-gap)) 4px; }
+  /* A line cuts off what has gone under the header. It is as far from the search as the one below from its buttons. */
+  .layout-panel .layout-row::after { content: ""; position: absolute; inset: 100% 0 auto; height: 6px; background: var(--panel);
+                                     border-bottom: 1px solid var(--border); pointer-events: none; opacity: 0; transition: opacity .25s; }
+  .layout-panel .layout-row:has(+ .overflow-top)::after { opacity: 1; }
   .layout-panel .layout-row > .plus { margin-right: 6px; } /* on the same axis as the section buttons */
   .layout-panel .scopebtn { max-width: 110px; }
   .layout-panel .scopemenu { width: 220px; }
@@ -281,7 +285,7 @@
   [data-module="search"] input:placeholder-shown ~ .cross { opacity: 0; visibility: hidden; }
   /* The scrollbar has a place of its own in the margin at the right, so the list keeps its width when it appears.
      Its usual 11 px are that margin and the border of the panel. */
-  .layout-panel #tabswrap { min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none;
+  .layout-panel #tabswrap { min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scroll-padding-top: 8px;
                             overscroll-behavior: contain; touch-action: pan-y pinch-zoom; scrollbar-gutter: stable; margin-right: -1px; }
   .layout-panel #tabswrap::before, .layout-panel #tabswrap::after { display: none; }
   .layout-panel #tabs { --rest: max(0px, 100% - var(--sidebar) + 11px); /* what the scrollbar leaves of the margin */
