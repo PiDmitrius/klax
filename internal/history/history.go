@@ -53,6 +53,7 @@ type Item struct {
 	Time      string     `json:"time,omitempty"` // RFC3339, empty when unknown
 	CtxUsed   int        `json:"ctx_used,omitempty"`
 	CtxWindow int        `json:"ctx_window,omitempty"`
+	ModelUsed string     `json:"-"`
 	Seq       int64      `json:"-"` // durable turn_seq, set on pending turns surfaced from the queue
 	// Pending drives the client's per-turn dots on reload: "" normal/done | "enq" still
 	// queued | "run" started-but-not-yet-flushed-to-transcript. Lets a full reload show a
@@ -323,7 +324,7 @@ func (p *claudeParser) add(rec rawRecord) {
 		// The `error` field carries a machine code; a refusal puts the
 		// sentence that names the cause, and the request id support asks
 		// for, in the message text beside it. Show that when it exists.
-		text, _, _ := claudeAssistant(raw)
+		text := claudeAssistant(raw).Text
 		if text == "" {
 			text = line.Error
 		}
@@ -349,9 +350,10 @@ func (p *claudeParser) add(rec rawRecord) {
 			p.append(Item{Role: "user", Text: text, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: claudeUserDigest(line.Raw)})
 		}
 	case "assistant":
-		text, tools, ctxUsed := claudeAssistant(line.Raw)
-		if text != "" || len(tools) > 0 {
-			p.append(Item{Role: "assistant", Text: text, Tools: tools, Time: ts, CtxUsed: ctxUsed})
+		it := claudeAssistant(line.Raw)
+		if it.Text != "" || len(it.Tools) > 0 {
+			it.Time = ts
+			p.append(it)
 		}
 	}
 }
@@ -477,9 +479,10 @@ func claudeInternalCompactNoise(text string) bool {
 	return false
 }
 
-func claudeAssistant(raw json.RawMessage) (string, []ToolCall, int) {
+func claudeAssistant(raw json.RawMessage) Item {
 	var w struct {
 		Message struct {
+			Model   string `json:"model"`
 			Content []struct {
 				Type  string          `json:"type"`
 				Text  string          `json:"text"`
@@ -494,7 +497,7 @@ func claudeAssistant(raw json.RawMessage) (string, []ToolCall, int) {
 		} `json:"message"`
 	}
 	if json.Unmarshal(raw, &w) != nil {
-		return "", nil, 0
+		return Item{}
 	}
 	var sb strings.Builder
 	var tools []ToolCall
@@ -510,7 +513,7 @@ func claudeAssistant(raw json.RawMessage) (string, []ToolCall, int) {
 	if w.Message.Usage != nil {
 		ctxUsed = w.Message.Usage.InputTokens + w.Message.Usage.CacheReadTokens + w.Message.Usage.CacheCreationTokens
 	}
-	return strings.TrimSpace(sb.String()), tools, ctxUsed
+	return Item{Role: "assistant", Text: strings.TrimSpace(sb.String()), Tools: tools, CtxUsed: ctxUsed, ModelUsed: w.Message.Model}
 }
 
 // ---- Codex rollout ----
@@ -520,6 +523,8 @@ type codexParser struct {
 	shared           int // items[:shared] are published and amended only on a private copy
 	backend, session string
 	lastAssistant    int
+	model            string
+	modelPending     bool // turn_context can precede the user message
 	lastWasCompacted bool
 	store            codexStore // the exec kernel's stored values
 	// A command or patch run by an exec wrapper writes a completion item. Rows already shown
@@ -569,6 +574,8 @@ func (c *codexParser) append(it Item) {
 }
 
 func (c *codexParser) appendAssistant(it Item) {
+	it.ModelUsed = c.model
+	c.modelPending = false
 	c.append(it)
 	c.lastAssistant = len(c.items) - 1
 	c.lastWasCompacted = false
@@ -582,6 +589,10 @@ func (c *codexParser) appendUser(message, ts string, rec rawRecord) {
 	c.endTurn()
 	c.turnOver = false
 	if t, marker := StripTurnMarker(message); t != "" {
+		if !c.modelPending {
+			c.model = ""
+		}
+		c.modelPending = false
 		c.append(Item{Role: "user", Text: t, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: promptcanon.Digest(message)})
 		c.lastAssistant = -1
 	}
@@ -670,11 +681,12 @@ func (c *codexParser) add(rec rawRecord) {
 	if json.Unmarshal(raw, &entry) != nil {
 		return
 	}
-	if entry.Type != "event_msg" && entry.Type != "response_item" && entry.Type != "compacted" && !strings.HasPrefix(entry.Type, "item.") {
+	if entry.Type != "event_msg" && entry.Type != "turn_context" && entry.Type != "response_item" && entry.Type != "compacted" && !strings.HasPrefix(entry.Type, "item.") {
 		return
 	}
 	var p struct {
 		Type      string          `json:"type"`
+		Model     string          `json:"model"`
 		Message   string          `json:"message"`
 		Name      string          `json:"name"`
 		CallID    string          `json:"call_id"`
@@ -692,10 +704,16 @@ func (c *codexParser) add(rec rawRecord) {
 		} `json:"info"`
 	}
 	_ = json.Unmarshal(entry.Payload, &p)
-	ts := normalizeTime(entry.Timestamp)
+	ts := entry.Timestamp
 	switch {
+	case entry.Type == "turn_context":
+		c.model, c.modelPending = p.Model, true
+	case entry.Type == "event_msg" && p.Type == "task_started":
+		c.endTurn() // one cut off has no terminal record
+		c.model, c.modelPending, c.lastAssistant = "", false, -1
 	case entry.Type == "event_msg" && (p.Type == "task_complete" || p.Type == "turn_aborted"):
 		c.endTurn()
+		c.model, c.modelPending = "", false
 		c.turnOver = true
 		if message := runner.ParseCodexTerminalError(raw); message != "" {
 			c.append(Item{Role: "system", Kind: "error", Text: message, Time: ts})
@@ -796,7 +814,7 @@ func codexCompactedLead(raw []byte) (ts string, ok bool) {
 	if m == nil {
 		return "", false
 	}
-	return normalizeTime(string(m[1])), true
+	return string(m[1]), true
 }
 
 // codexOutputRe reads a custom tool's output, whole or in parts, up to its first text or media.
@@ -827,7 +845,7 @@ func codexCommandLead(raw []byte) (cmd, ts string, ok bool) {
 	if json.NewDecoder(bytes.NewReader(raw[i+len(`"command":`):])).Decode(&it.Command) != nil {
 		return "", "", false
 	}
-	return it.commandText(), normalizeTime(string(m[1])), true
+	return it.commandText(), string(m[1]), true
 }
 
 // codexEventItem is a completed item: a message, whose content parts all carry the text
@@ -1164,17 +1182,5 @@ func timeOrEmpty(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.Format(time.RFC3339)
-}
-
-// normalizeTime reformats a Codex rollout ISO timestamp to RFC3339 (matching the
-// Claude branch), passing it through unchanged if it does not parse.
-func normalizeTime(s string) string {
-	if s == "" {
-		return ""
-	}
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t.Format(time.RFC3339)
-	}
-	return s
+	return t.Format(time.RFC3339Nano)
 }

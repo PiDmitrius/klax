@@ -5,19 +5,47 @@ import vm from "node:vm";
 import { playShift, renderModel, pos, decodePos } from "./render.js";
 
 test("shift animates the visible tail of a tall bubble and skips fully distant bubbles", () => {
-  for(const [top, bottom, expected] of [[100, 400, 180], [-3000, 400, 180], [-3000, -2000, 0], [2000, 2300, 0]]){
-    const transforms = [];
+  for(const [top, bottom, moves] of [[100, 400, true], [-3000, 400, true], [-3000, -2000, false], [2000, 2300, false]]){
+    const played = [];
     const el = {
       dataset: { renderKey: "tool" },
       classList: { contains: () => false },
-      style: { set transform(value) { if(value) transforms.push(value); } },
+      querySelectorAll: () => [],
       getBoundingClientRect: () => ({ top, bottom }),
-      addEventListener() {},
+      animate: frames => { played.push(frames); },
     };
-    const snap = { units: new Map([["tool", top + 30]]), keys: new Set(["tool"]), hadAny: true };
-    assert.equal(playShift({ children: [el], offsetHeight: 4000 }, snap), expected);
-    assert.deepEqual(transforms, expected ? ["translateY(30px)"] : []);
+    const snap = { units: new Map([["tool", top + 30]]), keys: new Set(["tool"]), looks: new Map(), lines: new Set(), hadAny: true };
+    playShift({ children: [el], getAnimations: () => [] }, snap);
+    assert.deepEqual(played, moves ? [{ top: ["30px", "0px"] }] : []); // no transform: that would lift it to a layer of its own
   }
+});
+
+test("a unit that left or whose text changed fades out, a new line of a bubble appears", () => {
+  const box = { left: 10, top: 100, bottom: 140, width: 80, height: 40 };
+  const node = (dataset = {}, lines = [], textContent = "") => ({
+    dataset, lines, textContent, played: [], left: [], entering: false,
+    classList: { contains: name => name === "turn" && !!dataset.renderKey, add(name) { node.last = name; } },
+    style: {}, setAttribute() {}, addEventListener(type) { this.entering = type === "animationend" && node.last === "enter"; },
+    querySelector: () => null,
+    querySelectorAll() { return this.lines; },
+    getBoundingClientRect: () => box, getAnimations: () => [],
+    append(look) { this.left.push(look); },
+    animate(frames) { this.played.push(frames); return {}; },
+  });
+  const seen = node({ pos: "5" }), added = node({ pos: "6" });
+  const bubble = node({ flip: "g:5" }, [seen, added]);
+  const context = node({ flip: "g:ctx:1" }, [], "12% · 30k"), user = node({ flip: "u" }, [], "Привет");
+  const turn = Object.assign(node({ renderKey: "turn:1" }), { children: [user, bubble, context] });
+  const col = Object.assign(node(), { children: [turn], offsetHeight: 400 });
+  const [dots, oldContext, sameUser] = [node(), node(), node()];
+  playShift(col, {
+    units: new Map(["u", "g:5", "dots", "g:ctx:1"].map(k => ["turn:1|" + k, 100])), keys: new Set(["turn:1"]), hadAny: true,
+    looks: new Map([["dots", dots, ""], ["g:ctx:1", oldContext, "11% · 28k"], ["u", sameUser, "Привет"]].map(([k, look, text]) => ["turn:1|" + k, { look, box, text }])),
+    lines: new Set(["5"]),
+  });
+  assert.deepEqual([col.left, context.left, user.left], [[dots], [oldContext], []]);
+  assert.deepEqual([dots, oldContext, sameUser].map(n => n.played), [[{ "--fade": 0 }], [{ "--fade": 0 }], []]);
+  assert.deepEqual([seen.entering, added.entering], [false, true]);
 });
 
 class Element {
@@ -33,6 +61,7 @@ class Element {
       this.className = [...names].join(" ");
     },
   };
+  setAttribute(name, value) { this[name] = value; }
   set innerHTML(value) { this.html = value; this.writes++; }
   get firstChild() { return this.children[0] || null; }
   get nextSibling() { return this.parent.children[this.parent.children.indexOf(this) + 1] || null; }
@@ -74,7 +103,24 @@ test("unknown outcome shows its note without a stop button", () => {
   assert.equal(h.col.children[0].children.length, 1);
 });
 
-test("divider collapse and join preserve unchanged tool contents and skip text formatting", () => {
+test("one unread batch keeps the same divider as its answer grows", () => {
+  const h = harness();
+  const turn = {turn_seq: 1, role: "user", read: true, state: "run", blocks: [{role:"assistant", text:"first"}]};
+  h.render(h.col, [turn], h.pos(1,-1));
+  const line = h.col.children[0].children[1];
+  assert.equal(line.className, "readline");
+  assert.equal(line.role, "separator");
+  assert.equal(line["aria-label"], "Непрочитанные сообщения");
+  turn.blocks.push({role:"assistant", text:"next"});
+  h.render(h.col, [turn], h.pos(1,-1));
+  assert.equal(h.col.children[0].children[1], line);
+  h.render(h.col, [turn], h.pos(1,0));
+  const next = h.col.children[0].children[2];
+  assert.equal(next.className, "readline");
+  assert.notEqual(next.dataset.flip, line.dataset.flip);
+});
+
+test("a bubble split by the divider is whole again in the render that removes it", () => {
   const h = harness();
   const blocks = Array.from({ length: 301 }, (_, i) => ({ id: String(i), role: "tool", text: "tool " + i }));
   const turn = { turn_seq: 1, role: "user", text: "request", state: "done", blocks };
@@ -82,51 +128,32 @@ test("divider collapse and join preserve unchanged tool contents and skip text f
   const container = h.col.children[0];
   const [user, tools, divider, tail] = container.children;
   assert.equal(divider.className, "readline");
-  const counts = { ...h.calls };
-  const held = new Map([[1, new Set([h.pos(1, 300)])]]);
-
-  h.render(h.col, [turn], h.pos(1, 300), null, held);
-  assert.deepEqual(container.children, [user, tools, tail]);
-  h.render(h.col, [turn], h.pos(1, 300), null, held, true);
-  assert.deepEqual(container.children, [user, tools, tail]);
-  assert.equal(tools.classList.contains("join-next"), true);
-  assert.equal(tail.classList.contains("join-prev"), true);
-  assert.equal(tools.writes, 1);
-  assert.equal(tail.writes, 1);
-  assert.deepEqual(h.calls, counts);
+  assert.equal(tail._raw, "tool 300");
 
   h.render(h.col, [turn], h.pos(1, 300));
   assert.deepEqual(container.children, [user, tools]);
-  assert.equal(tools.classList.contains("join-next"), false);
   assert.equal(tools.writes, 2);
   assert.equal(tools._raw, blocks.map(b => b.text).join("\n"));
-  assert.equal(tools.dataset.pos, String(h.pos(1, 300)));
+  assert.equal(tools.dataset.pos, undefined);
+  assert.deepEqual([...tools.html.matchAll(/data-pos="(\d+)"/g)].map(m => Number(m[1])), blocks.map((_, i) => h.pos(1, i)));
   assert.equal(user.writes, 1);
   assert.equal(h.calls.markdown, 1);
 });
 
-test("content updates patch retained bubbles and join flags clear without rewriting content", () => {
+test("a content update patches only its own bubble", () => {
   const h = harness();
   const turn = { turn_seq: 1, role: "user", text: "request", state: "done", blocks: [
     { id: "a", role: "assistant", text: "one" },
     { id: "b", role: "assistant", text: "two" },
   ] };
-  const held = new Map([[1, new Set([h.pos(1, 1)])]]);
-  h.render(h.col, [turn], h.pos(1, 1), null, held, true);
-  const [user, first, second] = h.col.children[0].children;
+  h.render(h.col, [turn], h.pos(1, 0));
+  const [user, first, divider, second] = h.col.children[0].children;
   turn.blocks[1].text = "updated";
-  h.render(h.col, [turn], h.pos(1, 1), null, held, true);
-  assert.deepEqual(h.col.children[0].children, [user, first, second]);
+  h.render(h.col, [turn], h.pos(1, 0));
+  assert.deepEqual(h.col.children[0].children, [user, first, divider, second]);
   assert.equal(second._raw, "updated");
   assert.equal(second.writes, 2);
-  assert.equal(second.classList.contains("join-prev"), true);
   assert.equal(first.writes, 1);
-  const counts = { ...h.calls };
-  h.render(h.col, [turn], h.pos(1, 1), null, held);
-  assert.equal(first.classList.contains("join-next"), false);
-  assert.equal(second.classList.contains("join-prev"), false);
-  assert.equal(second.writes, 2);
-  assert.deepEqual(h.calls, counts);
 });
 
 test("queued ✕ stops only its own turn and re-enables after a failed cancel", async () => {
@@ -167,6 +194,15 @@ test("a cancelled note neither drives read-advance nor opens the unread divider"
   assert.equal(h.col.children.flatMap(t => t.children).some(c => c.className === "readline"), false);
 });
 
+test("a message from elsewhere opens the unread divider once its turn begins, not in the queue", () => {
+  const running = {turn_seq:1, role:"user", read:true, state:"run", blocks:[{role:"assistant", text:"one"}]};
+  const opens = head => renderModel([running, {turn_seq:2, role:"user", text:"notice", ...head}], 1e6).at(-1).dividerBefore;
+  assert.equal(opens({state:"enq"}), false);
+  assert.equal(opens({state:"err", blocks:[{role:"system", kind:"cancelled", text:"Отменено"}]}), false);
+  assert.equal(opens({state:"run"}), true);
+  assert.equal(opens({state:"run", read:true}), false);
+});
+
 test("a running turn measures its tokens against the last window a turn ran with", () => {
   const items = renderModel([
     { turn_seq: 1, role: "user", state: "done", ctx_used: 100000, ctx_window: 1000000, blocks: [{ id: "a", role: "assistant" }] },
@@ -174,12 +210,41 @@ test("a running turn measures its tokens against the last window a turn ran with
     { turn_seq: 3, role: "user", state: "run", ctx_used: 200000, blocks: [{ id: "c", role: "tool" }] },
   ], undefined);
   const lines = items.filter(i => i.kind === "turn").map(i => i.ctxLine);
-  assert.deepEqual(lines, ["📊 Контекст: 10% (100k/1000k)", "📊 Контекст: 150k", "📊 Контекст: 20% (200k/1000k)"]);
+  assert.deepEqual(lines, ["10% · 100k/1000k", "150k", "20% · 200k/1000k"]);
 });
 
 test("a running turn without a known window uses the tab's window", () => {
-  const items = renderModel([{ turn_seq: 1, role: "user", state: "run", ctx_used: 200000, blocks: [{ id: "c", role: "tool" }] }], undefined, null, false, 1000000);
-  assert.equal(items.find(i => i.kind === "turn").ctxLine, "📊 Контекст: 20% (200k/1000k)");
+  const items = renderModel([{ turn_seq: 1, role: "user", state: "run", ctx_used: 200000, blocks: [{ id: "c", role: "tool" }] }], undefined, 1000000);
+  assert.equal(items.find(i => i.kind === "turn").ctxLine, "20% · 200k/1000k");
+});
+
+test("the running context carries the last measured model until its own usage arrives", () => {
+  const h = harness();
+  const first = {turn_seq:1, role:"user", state:"done", ctx_used:28700, ctx_window:258400, model_used:"alpha"};
+  const next = {turn_seq:2, role:"user", state:"run"};
+  const line = i => h.col.children[i].children.at(-1);
+  h.render(h.col, [first, next]);
+  assert.equal(line(0)._raw, "11% · 28k/258k · alpha");
+  assert.equal(line(1)._raw, "11% · 28k/258k · alpha");
+  h.render(h.col, [first, {...next, model_used:"beta", ctx_used:28700}]);
+  assert.equal(line(1)._raw, "11% · 28k/258k · beta");
+  assert.equal(line(0)._raw, "11% · 28k/258k · alpha");
+  h.render(h.col, [first, {...next, state:"done", ctx_used:32000, model_used:"beta"}]);
+  assert.equal(line(1)._raw, "32k · beta");
+});
+
+test("a model hint stays with its token count and never fills in a settled turn", () => {
+  const first = {turn_seq:1, role:"user", state:"done", ctx_used:12000, model_used:"alpha"};
+  const next = {turn_seq:2, role:"user", state:"run"};
+  const lines = turns => renderModel(turns).map(t => t.ctxLine);
+  assert.deepEqual(lines([next]), [""]);
+  assert.deepEqual(lines([first, next]), ["12k · alpha", "12k · alpha"]);
+  assert.deepEqual(lines([first, {...next, ctx_used:15000}]), ["12k · alpha", "15k"]);
+  for(const state of ["done", "err", "enq"]){
+    assert.deepEqual(lines([first, {...next, state}]), ["12k · alpha", ""]);
+  }
+  const unknown = {...next, state:"done", ctx_used:15000};
+  assert.deepEqual(lines([first, unknown, {...next, turn_seq:3}]), ["12k · alpha", "15k", "15k"]);
 });
 
 test("user messages are unread unless the writer typed them in the web UI", () => {
@@ -189,11 +254,11 @@ test("user messages are unread unless the writer typed them in the web UI", () =
     { turn_seq: 2, role: "user", text: "injected", state: "done", blocks: [{ id: "b", role: "assistant", text: "b" }] },
   ];
   const kinds = node => node.children.map(c => c.className.split(" ")[0]);
-  h.render(h.col, turns, h.pos(1, 0), null, null, false, 0, false);
+  h.render(h.col, turns, h.pos(1, 0), null, 0, false);
   assert.equal(h.col.children[0].children[0].dataset.pos, undefined);
   assert.equal(h.col.children[1].children[1].dataset.pos, String(h.pos(2, -1)));
   assert.deepEqual(kinds(h.col.children[1]), ["readline", "msg", "msg"]);
-  h.render(h.col, turns, h.pos(0, 0), null, null, false, 0, true);
+  h.render(h.col, turns, h.pos(0, 0), null, 0, true);
   assert.equal(h.col.children[0].children[1].dataset.pos, String(h.pos(1, -1)));
   assert.deepEqual(kinds(h.col.children[0]), ["readline", "msg", "msg"]);
 });

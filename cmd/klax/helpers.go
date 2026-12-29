@@ -342,34 +342,11 @@ func (d *daemon) thinkText(sk string, sess *session.Session) string {
 	return sb.String()
 }
 
-func effectiveSandboxMode(def *session.ScopeDefaults, sess *session.Session) string {
-	if sess != nil && sess.Sandbox != "" {
-		return sess.Sandbox
-	}
-	if def != nil && def.Sandbox != "" {
-		return def.Sandbox
-	}
-	return "off"
-}
-
 func claudeTTYLabel(sess *session.Session) string {
 	if sess != nil && sess.TTY {
 		return "on"
 	}
 	return "off"
-}
-
-func (d *daemon) sandboxText(sk string, sess *session.Session) string {
-	current := effectiveSandboxMode(d.scopeDefaults(sk), sess)
-	var sb strings.Builder
-	if current == "on" {
-		sb.WriteString("<b>/sandbox_on ✅</b>\n")
-		sb.WriteString("/sandbox_off\n")
-	} else {
-		sb.WriteString("/sandbox_on\n")
-		sb.WriteString("<b>/sandbox_off ✅</b>\n")
-	}
-	return sb.String()
 }
 
 func (d *daemon) ttyText(sk string, sess *session.Session) string {
@@ -436,7 +413,6 @@ func (d *daemon) settingsText(chatID, sk string, sess *session.Session) string {
 		"⚙️ Движок:\n" + strings.TrimSuffix(d.backendText(sk, sess), "\n"),
 		"🤖 Модель:\n" + strings.TrimSuffix(d.modelText(sk, sess), "\n"),
 		"🧠 Мышление:\n" + strings.TrimSuffix(d.thinkText(sk, sess), "\n"),
-		"🔒 Sandbox:\n" + strings.TrimSuffix(d.sandboxText(sk, sess), "\n"),
 		"🖥 TTY:\n" + strings.TrimSuffix(d.ttyText(sk, sess), "\n"),
 	}
 	if groupText := d.groupModeText(chatID); groupText != "" {
@@ -517,7 +493,6 @@ func helpText() string {
 /model [name] — выбор модели
 /think — уровень мышления
 /tty — TTY (только claude)
-/prompt [текст] — системный промпт
 /groups — режим группы
 /verbose — промежуточный вывод группы
 /attachments — режим вложений в группе (off/on/any)
@@ -574,7 +549,6 @@ func (d *daemon) statusText(chatID string) string {
 	if think == "" {
 		think = "по умолчанию"
 	}
-	sandbox := effectiveSandboxMode(d.scopeDefaults(chatID), sess)
 	tty := claudeTTYLabel(sess)
 	verboseLine := ""
 	if isGroupChatID(chatID) {
@@ -598,8 +572,8 @@ func (d *daemon) statusText(chatID string) string {
 	statusBlankLine := strings.Repeat("\u2800", 16)
 
 	return fmt.Sprintf(
-		"<b>✅ klax</b> v%s%s\n%s\n📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🔒 Sandbox: <code>%s</code>\n🖥 TTY: <code>%s</code>\n%s%s%s%s\n💬 Сообщений: %d",
-		version, versionPad, statusBlankLine, html.EscapeString(sess.Name), sessionModeLabel(chatID), backend, model, think, sandbox, tty, verboseLine, statusLine, contextLine, rateLine, sess.Messages,
+		"<b>✅ klax</b> v%s%s\n%s\n📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n%s%s%s%s\n💬 Сообщений: %d",
+		version, versionPad, statusBlankLine, html.EscapeString(sess.Name), sessionModeLabel(chatID), backend, model, think, tty, verboseLine, statusLine, contextLine, rateLine, sess.Messages,
 	)
 }
 

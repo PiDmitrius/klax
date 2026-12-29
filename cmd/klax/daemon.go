@@ -248,7 +248,7 @@ func resolveSessionBackend(sess *session.Session, def *session.ScopeDefaults, gl
 }
 
 func (d *daemon) fallbackScopeDefaults() session.ScopeDefaults {
-	return session.ScopeDefaults{Backend: d.cfg.GetDefaultBackend(), Sandbox: "off"}
+	return session.ScopeDefaults{Backend: d.cfg.GetDefaultBackend()}
 }
 
 func (d *daemon) scopeDefaults(chatID string) *session.ScopeDefaults {
@@ -332,9 +332,9 @@ func (d *daemon) removeSessionStore(sk string, klaxID string) {
 }
 
 // isSessionBusy reports whether the session has work in flight or queued.
-// Settings that feed into RunOptions (backend, model, think, sandbox, cwd,
-// system prompt) are frozen while this returns true so messages already
-// committed to the session run with the configuration the user expected.
+// Settings that feed into RunOptions (backend, model, think, cwd,
+// tty) are frozen while this returns true so messages already committed to
+// the session run with the configuration the user expected.
 func (d *daemon) isSessionBusy(sk string, klaxID string) bool {
 	sr := d.lookupRunner(sk, klaxID)
 	if sr == nil {
@@ -1354,7 +1354,7 @@ func (d *daemon) isMAXAllowed(id int64) bool {
 // space — its own session list and own /groups on|off from the moment it's
 // first seen, but seeded from the parent: the SAME working directory (not a
 // new groups/<...> sibling) and the parent's current scope defaults (backend,
-// model, thinking, sandbox, tty — the exact set Store.New/Ensure already uses
+// model, thinking, tty — the exact set Store.New/Ensure already uses
 // to seed any brand-new session, just sourced from the parent chat here
 // instead of the built-in fallback). This happens once, right here, the
 // first time this thread's chatID is encountered; after that the two evolve
@@ -1373,7 +1373,7 @@ func (d *daemon) ymThreadChatID(parentChatID string, threadID int64) string {
 	firstSeen := (threadDefaults == nil || threadDefaults.GroupMode == nil) && d.store.Active(sk) == nil
 	if firstSeen && d.isGroupChat(parentChatID) {
 		// The parent's ScopeDefaults.CWD is the live truth (kept in sync by
-		// /cwd, same as Backend/Model/Think/Sandbox), not the groupChats
+		// /cwd, same as Backend/Model/Think), not the groupChats
 		// registry: that registry is only seeded once at /groups on time and
 		// never updated afterwards, so after a /cwd override it still holds
 		// the group's original auto-assigned directory. Using it here would

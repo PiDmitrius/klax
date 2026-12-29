@@ -1,23 +1,21 @@
-// app.js — bootstrap + wiring. Owns the model, the active-session render flow, and the live-channel
-// host (the `after` cursor, window/page loads, event routing); ties compose + tabs together.
-// The whole old state machine (runningTurn/doneTurns/queuedTurns/tmpTurn/renderedPending/readMark/
-// insertAnswer/breakMerge) is gone — a turn's truth is model turn.state.
-
+// One page-wide model and event stream. Every interface mounts one chat.
 import { TurnModel, ordLess, applyMerge } from "./model.js";
-import { renderSession, readPositions, beginShift, playShift, fadeOutDivider, DIVIDER_FADE_MS, parsePos, decodePos } from "./render.js";
-import { esc } from "./markdown.js";
+import { renderSession, readPositions, beginShift, playShift, fadeOutDivider, dividerPos, DIVIDER_FADE_MS, parsePos, decodePos, textOf, textAt } from "./render.js";
 import { changesLoop, cursorEpoch, cursorSeq, wakeChanges } from "./events.js";
 import { api, apiError, hasCoarsePointer, copyText, flashCopied, bindButtonActivation, setHome, syncInterval } from "./base.js";
 import { initAuth, isReadOnly } from "./auth.js";
-import { selectionInLog, saveSelection, restoreSelection } from "./scroll.js";
-import { initCompose, updateComposerAccess, saveDraft, loadDraft, dropDraft, recoverOutbox, outboxList } from "./compose.js";
-import { initTabs, reconcileSessions, renderTabs } from "./tabs.js";
+import { selectionInLog, saveSelection, restoreSelection, savePoint, findPoint, initShortScroll, onTouchEnd } from "./scroll.js";
+import { initCompose, dropDraft, recoverOutbox, outboxList } from "./compose.js";
+import { TabStrip, initSettings, openDraft, maybeRefreshSettings } from "./tabs.js";
 import { injectEmojiFont } from "./emoji.js";
 import { showNotice } from "./notices.js";
 import { initSystem, systemRestartNotice } from "./system.js";
-import { parseHash, setScope, currentScope, sameScope, inScope, filterScope, storageKey, writeHash, renderChip, closeChipMenu } from "./scope.js";
+import { initDialogs } from "./modal.js";
+import { parseHash, setScope, currentScope, sameScope, inScope, filterScope, storageKey, writeHash, initGroups } from "./scope.js";
 import { neighborIn } from "./selection.js";
+import { MOTION_MS, crossfade, dissolve, places, slide } from "./motion.js";
 import { initDebug } from "./debug.js";
+import { classic, mountLayout, viewPreference } from "./layout.js";
 
 const model = new TurnModel();
 const SERVER_EPOCH_KEY = "klax_server_epoch";
@@ -26,8 +24,6 @@ try { serverEpoch = sessionStorage.getItem(SERVER_EPOCH_KEY); } catch(_){}
 const loaded = {};        // klaxId -> transcript loaded?
 const transcriptLoads = {}; // klaxId -> shared initial-load promise
 const readThrough = {};   // klaxId -> encoded (turn,block) read watermark (pos()); undefined until seeded
-const unreadJump = {};    // klaxId -> one-shot scroll to the unread divider
-const readGraceUntil = {}, readGraceTimer = {};
 const readReportTimer = {}; // klaxId -> pending POST /api/read timer
 const readSaved = {}, readSending = {}; // klaxId -> confirmed / in-flight read position
 const readFailing = {};     // klaxId -> a retryable read report failure was already shown
@@ -36,8 +32,8 @@ const readFailing = {};     // klaxId -> a retryable read report failure was alr
 let liveDown = false;
 const liveWaiters = new Map(); // key -> retry
 function whenLive(key, retry){ liveWaiters.set(key, retry); }
-const READ_GRACE_MS = 1600;
-let active = "";
+const READ_DWELL_MS = 1600;
+const BADGE_DELAY_MS = READ_DWELL_MS + 800;
 // Live channel. `after` is the ring cursor every applied snapshot/changes response advances. While
 // a window or page of a session is in flight its events inside the requested range wait in
 // `buffered`; an applied load leaves a skip (its `at` and range) so events it already contains are
@@ -47,21 +43,10 @@ let tabs = new Map(), tabOrder = []; // the strip as published: tab wire objects
 const winReq = {}, loading = {}, buffered = {}, skips = {};
 const restoreAfterResync = new Set(); // sessions whose windows a resync still owes
 const refreshing = {}; // klaxId -> a window is being replaced in place; the old DOM stays until it is done
-let shownSession = ""; // the session the log DOM shows
 const affectedNow = new Set();
-let bottomJumpFrame = 0;
-let stick = true, readOnScroll = true;
-let readScrollTimer = 0, readTouching = false, readScrollReady = 0;
 const SCROLL_IDLE_MS = 160;
-let liveRenderRAF = 0, liveRenderSession = "";
-// Live DOM commits are serialized so streamed blocks never animate on top of each other.
-// While an entrance/FLIP is in flight the model keeps updating, but the DOM commit is
-// deferred and COALESCED: everything that arrived during the window then appears as ONE
-// block growing out of the dots, instead of a cascade of overlapping slide-ins. Only the
-// animation is throttled (COMMIT_MS, a hair over the 180ms entrance) — the data stays live.
-const COMMIT_MS = 200;
-const MERGE_JOIN_MS = 180;
-let liveBusy = false, liveDirty = false, liveGateTimer = 0;
+const BOTTOM_TOLERANCE = 2;
+const COMMIT_MS = 250;
 let sessionList = []; // last session strip — for hash-change validity + lookups
 let pendingOutboxRecovery = null;
 const moreFor = {}; // klaxId -> has-older-history flag (pagination)
@@ -73,61 +58,11 @@ const loadingOlder = {}; // klaxId -> a loadOlder() is in flight (guards the aut
 //   - everything at/below the line (all unread) is ALWAYS kept;
 //   - ≥ KEEP_ABOVE bubbles of read context are kept above the line (rounded up to a turn boundary);
 //   - older rows evict from the top once total bubbles exceed WIN_MAX (never the viewport-to-bottom range);
-//   - the line is guaranteed loaded (ensureLineLoaded pulls older pages if it sits above the first page);
+//   - the line is loaded with it (ensureLineLoaded pulls older pages if it sits above the first page);
 //   - older history auto-loads CAP turns at a time when the user scrolls to the top of what is loaded.
 const KEEP_ABOVE = 60, CAP = 20, WIN_MAX = 120;
-const scrollTopFor = {}; // klaxId -> last scrollTop, so tab switches do not snap by a pixel
-const watchedImages = new WeakSet();
-// Assigned when start() wires the observer. A tab switch changes composer height programmatically;
-// re-baselining prevents that swap from being mistaken for user-driven textarea/chip growth.
-let rebaselineComposerResize = () => {};
-
-function logcol(){ return document.getElementById("logcol"); }
-function getActive(){ return active; }
 
 function documentVisible(){ return typeof document === "undefined" || document.visibilityState !== "hidden"; }
-function clearReadGrace(klaxId){
-  if(!klaxId) return;
-  delete readGraceUntil[klaxId];
-  if(readGraceTimer[klaxId]){
-    clearTimeout(readGraceTimer[klaxId]);
-    delete readGraceTimer[klaxId];
-  }
-}
-function inReadGrace(klaxId){ return !!klaxId && (readGraceUntil[klaxId] || 0) > Date.now(); }
-function startReadGrace(klaxId){
-  if(!klaxId) return;
-  readGraceUntil[klaxId] = Date.now() + READ_GRACE_MS;
-  if(readGraceTimer[klaxId]) clearTimeout(readGraceTimer[klaxId]);
-  readGraceTimer[klaxId] = setTimeout(() => {
-    delete readGraceTimer[klaxId];
-    if(inReadGrace(klaxId)) return;
-    clearReadGrace(klaxId);
-    if(active === klaxId && documentVisible() && atBottom() && rawUnreadCount(klaxId) > 0){
-      scheduleReadProgress();
-    }
-  }, READ_GRACE_MS + 40);
-}
-function markRead(klaxId, force){
-  if(!klaxId || !loaded[klaxId]) return false;
-  if(!force && inReadGrace(klaxId)) return false;
-  const visualChange = rawUnreadCount(klaxId) > 0 || unreadJump[klaxId] !== undefined || readGraceUntil[klaxId] !== undefined;
-  const prev = readThrough[klaxId] || 0;
-  const next = Math.max(prev, modelMaxPos(klaxId));
-  readThrough[klaxId] = next;
-  delete unreadJump[klaxId];
-  clearReadGrace(klaxId);
-  readOnScroll = true;
-  if(next !== prev) reportRead(klaxId); // persist ONLY when the watermark actually advanced — no redundant /api/read
-  return visualChange;
-}
-// modelMaxPos is the LAST unread-bearing position currently in the model — "read up to now". A
-// later block (same turn next index, or a new turn) sorts after it, so a new arrival reads as unread.
-function modelMaxPos(klaxId){
-  let max = 0;
-  for(const t of model.turns(klaxId)) for(const p of readPositions(t, isReadOnly())) if(p > max) max = p;
-  return max;
-}
 // Tab-hide flushes pending progress with keepalive before freezing.
 // Confirmed positions and positions already in flight need no repeated report.
 function clearReadReport(klaxId){
@@ -169,268 +104,951 @@ function flushRead(klaxId){
       }
     });
 }
-function jumpToUnread(klaxId){ if(klaxId){ unreadJump[klaxId] = true; startReadGrace(klaxId); } }
-function focusComposer(){
-  const input = document.getElementById("input");
-  // On a phone, programmatic focus is not equivalent to an open keyboard: depending on whether the
-  // call still belongs to a user gesture, Safari may open it, keep a hidden focus, or scroll the
-  // textarea under it. Only a real tap focuses the mobile composer. Desktop keeps its keyboard-first
-  // workflow and explicit focus restoration.
-  if(!input || !documentVisible()) return;
-  if(hasCoarsePointer()){
-    if(document.activeElement === input) input.blur();
-  } else input.focus({ preventScroll: true });
-}
-function resetMobileComposerFocus(){ if(hasCoarsePointer()) focusComposer(); }
-// settledDistance measures how far the view is from the SETTLED bottom of the timeline.
-// #logcol.offsetHeight is layout geometry: unlike log.scrollHeight it is NOT inflated by
-// the transient FLIP transforms (a unit mid-slide extends the scrollable overflow), so
-// stick/pin decisions taken during a 180ms animation stay correct.
-function settledDistance(log){
-  const col = logcol();
-  // The composer is a normal-flow sibling, so log.clientHeight already ends exactly at its top.
-  const h = col ? col.offsetHeight : log.scrollHeight;
-  return h - log.scrollTop - log.clientHeight;
-}
-// atBottom is the TRUE "is the settled bottom in view" test, read live from geometry — unlike
-// the `stick` flag, which is force-cleared to pin the unread divider on entry and, for a
-// conversation that fully fits the viewport, is never recomputed (no scroll event can fire).
-// Gating read-advance and the jump button on `stick` then strands a fully-visible session as
-// permanently-unread with the button showing; geometry cannot latch that way.
-function atBottom(){ const log = document.getElementById("log"); return !log || settledDistance(log) <= 2; }
-function stickToBottom(){
-  const sc = document.getElementById("log");
-  const col = logcol();
-  // pin to the settled bottom, not the animation-inflated scrollHeight — pinning to the
-  // inflated max overshoots, then snaps back when the slide finishes.
-  if(sc) sc.scrollTop = Math.max(0, (col ? col.offsetHeight : sc.scrollHeight) - sc.clientHeight);
-  toggleToBottom();
-}
-function jumpToBottom(){
-  releaseBottomJump();
-  const log = document.getElementById("log");
-  if(!log) return;
-  const from = log.scrollTop;
-  stick = false;
-  markRead(active, true);
-  refreshStrip();
-  rerenderStructural(active, true);
-  const overflow = log.style.overflowY;
-  log.style.overflowY = "hidden";
-  void log.offsetHeight;
-  log.scrollTop = from;
-  log.style.overflowY = overflow;
-  const start = log.scrollTop;
-  let started;
-  const frame = now => {
-    if(started === undefined) started = now;
-    const progress = Math.min(1, (now - started) / 220);
-    const target = Math.max(0, log.scrollTop + settledDistance(log));
-    log.scrollTop = start + (target - start) * (1 - Math.pow(1 - progress, 3));
-    if(progress < 1){ bottomJumpFrame = requestAnimationFrame(frame); return; }
-    bottomJumpFrame = 0;
-    stick = true;
-    stickToBottom();
-    scheduleReadProgress();
-    if(liveDirty) scheduleLiveRerender(active);
-  };
-  bottomJumpFrame = requestAnimationFrame(frame);
-}
-function releaseBottomJump(){
-  if(!bottomJumpFrame) return;
-  cancelAnimationFrame(bottomJumpFrame);
-  bottomJumpFrame = 0;
-  stick = atBottom();
-  if(liveDirty) scheduleLiveRerender(active);
-}
-function rememberScroll(klaxId){
-  const log = document.getElementById("log");
-  if(klaxId && loaded[klaxId] && log) scrollTopFor[klaxId] = log.scrollTop;
-}
-function restoreScroll(klaxId){
-  const log = document.getElementById("log");
-  if(!klaxId || !log || scrollTopFor[klaxId] === undefined) return;
-  log.scrollTop = Math.min(scrollTopFor[klaxId], Math.max(0, log.scrollHeight - log.clientHeight));
-  stick = atBottom();
-  toggleToBottom();
-}
-function watchInlineImages(col){
-  col.querySelectorAll("img.att").forEach(img => {
-    if(watchedImages.has(img)) return;
-    watchedImages.add(img);
-    const settle = () => { if(stick) stickToBottom(); };
-    if(!img.complete){
-      img.addEventListener("load", settle, { once: true });
-      img.addEventListener("error", settle, { once: true });
-    }
+// Safari can reuse the previous edge colour until the fixed box changes size for a frame.
+let tintFrame = 0;
+function refreshSafariTint(){
+  const tint = document.getElementById("safari-tint");
+  if(!tint.getClientRects().length) return;
+  cancelAnimationFrame(tintFrame);
+  tint.classList.add("refresh");
+  tintFrame = requestAnimationFrame(() => {
+    tintFrame = requestAnimationFrame(() => {
+      tint.classList.remove("refresh");
+      tintFrame = 0;
+    });
   });
 }
-
 function applyTheme(t){
   document.documentElement.dataset.theme = t;
   try { localStorage.setItem("klax_theme2", t); } catch(e){}
-  // Safari uses theme-color for the browser/status-bar area outside the CSS viewport. Read the same
-  // canonical CSS value as #bar instead of maintaining a second set of theme colour literals here.
   const tc = document.getElementById("theme-color");
   if(tc) tc.content = getComputedStyle(document.documentElement).getPropertyValue("--panel").trim();
-  const b = document.getElementById("theme"); if(b) b.textContent = t === "dark" ? "☀️" : "🌙";
+  refreshSafariTint();
+  const b = modules.theme; if(b) b.textContent = t === "dark" ? "☀️" : "🌙";
 }
 
-function noMotion(){ return { motionMS: 0, mergeHeldSplits: false, holdSplits: null, stickAfter: false }; }
+// characterBox is where the character before a point in a text is drawn.
+function characterBox(node, end){
+  const range = new Range();
+  range.setStart(node, end - 1);
+  range.setEnd(node, end);
+  return range.getBoundingClientRect();
+}
 
-// rerender(klaxId, live): live=true marks event-driven updates — they run through the
-// FLIP snapshot (render.js beginShift/playShift) so new messages slide in and a vanished
-// unread divider collapses smoothly instead of jerking the screen. Structural renders
-// (tab switch, transcript load, pagination, foregrounding) stay instant — their scroll
-// repositioning must not be animated over.
-function rerender(klaxId, live, opts){
-  opts = opts || {};
-  if(klaxId !== active || !loaded[klaxId] || refreshing[klaxId]) return noMotion();
-  if(!live && liveBusy && klaxId === active && !opts.forceStructural){
-    liveDirty = true;
-    return noMotion();
+// Selection, geometry and animation belong to a single timeline. Session data and
+// the live channel are shared by the page.
+class Chat {
+  constructor(root, onSelect){
+    this.viewport = root; // Unobstructed area, even when the log scrolls behind the header.
+    this.log = root.querySelector("#log");
+    this.col = root.querySelector("#logcol");
+    this.status = root.querySelector("#transcriptstatus");
+    this.down = root.querySelector("#tobottom");
+    this.up = root.querySelector("#tounread");
+    this.onSelect = onSelect;
+    this.empty = root.querySelector("#scopeempty");
+    this.active = "";
+    this.shownSession = "";
+    this.covered = false;
+    this.bottomJumpFrame = 0;
+    this.slide = null;
+    this.lifting = null;
+    this.tapped = null;
+    this.stick = true;
+    this.gestureItems = null;
+    this.readScrollTimer = 0;
+    this.readTouching = false;
+    this.readScrolling = false;
+    this.readTop = 0;
+    this.readItems = new Map();
+    this.readTimer = 0;
+    this.badgeTimer = 0;
+    this.liveRenderRAF = 0;
+    this.liveRenderSession = "";
+    this.liveBusy = false;
+    this.liveDirty = false;
+    this.liveGateTimer = 0;
+    this.scrollTopFor = {};
+    this.room = 0;
+    this.watchedImages = new WeakSet();
+    this.unreadJump = {};
+    this.rebaselineComposerResize = () => {};
   }
-  if(!live){ // a structural render (tab switch, load, foreground) supersedes any queued live animation
-    if(liveRenderRAF){ cancelAnimationFrame(liveRenderRAF); liveRenderRAF = 0; liveRenderSession = ""; }
-    if(liveGateTimer){ clearTimeout(liveGateTimer); liveGateTimer = 0; }
-    liveBusy = false; liveDirty = false;
-  }
-  const col = logcol();
-  if(!col) return noMotion();
-  const log = document.getElementById("log");
-  const anchorLive = !!(live && log);
-  const beforeTop = anchorLive ? log.scrollTop : 0;
-  const beforeColH = anchorLive ? col.offsetHeight : 0;
-  const hadDivider = anchorLive && !!col.querySelector(".readline");
-  const snap = live ? beginShift(col) : null;
-  const holdSplits = opts.holdSplits || (!opts.noHoldSplits && hadDivider && rawUnreadCount(active) === 0 && snap && snap.holdSplits && snap.holdSplits.size ? snap.holdSplits : null);
-  const tab = sessionList.find(s => s.klax_id === active);
-  shownSession = active;
-  const selection = saveSelection(col);
-  renderSession(col, model.turns(active), readThrough[active], activeReadOnly() ? null : stopTurn, holdSplits, !!opts.joinHeldSplits, tab && tab.ctx_window, activeReadOnly());
-  restoreSelection(col, selection);
-  watchInlineImages(col);
-  if(moreFor[active]){ // older history exists → a "load earlier" button at the top
-    const m = document.createElement("button");
-    m.id = "more"; m.textContent = "↑ Загрузить раньше";
-    m.addEventListener("click", () => loadOlder(active, true)); // showTop: reveal the loaded rows
-    col.insertBefore(m, col.firstChild);
-  }
-  const dividerGone = hadDivider && !col.querySelector(".readline");
-  if(unreadJump[active] && rawUnreadCount(active) > 0){
-    const dv = col.querySelector(".readline");
-    if(dv){
-      readOnScroll = false;
-      dv.scrollIntoView({ block: "start" });
-      stick = false;
-      delete unreadJump[active];
-    }
-  } else if(dividerGone){
-    // At the bottom, playShift owns the visible sequence: line fades, blocks collapse, split bubbles
-    // join. Away from the bottom, preserve the reader's viewport instead:
-    // the divider may be off-screen, so moving visible content for it is a regression.
-    if(!stick || !snap) log.scrollTop = Math.max(0, beforeTop + (col.offsetHeight - beforeColH));
-  } else if(stick) stickToBottom();
-  toggleToBottom();
-  const motionMS = snap ? playShift(col, snap) : 0; // after scroll decisions: deltas = exact visual shifts
-  return {
-    motionMS,
-    mergeHeldSplits: !!(dividerGone && holdSplits),
-    holdSplits,
-    stickAfter: !!(dividerGone && stick && motionMS),
-  };
-}
 
-function rerenderStructural(klaxId, force){
-  return rerender(klaxId, false, { forceStructural: !!force });
-}
-
-// scheduleLiveRerender funnels every live content update through the serialization gate.
-// Gate OPEN → commit on the next frame (same-frame events still coalesce via the rAF). Gate
-// CLOSED (an entrance is playing) → just mark dirty; commitLive's timer flushes the
-// accumulated changes as ONE further animation the moment the gate reopens. The model was
-// already patched before we got here, so nothing waits on the DOM — only the animation does.
-function scheduleLiveRerender(klaxId){
-  if(klaxId !== active) return;
-  if(liveBusy || bottomJumpFrame){ liveDirty = true; return; } // an animation is in flight — accumulate, don't stack
-  liveRenderSession = klaxId;
-  if(liveRenderRAF) return;
-  liveRenderRAF = requestAnimationFrame(() => {
-    const c = liveRenderSession;
-    liveRenderRAF = 0;
-    liveRenderSession = "";
-    if(c === active) commitLive(c);
-  });
-}
-
-// commitLive paints one animated frame and closes the gate for COMMIT_MS. Whatever arrives
-// during that window sets liveDirty and is flushed as a single further animation when the
-// gate reopens — so a burst of streamed blocks queues into clean, non-overlapping grows.
-function commitLive(klaxId){
-  if(liveBusy || bottomJumpFrame){ liveDirty = true; return; } // an animation is in flight — accumulate; openGate flushes it as one further animation
-  liveBusy = true;
-  liveDirty = false;
-  if(liveGateTimer) clearTimeout(liveGateTimer);
-  const openGate = () => {
-    liveGateTimer = 0;
-    const dirty = liveDirty;
-    liveBusy = false;
-    flushReadProgress();
-    if(dirty && active) scheduleLiveRerender(active);
-  };
-  // Phase 2+: remove the (now-faded) unread line, collapse the gap, then merge any bubble the line split.
-  const collapseAndMerge = () => {
-    const first = rerender(klaxId, true);
-    liveGateTimer = setTimeout(() => {
-      if(first.mergeHeldSplits && active === klaxId){
-        const joined = rerender(klaxId, true, { holdSplits: first.holdSplits, joinHeldSplits: true });
-        const joinWait = Math.max(MERGE_JOIN_MS, joined.motionMS || 0);
-        liveGateTimer = setTimeout(() => {
-          const merged = rerender(klaxId, true, { noHoldSplits: true });
-          if(first.stickAfter && active === klaxId && stick) stickToBottom();
-          liveGateTimer = setTimeout(openGate, Math.max(COMMIT_MS, merged.motionMS || 0));
-        }, joinWait);
+  mount(composerRoot){
+    this.composer = composerRoot;
+    this.editor = initCompose(composerRoot, {
+      getActive: () => this.active, readOnly: isReadOnly, offline: () => liveDown, notice: showNotice,
+      onAfterSend: () => this.afterSend(),
+    });
+    // Delegated copy affordances: the copied object flashes, not the button.
+    const log = this.log;
+    if(log) log.addEventListener("click", e => {
+      const target = e.target.closest && e.target.closest(".copy, .mcopy, .body code");
+      if(target){
+        let text, flash;
+        if(target.classList.contains("mcopy")){
+          const msg = target.closest(".msg");
+          if(msg) text = msg._raw;
+          flash = msg;
+        } else if(target.classList.contains("copy")){
+          const pre = target.closest("pre");
+          const code = pre && pre.querySelector("code");
+          if(code) text = code.textContent || "";
+          flash = pre;
+        } else {
+          if(target.closest("pre")) return;
+          const sel = window.getSelection && window.getSelection();
+          if(sel && !sel.isCollapsed) return;
+          text = target.textContent || "";
+          flash = target;
+        }
+        if(text === undefined) return;
+        copyText(text, () => flashCopied(flash));
         return;
       }
-      if(first.stickAfter && active === klaxId && stick) stickToBottom();
-      openGate();
-    }, Math.max(COMMIT_MS, first.motionMS || 0));
-  };
-  // Phase 1 — ONLY when the read line is being dismissed (nothing left unread but the line is still in
-  // the DOM): the real in-flow .readline fades out in place where it sits (scrolls with the messages,
-  // no ghost). The collapse waits DIVIDER_FADE_MS so the messages never slide through a visible line.
-  const col = logcol();
-  if(col && rawUnreadCount(klaxId) === 0 && fadeOutDivider(col)){
-    liveGateTimer = setTimeout(collapseAndMerge, DIVIDER_FADE_MS);
-    return;
+      const msg = e.target.closest && e.target.closest(".msg.has-actions");
+      const sel = window.getSelection && window.getSelection();
+      const interactive = e.target.closest && e.target.closest("a, button, input, textarea, select, label");
+      if(!msg || interactive || (sel && !sel.isCollapsed)) return;
+      this.showActions(msg);
+    });
+    document.addEventListener("click", e => {
+      if(this.log.contains(e.target) && e.target.closest(".msg.has-actions")) return;
+      this.showActions(null);
+    });
+    window.addEventListener("pageshow", () => this.resetMobileComposerFocus());
+    this.bindNavigation(log);
+    this.initReadTouch(log);
+    let lastH = composerRoot ? composerRoot.offsetHeight : 0;
+    if(log) log.addEventListener("scroll", () => {
+      if(!loaded[this.active]) return;
+      if(this.bottomJumpFrame) return;
+      // A growing composer covers the end of the chat until the observer below has followed.
+      if(this.stick && !this.gestureItems && composerRoot?.offsetHeight > lastH) return;
+      if(!this.slide || this.gestureItems) this.stick = this.atBottom(); // on the way it can be there for a moment
+      if(log.scrollTop < this.room + 300) this.dropRoom(); // before it comes in sight
+      if(this.active) this.scrollTopFor[this.active] = log.scrollTop - this.room;
+      // Auto-load older history: only while the user is scrolled UP (not `stick`) and nearing the top of
+      // what's loaded. The `!stick` guard is essential: when the whole window fits the viewport (short
+      // window / small screen) the view is simultaneously "at the bottom" (stick → capWindow evicts) AND
+      // "near the top" (scrollTop small) — without it, auto-load and capWindow ping-pong the same page
+      // forever. loadOlder is guarded + preserves the scroll position, so this stays a smooth scroll up.
+      if(this.active && !this.stick && log.scrollTop < 300 && moreFor[this.active] && !loadingOlder[this.active]) loadOlder(this.active);
+      this.sampleRead(this.gestureItems);
+      this.scheduleReadProgress();
+      this.toggleToBottom();
+    });
+    // Composer is a normal-flow flex sibling, so layout itself reserves its exact height in the same
+    // frame. The observer only enforces the canonical `stick` decision; it must never turn sticking on
+    // itself, because unread navigation and history restoration deliberately turn it off.
+    if(composerRoot && log && typeof ResizeObserver !== "undefined"){
+      this.rebaselineComposerResize = () => { lastH = composerRoot.offsetHeight; };
+      new ResizeObserver(() => {
+        const h = composerRoot.offsetHeight;
+        if(h === lastH) return;
+        lastH = h;
+        if(this.stick) this.stickToBottom();
+        else this.toggleToBottom();
+      }).observe(composerRoot, { box: "border-box" });
+    }
+    this.status.querySelector("button").addEventListener("click", () => { if(this.active) this.selectLater(this.active); });
+    bindButtonActivation(this.down, () => this.jumpToBottom());
+    bindButtonActivation(this.up, () => {
+      this.releaseBottomJump();
+      this.gestureItems = null;
+      this.unreadTarget()?.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+    const resized = () => { this.sampleRead(); this.scheduleReadProgress(); };
+    new ResizeObserver(resized).observe(log);
+    window.visualViewport?.addEventListener("resize", resized);
+    window.visualViewport?.addEventListener("scroll", resized);
   }
-  collapseAndMerge();
-}
 
-function activeReadOnly(){ return isReadOnly(); }
+  bindNavigation(log){
+    const allowReadOnScroll = () => {
+      if(this.covered) return;
+      this.releaseBottomJump();
+      // A passive wheel listener may already see the new scrollTop. Keep the last sample.
+      this.gestureItems ??= this.readItems;
+      this.scheduleReadProgress();
+    };
+    if(log){
+      log.addEventListener("wheel", allowReadOnScroll, { passive: true });
+      log.addEventListener("pointerdown", allowReadOnScroll, { passive: true });
+      if("onscrollend" in log){
+        // Native momentum can outlast the pause between delivered scroll events.
+        log.addEventListener("scroll", () => { if(this.gestureItems) this.readScrolling = true; });
+        log.addEventListener("scrollend", () => {
+          if(!this.readScrolling) return;
+          this.readScrolling = false;
+          this.scheduleReadProgress();
+        });
+      }
+    }
+    document.addEventListener("keydown", e => {
+      if(e.defaultPrevented || e.target.closest("input, textarea, select, [contenteditable]")) return;
+      if(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) allowReadOnScroll();
+    });
+  }
 
-// stopTurn is the turn ✕: a running turn aborts the whole session (run + queue), a queued one
-// drops only itself. Resolves false when the button should become usable again.
-function stopTurn(state, seq){
-  if(activeReadOnly() || !active) return false;
-  const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  if(state !== "enq"){ post("/api/abort", { klax_id: active }).catch(()=>{}); return true; }
-  return post("/api/cancel", { klax_id: active, turn_seq: seq }).then(r => {
-    if(r.ok) return true;
-    return r.json().then(b => b.error.message).catch(() => "Не удалось отменить сообщение")
-      .then(m => { showNotice(m, "warning"); return false; });
-  }, () => { showNotice("Не удалось отменить сообщение", "error"); return false; });
-}
+  afterSend(){
+    this.releaseBottomJump();
+    this.stick = true;
+    refreshStrip();
+    this.stickToBottom();
+  }
 
-function showTranscriptStatus(message = "", retry = false){
-  const box = document.getElementById("transcriptstatus");
-  box.querySelector("span").textContent = message;
-  box.querySelector("button").classList.toggle("hidden", !retry);
-  box.classList.toggle("hidden", !message);
-  const log = document.getElementById("log");
-  log.style.visibility = message ? "hidden" : "";
-  log.setAttribute("aria-busy", String(!!message && !retry));
-  toggleToBottom();
+  jumpToUnread(klaxId){ this.unreadJump[klaxId] = true; }
+  focusComposer(){
+    const input = this.editor.input;
+    // On a phone, programmatic focus is not equivalent to an open keyboard: depending on whether the
+    // call still belongs to a user gesture, Safari may open it, keep a hidden focus, or scroll the
+    // textarea under it. Only a real tap focuses the mobile composer. Desktop keeps its keyboard-first
+    // workflow and explicit focus restoration.
+    if(!input || !documentVisible()) return;
+    if(hasCoarsePointer()){
+      if(document.activeElement === input) input.blur();
+    } else input.focus({ preventScroll: true });
+  }
+  resetMobileComposerFocus(){ if(hasCoarsePointer()) this.focusComposer(); }
+  // settledDistance measures how far the view is from the SETTLED bottom of the timeline.
+  // #logcol.offsetHeight is layout geometry: unlike log.scrollHeight it is NOT inflated by
+  // the transient FLIP offsets (a unit mid-slide extends the scrollable overflow), so
+  // stick/pin decisions taken during a live animation stay correct.
+  settledDistance(log){
+    const col = this.col;
+    // The composer is a normal-flow sibling, so log.clientHeight already ends exactly at its top.
+    const h = col ? col.offsetHeight : log.scrollHeight;
+    return h - log.scrollTop - log.clientHeight;
+  }
+  atBottom(){ const log = this.log; return !log || this.settledDistance(log) <= BOTTOM_TOLERANCE; }
+  stickToBottom(){
+    const sc = this.log;
+    const col = this.col;
+    // pin to the settled bottom, not the animation-inflated scrollHeight — pinning to the
+    // inflated max overshoots, then snaps back when the slide finishes.
+    if(sc){
+      sc.scrollTop = Math.max(0, (col ? col.offsetHeight : sc.scrollHeight) - sc.clientHeight);
+      this.readTop = sc.scrollTop;
+    }
+    this.toggleToBottom();
+  }
+  jumpToBottom(){
+    this.releaseBottomJump();
+    const log = this.log;
+    if(!log) return;
+    const from = log.scrollTop;
+    this.stick = false;
+    const items = this.readItems;
+    this.readTop = from;
+    const overflow = log.style.overflowY;
+    log.style.overflowY = "hidden";
+    void log.offsetHeight;
+    log.scrollTop = from;
+    log.style.overflowY = overflow;
+    const start = log.scrollTop;
+    let started;
+    const frame = now => {
+      if(started === undefined) started = now;
+      const progress = Math.min(1, (now - started) / COMMIT_MS);
+      const target = Math.max(0, log.scrollTop + this.settledDistance(log));
+      log.scrollTop = start + (target - start) * (1 - Math.pow(1 - progress, 3));
+      this.sampleRead(items);
+      if(progress < 1){ this.bottomJumpFrame = requestAnimationFrame(frame); return; }
+      this.bottomJumpFrame = 0;
+      this.stick = true;
+      this.stickToBottom();
+      this.scheduleReadProgress();
+      if(this.liveDirty) this.scheduleLiveRerender(this.active);
+    };
+    this.bottomJumpFrame = requestAnimationFrame(frame);
+  }
+  releaseBottomJump(){
+    if(!this.bottomJumpFrame) return;
+    cancelAnimationFrame(this.bottomJumpFrame);
+    this.bottomJumpFrame = 0;
+    this.stick = this.atBottom();
+    if(this.liveDirty) this.scheduleLiveRerender(this.active);
+  }
+  rememberScroll(klaxId){
+    const log = this.log;
+    if(klaxId && klaxId === this.shownSession && loaded[klaxId] && log) this.scrollTopFor[klaxId] = log.scrollTop - this.room;
+  }
+  restoreScroll(klaxId){
+    const log = this.log;
+    if(!klaxId || !log || this.scrollTopFor[klaxId] === undefined) return;
+    log.scrollTop = Math.min(this.scrollTopFor[klaxId], Math.max(0, log.scrollHeight - log.clientHeight));
+    this.stick = this.atBottom();
+    this.toggleToBottom();
+  }
+  watchInlineImages(col){
+    col.querySelectorAll("img.att").forEach(img => {
+      if(this.watchedImages.has(img)) return;
+      this.watchedImages.add(img);
+      const settle = () => {
+        if(!col.contains(img)) return;
+        if(this.stick) this.stickToBottom();
+        this.sampleRead();
+      };
+      if(!img.complete){
+        img.addEventListener("load", settle, { once: true });
+        img.addEventListener("error", settle, { once: true });
+      }
+    });
+  }
+
+  // rerender(klaxId, live): live=true marks event-driven updates — they run through the
+  // FLIP snapshot (render.js beginShift/playShift) so new messages slide in and a vanished
+  // unread divider collapses smoothly instead of jerking the screen. Structural renders
+  // (tab switch, transcript load, pagination, foregrounding) stay instant — their scroll
+  // repositioning must not be animated over.
+  rerender(klaxId, live, force){
+    if(klaxId !== this.active || !loaded[klaxId] || refreshing[klaxId]) return;
+    if(!live && (this.liveBusy || this.lifting) && klaxId === this.active && !force){
+      this.liveDirty = true;
+      return;
+    }
+    if(!live){ // a structural render (tab switch, load, foreground) supersedes any queued live animation
+      if(this.liveRenderRAF){ cancelAnimationFrame(this.liveRenderRAF); this.liveRenderRAF = 0; this.liveRenderSession = ""; }
+      if(this.liveGateTimer){ clearTimeout(this.liveGateTimer); this.liveGateTimer = 0; }
+      this.liveBusy = false; this.liveDirty = false;
+    }
+    if(this.col) this.still(() => this.draw(klaxId, live));
+  }
+
+  draw(klaxId, live){
+    const {log, col} = this;
+    if(!live) this.dropRoom();
+    const keyed = el => el?.dataset.renderKey, place = el => el.getBoundingClientRect().top - col.getBoundingClientRect().top;
+    const rows = live ? Array.from(col.children).filter(keyed).map(el => [keyed(el), place(el)]) : [];
+    const anchorLive = !!(live && log);
+    const previousDivider = anchorLive && col.querySelector(".readline");
+    // The line introduces a batch. Advancing its counter must not split and rejoin
+    // the same bubble at every read timeout.
+    const dismissing = previousDivider && rawUnreadCount(klaxId) === 0;
+    const anchor = anchorLive && !this.stick && this.viewAnchor(dismissing && previousDivider);
+    const snap = live ? beginShift(col) : null;
+    if(!previousDivider || dismissing) this.dividerAfter = readThrough[klaxId];
+    else previousDivider.classList.remove("leaving");
+    const tab = sessionList.find(s => s.klax_id === this.active);
+    if(this.shownSession !== this.active) col.replaceChildren(); // a turn of another session can have the same key
+    this.shownSession = this.active;
+    const selection = saveSelection(col);
+    renderSession(col, model.turns(this.active), this.dividerAfter, isReadOnly() ? null : (state, seq) => this.stopTurn(klaxId, state, seq), tab && tab.ctx_window, isReadOnly());
+    restoreSelection(col, selection);
+    this.watchInlineImages(col);
+    if(moreFor[this.active]){ // older history exists → a "load earlier" button at the top
+      const m = document.createElement("button");
+      m.id = "more"; m.textContent = "↑ Загрузить раньше";
+      m.addEventListener("click", () => loadOlder(klaxId, true)); // showTop: reveal the loaded rows
+      m.style.marginTop = this.room + "px";
+      col.insertBefore(m, col.firstChild);
+      // The messages taken off the top (capWindow) leave their room. Scrolling cannot make up for them exactly:
+      // WebKit does it by whole pixels, and the chat would twitch.
+      const first = m.nextElementSibling, was = rows.findIndex(([key]) => key === keyed(first));
+      if(was > 0) m.style.marginTop = (this.room += rows[was][1] - place(first)) + "px";
+    }
+    const dv = col.querySelector(".readline");
+    this.trackRead(dv);
+    if(this.unreadJump[this.active]){
+      if(dv){
+        this.gestureItems = null;
+        dv.scrollIntoView({ block: "start" });
+        this.stick = this.atBottom();
+      }
+      delete this.unreadJump[this.active];
+    } else if(this.stick){
+      // Follow output only while its beginning fits. An insert above a queue stays above it.
+      const target = this.unreadTarget(dv);
+      const offset = target && target.getBoundingClientRect().top - this.viewport.getBoundingClientRect().top;
+      if(target && offset >= -1 && offset < this.settledDistance(log) - 1){
+        log.scrollTop += offset;
+        this.stick = false;
+        if(this.slide) this.slide.hold = this.holdPlace("top"); // not the end of the chat any more
+      } else this.stickToBottom();
+    } else if(anchor) this.restoreAnchor(anchor);
+    this.toggleToBottom();
+    this.sampleRead();
+    if(snap) playShift(col, snap); // after scroll decisions: deltas = exact visual shifts
+  }
+
+  rerenderStructural(klaxId, force){ this.rerender(klaxId, false, force); }
+
+  // dropRoom takes the room of the trimmed messages away from above the others.
+  dropRoom(){
+    if(!this.room) return;
+    this.log.scrollTop -= this.room;
+    this.readTop -= this.room; // the reader has passed nothing
+    this.room = 0;
+    this.col.querySelector("#more").style.marginTop = "";
+  }
+
+  // scheduleLiveRerender funnels every live content update through the serialization gate.
+  // Gate OPEN → commit on the next frame (same-frame events still coalesce via the rAF). Gate
+  // CLOSED (an entrance is playing) → just mark dirty; commitLive's timer flushes the
+  // accumulated changes as ONE further animation the moment the gate reopens. The model was
+  // already patched before we got here, so nothing waits on the DOM — only the animation does.
+  scheduleLiveRerender(klaxId){
+    if(klaxId !== this.active) return;
+    if(this.liveBusy || this.bottomJumpFrame || this.lifting){ this.liveDirty = true; return; } // an animation is in flight — accumulate, don't stack
+    this.liveRenderSession = klaxId;
+    if(this.liveRenderRAF) return;
+    this.liveRenderRAF = requestAnimationFrame(() => {
+      const c = this.liveRenderSession;
+      this.liveRenderRAF = 0;
+      this.liveRenderSession = "";
+      if(c === this.active) this.commitLive(c);
+    });
+  }
+
+  // commitLive paints one animated frame and closes the gate for COMMIT_MS. Whatever arrives
+  // during that window sets liveDirty and is flushed as a single further animation when the
+  // gate reopens — so a burst of streamed blocks queues into clean, non-overlapping grows.
+  commitLive(klaxId){
+    if(this.liveBusy || this.bottomJumpFrame || this.lifting){ this.liveDirty = true; return; } // an animation is in flight — accumulate; openGate flushes it as one further animation
+    this.liveBusy = true;
+    this.liveDirty = false;
+    if(this.liveGateTimer) clearTimeout(this.liveGateTimer);
+    const openGate = () => {
+      this.liveGateTimer = 0;
+      const dirty = this.liveDirty;
+      this.liveBusy = false;
+      this.flushReadProgress();
+      if(dirty && this.active) this.scheduleLiveRerender(this.active);
+    };
+    const paint = () => {
+      this.rerender(klaxId, true);
+      this.liveGateTimer = setTimeout(openGate, COMMIT_MS);
+    };
+    const collapse = () => {
+      if(!this.moving()) return paint();
+      this.liveDirty = true; // the gap closes once the view is at rest
+      openGate();
+    };
+    // ONLY when the read line is being dismissed (nothing left unread but the line is still in the DOM):
+    // the real in-flow .readline first fades out in place where it sits (scrolls with the messages, no
+    // ghost). The collapse waits DIVIDER_FADE_MS so the messages never slide through a visible line.
+    const col = this.col;
+    const allRead = rawUnreadCount(klaxId) === 0;
+    if(allRead) this.clearBadgeDelay();
+    if(col && allRead && fadeOutDivider(col)) this.liveGateTimer = setTimeout(collapse, DIVIDER_FADE_MS);
+    else paint();
+  }
+
+  // stopTurn is the turn ✕: a running turn aborts the whole session (run + queue), a queued one
+  // drops only itself. Resolves false when the button should become usable again.
+  stopTurn(klaxId, state, seq){
+    if(isReadOnly() || this.active !== klaxId) return false;
+    const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if(state !== "enq"){ post("/api/abort", { klax_id: klaxId }).catch(()=>{}); return true; }
+    return post("/api/cancel", { klax_id: klaxId, turn_seq: seq }).then(r => {
+      if(r.ok) return true;
+      return r.json().then(b => b.error.message).catch(() => "Не удалось отменить сообщение")
+        .then(m => { showNotice(m, "warning"); return false; });
+    }, () => { showNotice("Не удалось отменить сообщение", "error"); return false; });
+  }
+
+  showTranscriptStatus(message = "", retry = false){
+    const box = this.status;
+    if(message){ // the last one stays while the box fades out
+      dissolve(box);
+      box.querySelector("span").textContent = message;
+      box.querySelector("button").classList.toggle("hidden", !retry);
+    }
+    box.classList.toggle("hidden", !message);
+    const log = this.log;
+    log.style.visibility = message ? "hidden" : "";
+    log.setAttribute("aria-busy", String(!!message && !retry));
+    this.toggleToBottom();
+  }
+
+  // viewAnchor records the first visible message and its offset from the unobstructed top;
+  // restoreAnchor scrolls so that message is back at the same offset. When the unread line leaves, what it
+  // has introduced is being read and stays. The messages above close in.
+  viewAnchor(line){
+    const log = this.log, col = this.col;
+    if(!log || !col) return null;
+    const {top, bottom} = this.viewport.getBoundingClientRect();
+    if(line && line.getBoundingClientRect().top < bottom){
+      const pos = dividerPos(line);
+      return { pos, offset: textAt(col, pos).getBoundingClientRect().top - top };
+    }
+    for(const el of col.children){
+      if(el.dataset && /^turn:/.test(el.dataset.renderKey || "") && el.getBoundingClientRect().bottom > top) return { key: el.dataset.renderKey, offset: el.getBoundingClientRect().top - top };
+    }
+    return null;
+  }
+  restoreAnchor(a){
+    const log = this.log, col = this.col;
+    if(!log || !col) return;
+    const el = a.pos ? textAt(col, a.pos) : Array.from(col.children).find(el => el.dataset && el.dataset.renderKey === a.key);
+    if(!el) return;
+    const delta = el.getBoundingClientRect().top - this.viewport.getBoundingClientRect().top - a.offset;
+    if(Math.abs(delta) >= 1) log.scrollTop += delta;
+  }
+
+  // Under the drawer or a dialog the chat goes on with its updates, but nothing in it is being read.
+  setCovered(covered){
+    if(this.covered === covered) return;
+    this.covered = covered;
+    if(covered){ this.pauseRead(); this.resetReadScroll(); }
+    else this.resumeRead();
+  }
+
+  // resumeRead goes on with the reading once what held it back is over.
+  resumeRead(){
+    this.sampleRead();
+    this.scheduleReadProgress();
+  }
+
+  // firstLine returns the first visible character of the messages, by the point after it. The point stays good
+  // when the text wraps anew, the chat moves in the page or draws the message again.
+  firstLine(){
+    const {top} = this.viewport.getBoundingClientRect(), range = new Range();
+    for(const el of this.col.children){
+      if(!el.dataset.renderKey || el.getBoundingClientRect().bottom <= top) continue;
+      const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      while(texts.nextNode()){
+        const {currentNode: node} = texts;
+        range.selectNodeContents(node);
+        if(!node.parentElement.closest(".body") || range.getBoundingClientRect().bottom <= top) continue;
+        let from = 1, to = node.length;
+        while(from < to){
+          const middle = from + to >> 1;
+          if(characterBox(node, middle).bottom > top) to = middle; else from = middle + 1;
+        }
+        while(from > 1 && !characterBox(node, from).height) from--; // a collapsed space has no box
+        return savePoint(this.col, node, from);
+      }
+    }
+  }
+
+  // lineTop is where the line of a point comes to stand: messages enter and shift by `top`.
+  lineTop(point){
+    const [node, end] = findPoint(this.col, point) || [];
+    if(!end) return; // the message is gone
+    let {top} = characterBox(node, end);
+    for(let el = node.parentElement; el !== this.col; el = el.parentElement) top -= parseFloat(getComputedStyle(el).top) || 0;
+    return top;
+  }
+
+  // holdPlace returns what puts the chat back to its present place of reading, whatever becomes of its size and of
+  // the messages above: to its end, or to where the first line in sight is as far as now from the top of the chat or
+  // from the bottom of the composer, whose height may change. A session that comes in meanwhile keeps the place
+  // it opens at.
+  holdPlace(edge){
+    const shown = this.shownSession, line = !this.stick && this.firstLine();
+    const place = () => (line ? this.lineTop(line) : this.col.getBoundingClientRect().top)
+      - (edge === "top" ? this.viewport : this.composer).getBoundingClientRect()[edge];
+    const was = place();
+    return () => this.settle(shown, () => place() - was);
+  }
+
+  // settle moves the chat by `way` once its size has changed.
+  settle(shown, way){
+    if(this.stick) this.stickToBottom();
+    else if(this.shownSession !== shown) this.stick = this.atBottom();
+    else {
+      const y = Math.round(way()); // WebKit scrolls by whole pixels
+      if(y) this.log.scrollTop += y; // a write of the same place would end a smooth scroll
+    }
+    this.toggleToBottom();
+  }
+
+  // heldPlace is what the slide under way holds, unless it has to yield, or else the present place.
+  heldPlace(edge){
+    this.slide?.step();
+    return this.slide?.hold || this.holdPlace(edge);
+  }
+
+  preserveReadingPosition(change, panel){
+    const selection = saveSelection(this.col);
+    let hold;
+    this.still(() => {
+      hold = this.heldPlace(panel ? "bottom" : "top");
+      this.resetReadScroll();
+      change();
+      hold();
+    });
+    restoreSelection(this.col, selection);
+    // A docked panel rewraps messages throughout the slide.
+    const way = panel?.getAnimations().find(a => a.transitionProperty === "margin-left");
+    if(way) this.whileSliding(way, hold);
+  }
+
+  // lift gives the app its `margins` for the on-screen keyboard, which sets off at the time `start`.
+  // The chat and the composer go along with it as pictures, the last line in sight at the composer. On the way the chat
+  // has its full height, and the header covers what goes out at the top. The layout with the margins is tried at the
+  // start, to know the way, and taken once in place. Without a `start` the way begins with the next frame. A `calm` way
+  // does not keep up with the keyboard, the chat comes down after it.
+  lift(app, margins, start, calm){
+    const {viewport, composer, col, log, shownSession: shown, editor: {input}} = this;
+    const filters = app.querySelector('[data-module="filters"]'); // in a docked panel they are over the keyboard as well
+    const seen = () => [col.getBoundingClientRect().top, composer.getBoundingClientRect().bottom, filters?.getBoundingClientRect().bottom];
+    const lay = (value, place) => {
+      const {clientHeight, scrollTop} = input;
+      app.style.marginBlock = value;
+      place();
+      const lost = clientHeight - input.clientHeight;
+      input.scrollTop = scrollTop + lost; // a field that gives way keeps its lower lines
+      return lost;
+    };
+    const stop = () => {
+      for(const a of this.lifting?.moves || []) a.cancel();
+      this.lifting = null;
+    };
+    this.resetReadScroll();
+    const from = seen();
+    stop();
+    const hold = this.heldPlace("bottom");
+    lay(margins, hold);
+    const to = seen(), scrolled = log.scrollTop;
+    lay("", hold);
+    const more = scrolled - log.scrollTop;
+    const [text, box, row] = seen().map((y, i) => [from[i] - y, to[i] - y]);
+    const land = () => {
+      if(this.lifting?.moves !== moves) return; // WebKit reports the end twice when `still` comes in between
+      stop();
+      if(lay(margins, () => this.settle(shown, () => more)) > 0) this.showCaret();
+      this.resumeRead();
+      if(this.liveDirty) this.scheduleLiveRerender(this.active);
+      if(this.tapped) this.showActions(...this.tapped);
+    };
+    const [duration, easing] = calm ? [450, "ease-in-out"] : [300, "cubic-bezier(.22, .16, .15, 1)"]; // as the keyboard of iOS moves
+    const moves = [], move = (el, way = box) => {
+      const a = el.animate({transform: way.map(y => `translateY(${y}px)`), easing}, {duration, fill: "both"});
+      const begun = start ?? moves[0]?.startTime ?? null; // what joins later goes along with the rest
+      if(begun !== null) a.startTime = begun;
+      if(el === composer) a.onfinish = land;
+      moves.push(a);
+    };
+    move(composer);
+    move(viewport);
+    if(filters) move(filters, row);
+    if(box.some((y, i) => Math.abs(y - text[i]) > .1)) move(col, text.map((y, i) => y - box[i])); // a short chat goes less
+    this.lifting = {moves, move};
+  }
+
+  // showActions shows the copy button and the time of `msg`, or hides those in sight. While the chat goes along with
+  // the keyboard this waits, so that nothing in it changes on the way.
+  showActions(msg){
+    if(this.lifting){ this.tapped = [msg]; return; }
+    this.tapped = null;
+    const show = msg && !msg.classList.contains("show-actions");
+    this.log.querySelectorAll(".msg.show-actions").forEach(el => el.classList.remove("show-actions"));
+    if(show) msg.classList.add("show-actions");
+  }
+
+  // showCaret scrolls the field back to the line with the caret. The sizer has the same lines.
+  showCaret(){
+    const {input} = this.editor, text = this.composer.querySelector("#inputSizer").firstChild;
+    const caret = input.selectionDirection === "backward" ? input.selectionStart : input.selectionEnd;
+    input.scrollTop = Math.min(input.scrollTop, characterBox(text, caret + 1).top - characterBox(text, 1).top);
+  }
+
+  // still runs `act` with the chat off its way along with the keyboard. WebKit tells the place of a moving element
+  // by the clock, so no two measurements on the way would agree.
+  still(act){
+    const {lifting} = this, moves = (lifting?.moves || []).filter(a => a.playState !== "idle").map(a => [a, a.startTime]);
+    for(const [a] of moves) a.cancel();
+    act();
+    if(this.lifting === lifting) for(const [a, start] of moves){ a.play(); if(start !== null) a.startTime = start; }
+  }
+
+  // whileSliding calls `hold` with every size the log takes on the way, the last one included. It yields to
+  // manual scrolling, to another session and to the next slide.
+  whileSliding(way, hold){
+    this.slide?.stop();
+    const active = this.active;
+    const slide = this.slide = {
+      hold,
+      step: () => { if(this.active === active && !this.gestureItems) this.still(slide.hold); else slide.stop(); },
+      stop: () => {
+        observer.disconnect();
+        if(this.slide === slide) this.slide = null;
+      },
+    };
+    const observer = new ResizeObserver(slide.step);
+    observer.observe(this.log);
+    way.finished.then(() => { if(this.slide === slide) slide.step(); slide.stop(); }, slide.stop);
+  }
+
+  resetReadScroll(){
+    this.releaseBottomJump();
+    clearTimeout(this.readScrollTimer);
+    this.readScrollTimer = 0;
+    this.gestureItems = null;
+    this.readTouching = false;
+    this.readScrolling = false;
+  }
+
+  initReadTouch(log){
+    const release = e => {
+      if(!this.readTouching || e.type === "touchend" && e.touches.length) return;
+      this.readTouching = false;
+      this.scheduleReadProgress();
+    };
+    log.addEventListener("touchstart", e => {
+      this.resetReadScroll();
+      this.gestureItems = this.readItems;
+      this.readTop = log.scrollTop;
+      this.readTouching = true;
+      onTouchEnd(e.target, release, { passive: true });
+    }, { passive: true });
+    onTouchEnd(document, release, { passive: true }); // another finger can be the last one
+  }
+
+  pauseRead(){
+    if(this.badgeTimer){
+      this.clearBadgeDelay();
+      if(this.covered || !documentVisible()) refreshStrip();
+    }
+    clearTimeout(this.readTimer);
+    for(const item of this.readItems.values()) item.since = undefined;
+  }
+
+  clearBadgeDelay(){
+    clearTimeout(this.badgeTimer);
+    this.badgeTimer = 0;
+  }
+
+  // Hold the first badge while the reader keeps up. Each block keeps its own
+  // deadline, so later arrivals cannot postpone a missed block.
+  delayBadge(){
+    const reveal = () => {
+      let due = Infinity;
+      for(const [p, item] of this.readItems){
+        if(p > readThrough[this.active]) due = Math.min(due, item.badgeAt);
+      }
+      const left = due - performance.now();
+      if(due < Infinity && left > 0){
+        this.badgeTimer = setTimeout(reveal, Math.ceil(left));
+        return;
+      }
+      this.badgeTimer = 0;
+      if(rawUnreadCount(this.active)) refreshStrip();
+    };
+    this.badgeTimer = setTimeout(reveal, BADGE_DELAY_MS);
+  }
+
+  // Geometry belongs to this view. Only the contiguous prefix is reported to the session.
+  trackRead(divider){
+    const items = new Map(), base = readThrough[this.active];
+    if(divider){
+      const badgeAt = performance.now() + BADGE_DELAY_MS;
+      for(const el of this.col.querySelectorAll("[data-pos]")){
+        const p = Number(el.dataset.pos);
+        if(p <= base) continue;
+        const body = textOf(el), text = body.textContent, seen = this.readItems.get(p);
+        const item = seen && seen.text === text ? seen : { badgeAt, text }; // an error can give its place to another block
+        item.el = body;
+        items.set(p, item);
+      }
+    }
+    this.readItems = items;
+    if(!items.size) this.up.classList.add("hidden");
+  }
+
+  unreadTarget(divider = this.col.querySelector(".readline")){
+    if(this.dividerAfter === readThrough[this.active]) return divider;
+    return this.readItems.values().next().value?.el;
+  }
+
+  sampleRead(gesture){
+    clearTimeout(this.readTimer);
+    const log = this.log;
+    const dy = gesture ? log.scrollTop - this.readTop : 0;
+    this.readTop = log.scrollTop;
+    if(this.covered || !documentVisible() || this.shownSession !== this.active) return;
+    if(!this.readItems.size) return;
+    const rect = this.viewport.getBoundingClientRect(), view = window.visualViewport;
+    // Where the visible part of the page begins. WebKit measures from there, other engines from the page.
+    const edge = view ? view.pageTop + document.documentElement.getBoundingClientRect().top : 0;
+    const top = Math.max(rect.top, edge);
+    const bottom = Math.min(rect.bottom, edge + (view ? view.height : window.innerHeight));
+    const now = performance.now();
+    const crossed = y => dy > 0 ? y < top && y + dy >= top : dy < 0 && y > bottom && y + dy <= bottom;
+    // A user reaching the end dismisses only events already on the page at gesture start.
+    const remaining = this.settledDistance(log);
+    const reachedEnd = remaining <= BOTTOM_TOLERANCE && remaining + dy > BOTTOM_TOLERANCE;
+    let wait = Infinity, first = true;
+    for(const [p, item] of this.readItems){
+      if(reachedEnd && gesture.get(p) === item) item.done = true;
+      const r = item.el.getBoundingClientRect();
+      const start = r.top >= top - 1 && r.top < bottom;
+      const end = r.bottom > top && r.bottom <= bottom + 1;
+      if(first && !this.lifting){ // on the way with the keyboard nothing appears
+        this.up.classList.toggle("hidden", item.done || r.top >= top - 1 || (item.start && r.bottom > top));
+        first = false;
+      }
+      if(item.done) continue;
+      // A fling can cross both edges between two frames. Reflow and auto-follow cannot.
+      item.start ||= start || crossed(r.top);
+      item.end ||= end || crossed(r.bottom);
+      if(!item.start || !item.end) continue;
+      if(crossed(dy > 0 ? r.bottom : r.top)){
+        item.done = true;
+        continue;
+      }
+      if(!start && !end) item.since = undefined;
+      else {
+        item.since ??= now;
+        const left = item.since + READ_DWELL_MS - now;
+        if(left <= 0) item.done = true;
+        else wait = Math.min(wait, left);
+      }
+    }
+    if(wait < Infinity) this.readTimer = setTimeout(() => {
+      this.sampleRead();
+      this.flushReadProgress();
+    }, Math.ceil(wait));
+  }
+
+  // moving reports a view that is under the finger, coasting or on its way to the end or with the keyboard.
+  moving(){ return !!(this.bottomJumpFrame || this.lifting || this.readScrollTimer || this.readTouching || this.readScrolling); }
+
+  // Scroll and touch may collect edges, but must not move the divider under the finger.
+  scheduleReadProgress(){
+    if(this.covered) return;
+    clearTimeout(this.readScrollTimer);
+    const klaxId = this.active;
+    this.readScrollTimer = setTimeout(() => {
+      this.readScrollTimer = 0;
+      if(this.readScrolling) return;
+      if(!this.readTouching) this.gestureItems = null;
+      if(klaxId === this.active) this.flushReadProgress();
+    }, SCROLL_IDLE_MS);
+  }
+
+  flushReadProgress(){
+    const id = this.active;
+    if(!id || id !== this.shownSession || this.covered || !documentVisible() || !loaded[id] || refreshing[id] ||
+       this.liveBusy || this.moving()) return;
+    const base = readThrough[id];
+    let next = base;
+    if(this.readItems.size){
+      turns: for(const t of model.turns(id)){
+        for(const p of readPositions(t, isReadOnly())){
+          if(p <= base) continue;
+          if(!this.readItems.get(p)?.done) break turns;
+          next = p;
+        }
+        if(t.state === "run") break; // more of its blocks may come before a later turn
+      }
+    }
+    if(next > base){
+      readThrough[id] = next;
+      reportRead(id);
+      refreshStrip();
+    }
+    const capped = this.atBottom() && capWindow(id) > 0;
+    if(next > base || capped) this.commitLive(id);
+  }
+
+  // The session on the screen dissolves over the next one. Only its visible part is copied: laying
+  // out the whole history once more would hold up the switch.
+  dissolveView(ready){
+    const {log, col} = this, view = log.getBoundingClientRect();
+    let first;
+    const copy = (from, to) => {
+      for(const el of from.children){
+        const {top, bottom} = el.getBoundingClientRect();
+        if(bottom <= view.top || top >= view.bottom) continue;
+        const turn = el.classList.contains("turn"), part = el.cloneNode(!turn);
+        to.append(part);
+        if(turn) copy(el, part);
+        else first ??= {part, top};
+      }
+      return to;
+    };
+    const look = dissolve(log, null, {ready, copy: () => {
+      const look = log.cloneNode(false);
+      look.append(copy(col, col.cloneNode(false)));
+      return look;
+    }});
+    if(first) look.firstChild.style.translate = "0 " + (first.top - first.part.getBoundingClientRect().top) + "px";
+  }
+
+  async selectSession(klaxId){
+    const switching = this.active !== klaxId;
+    let drawn;
+    const ready = new Promise(done => { drawn = done; });
+    this.focusComposer(); // the keyboard of a phone gives its part of the page back before the chat is pictured
+    if(switching && this.shownSession && !this.log.style.visibility) this.still(() => this.dissolveView(ready));
+    if(this.active && switching){ this.rememberScroll(this.active); this.editor.saveDraft(this.active); }
+    if(switching){
+      this.resetReadScroll();
+      this.pauseRead();
+      this.readItems.clear();
+    }
+    this.active = klaxId;
+    if(switching && selectionInLog(this.col)) window.getSelection().removeAllRanges();
+    // The composer travels with the tab. Its draft swap is programmatic session state, not a reason to
+    // alter this session's scroll intent, so exclude that height change from composer resize anchoring.
+    if(switching){
+      this.still(() => {
+        const jumps = places([this.down, this.up]);
+        this.editor.loadDraft(klaxId);
+        slide(jumps);
+        this.rebaselineComposerResize();
+      });
+      const look = this.lifting && this.composer.nextElementSibling;
+      if(look?.classList.contains("ghost")) this.lifting.move(look); // the former draft dissolves in the moving field
+    }
+    this.onSelect(klaxId);
+    if(!loaded[klaxId]){
+      this.stick = false;
+      this.showTranscriptStatus("Загрузка истории…");
+      // Not yet loaded: load first (loadTranscript seeds readThrough from the server and then
+      // positions the view — jump to the divider if unread, else the bottom).
+      const load = loadTranscript(klaxId);
+      setTimeout(drawn, MOTION_MS); // the previous session stays for a quick load
+      await load;
+      drawn();
+    } else {
+      // While its window is refreshed in place the log still shows another session: keep it hidden.
+      this.showTranscriptStatus(refreshing[klaxId] && this.shownSession !== klaxId ? "Загрузка истории…" : "");
+      // Already loaded: returning to unread jumps to the "новые сообщения" divider, else the bottom.
+      const hadUnread = rawUnreadCount(klaxId) > 0;
+      if(hadUnread) this.jumpToUnread(klaxId);
+      this.stick = !hadUnread;
+      refreshStrip();
+      this.rerenderStructural(klaxId, true);
+      if(!hadUnread && this.shownSession === klaxId) this.restoreScroll(klaxId);
+      drawn();
+    }
+  }
+
+  // selectLater starts a selection without making the caller wait for the transcript. The selection
+  // itself (which tab is active, its draft, the address bar) happens synchronously inside; only the
+  // fetch is left running, and its own render path is guarded on the session still being active.
+  selectLater(klaxId){
+    // Transcript and API failures are already absorbed inside loadTranscript, so anything surfacing
+    // here is a programming or DOM error — swallowing it silently would hide a real bug.
+    this.selectSession(klaxId).catch(e => console.error("klax: select session", klaxId, e));
+  }
+
+  // leaveActive / dropActive are the TWO ways this window stops showing the active session, and the
+  // difference between them is what survives. A session that merely left the current scope still
+  // exists — another window may be typing in it — so its scroll position and, above all, the text
+  // sitting in the composer are banked first; `selectSession` cannot do it for us, since it only saves
+  // while `active` is still set. A session that is genuinely gone is torn down instead.
+  leaveActive(){
+    if(!this.active) return;
+    this.clearBadgeDelay();
+    this.rememberScroll(this.active); this.editor.saveDraft(this.active);
+    this.active = "";
+  }
+  dropActive(){
+    if(!this.active) return;
+    this.clearBadgeDelay();
+    dropDraft(this.active);
+    this.active = "";
+  }
+
+  // toggleToBottom shows the down-arrow affordance only when the user has scrolled up.
+  toggleToBottom(){ const b = this.down; if(b) b.classList.toggle("hidden", !loaded[this.active] || this.atBottom()); }
 }
 
 function loadTranscript(klaxId){
@@ -496,7 +1114,7 @@ async function fetchTranscript(klaxId){
       moreFor[klaxId] = !!data.more;
     }
   } catch(err){
-    if(klaxId === active && req === winReq[klaxId]) showTranscriptStatus("Не удалось загрузить историю", true);
+    if(klaxId === chat.active && req === winReq[klaxId]) chat.showTranscriptStatus("Не удалось загрузить историю", true);
     return;
   } finally { endLoad(klaxId, e, data); }
   if(!data) return;
@@ -511,18 +1129,18 @@ async function fetchTranscript(klaxId){
     await ensureLineLoaded(klaxId); // guarantee the unread line + KEEP_ABOVE context are in the window
     if(!sessionList.some(s => s.klax_id === klaxId) || req !== winReq[klaxId]) return;
     loaded[klaxId] = true;
-    if(klaxId === active){
-      showTranscriptStatus();
-      if(rawUnreadCount(klaxId) > 0){ stick = false; jumpToUnread(klaxId); }
-      else { markRead(klaxId); stick = true; }
+    if(klaxId === chat.active){
+      chat.showTranscriptStatus();
+      if(rawUnreadCount(klaxId) > 0){ chat.stick = false; chat.jumpToUnread(klaxId); }
+      else chat.stick = true;
       refreshStrip();
     }
-    rerenderStructural(klaxId, true);
+    chat.rerenderStructural(klaxId, true);
     // (No explicit capWindow here: positioning above fires a scroll event that re-caps once the DOM
     // is real; capWindow's fits-the-viewport guard needs that real geometry to avoid dropping visible
     // rows on a fresh/short load.)
   } catch(err){
-    if(klaxId === active) showTranscriptStatus("Не удалось загрузить историю", true);
+    if(klaxId === chat.active) chat.showTranscriptStatus("Не удалось загрузить историю", true);
   }
 }
 
@@ -572,43 +1190,23 @@ async function refreshWindow(klaxId, attempt = 0){
   try { await ensureLineLoaded(klaxId); } catch(err){}
   if(refreshing[klaxId] !== req) return;
   delete refreshing[klaxId];
-  const anchor = klaxId === active && shownSession === klaxId && !stick ? viewAnchor() : null;
-  if(klaxId === active) showTranscriptStatus();
-  rerenderStructural(klaxId, true);
-  if(anchor) restoreAnchor(anchor);
-}
-
-// viewAnchor records the first message visible in the log and its offset from the log's top;
-// restoreAnchor scrolls so that message is back at the same offset.
-function viewAnchor(){
-  const log = document.getElementById("log"), col = logcol();
-  if(!log || !col) return null;
-  const top = log.getBoundingClientRect().top;
-  for(const el of col.children){
-    if(el.dataset && /^turn:/.test(el.dataset.renderKey || "") && el.getBoundingClientRect().bottom > top) return { key: el.dataset.renderKey, offset: el.getBoundingClientRect().top - top };
-  }
-  return null;
-}
-function restoreAnchor(a){
-  const log = document.getElementById("log"), col = logcol();
-  if(!log || !col) return;
-  for(const el of col.children){
-    if(el.dataset && el.dataset.renderKey === a.key){
-      log.scrollTop += el.getBoundingClientRect().top - log.getBoundingClientRect().top - a.offset;
-      return;
-    }
-  }
+  const active = klaxId === chat.active, shown = active && chat.shownSession === klaxId;
+  const anchor = shown && !chat.stick && chat.viewAnchor();
+  if(active) chat.showTranscriptStatus();
+  chat.rerenderStructural(klaxId, true);
+  if(anchor) chat.restoreAnchor(anchor);
+  else if(active && !shown && !rawUnreadCount(klaxId)) chat.restoreScroll(klaxId); // selected while on its way
+  if(active) chat.resumeRead();
+  refreshStrip(); // the events already in the window do not repaint the counts
 }
 
 // loadOlder pages in the previous CAP-group page and merges it. `showTop` (the manual "load earlier"
 // button) reveals the just-loaded rows at the top of the viewport; otherwise (scroll-driven auto-load)
-// the viewport is kept stable by nudging the scroll by the added height. Guarded against overlap.
+// the first visible turn stays in its place. Guarded against overlap.
 async function loadOlder(klaxId, showTop){
   // Nothing older, a page already in flight, or a window on its way that will replace the range.
   if(!moreFor[klaxId] || loadingOlder[klaxId] || !model.has(klaxId) || (loading[klaxId] || []).some(l => l.before === null)) return;
   const token = loadingOlder[klaxId] = {};
-  const log = document.getElementById("log");
-  const oldH = (klaxId === active && log) ? log.scrollHeight : 0;
   const req = winReq[klaxId], before = model.rangeStart(klaxId);
   const e = beginLoad(klaxId, before);
   let data = null;
@@ -618,14 +1216,13 @@ async function loadOlder(klaxId, showTop){
     if(!data) return;
     model.loadPage(klaxId, data);
     moreFor[klaxId] = !!data.more;
-    if(klaxId === active && loaded[klaxId] && !refreshing[klaxId]){
-      const prev = stick; stick = false; // never snap to the bottom after loading old history
-      rerenderStructural(klaxId, true);
-      stick = prev;
-      if(log){
-        if(showTop) log.scrollTop = 0;                   // button: show the older rows just loaded (not off-screen above)
-        else log.scrollTop += log.scrollHeight - oldH;   // scroll-driven: keep the current view stable
-      }
+    if(klaxId === chat.active && loaded[klaxId] && !refreshing[klaxId]){
+      const prev = chat.stick, anchor = !showTop && chat.viewAnchor();
+      chat.stick = false; // never snap to the bottom after loading old history
+      chat.rerenderStructural(klaxId, true);
+      chat.stick = prev;
+      if(showTop) chat.log.scrollTop = 0;         // button: show the older rows just loaded (not off-screen above)
+      else if(anchor) chat.restoreAnchor(anchor); // scroll-driven: keep the current view stable
     }
   } catch(err){
     if(!loaded[klaxId]) throw err;
@@ -635,9 +1232,7 @@ async function loadOlder(klaxId, showTop){
   }
 }
 
-// rawUnreadCount is the true unread model (line-to-bottom): it drives the in-log divider,
-// the jump target, AND the tab badge — so the active tab shows its real remaining count and
-// counts down as the reader advances, and badge, title, and divider always agree.
+// Reading, navigation and the divider always use the full count.
 function rawUnreadCount(klaxId){
   const base = readThrough[klaxId];
   if(base === undefined) return 0;
@@ -676,7 +1271,8 @@ function bubblesAbove(klaxId, upto){
 // show far more than KEEP_ABOVE bubbles, so the bubble budget alone would drop VISIBLE rows and undo a
 // manual "load earlier" (contract B4). A background tab has no viewport, so it is bounded by the
 // bubble budget once large. Unread/line/divider/badge are never disturbed (evicted rows are read →
-// rawUnreadCount unchanged); whole turn groups are evicted and the held range starts after them.
+// rawUnreadCount unchanged); whole turn groups are evicted and the held range starts after them. On
+// the screen nothing moves: their room stays above the others (Chat.room).
 // Callers run this only with a CURRENT DOM (post-render / scroll), never on the pre-render model.
 function capWindow(klaxId){
   if(!klaxId || readThrough[klaxId] === undefined || refreshing[klaxId]) return 0; // no watermark yet — cannot prove a row is read
@@ -685,11 +1281,11 @@ function capWindow(klaxId){
   const fu = firstUnreadRow(klaxId); // NEVER evict at/after the unread line
   let held = 0, cut = fu; // bubble budget: how many top read rows "keep ≥ KEEP_ABOVE bubbles" allows dropping
   while(cut > 0 && held < KEEP_ABOVE){ cut--; held += rowBubbles(arr[cut]); }
-  if(klaxId === active){
+  if(klaxId === chat.active){
     // WHERE (active tab only): additionally bound the cut to rows whose element is ENTIRELY off-screen
     // above the viewport (+1-screen buffer), so a tall/zoomed-out viewport showing > KEEP_ABOVE bubbles
     // never loses VISIBLE rows. The viewport rule narrows WHERE we may cut; it does not change WHEN.
-    const log = document.getElementById("log"), col = logcol();
+    const log = chat.log, col = chat.col;
     if(!log || !col) return 0;
     const cutoff = log.getBoundingClientRect().top - log.clientHeight; // a row whose bottom is above this is off-screen
     let vp = 0, ri = 0; // DOM message elements are model rows in order; skip the #more button + the divider
@@ -705,139 +1301,25 @@ function capWindow(klaxId){
   if(removed > 0) moreFor[klaxId] = true;
   return removed;
 }
-// ensureLineLoaded guarantees the unread line (plus ≥ KEEP_ABOVE bubbles of read context above it) is
-// actually in the window after an initial fetch: if the first page landed entirely below the line
-// (lots of unread, so the line sits older than the page), pull older pages until the line + its
-// context are loaded. Bounded by a guard so a never-read session cannot loop the whole transcript in.
+// ensureLineLoaded brings the unread line (plus ≥ KEEP_ABOVE bubbles of read context above it) into the
+// window after an initial fetch: if the first page landed entirely below the line (lots of unread, so
+// the line sits older than the page), pull older pages until the line + its context are loaded. Bounded
+// by a guard so a never-read session cannot loop the whole transcript in: what is unread above that
+// window counts as skipped once a later event is read.
 async function ensureLineLoaded(klaxId){
   let guard = 0;
   while(sessionList.some(s => s.klax_id === klaxId) && moreFor[klaxId] && bubblesAbove(klaxId, firstUnreadRow(klaxId)) < KEEP_ABOVE && guard++ < 25){
     await loadOlder(klaxId);
   }
 }
-function resetReadScroll(){
-  releaseBottomJump();
-  clearTimeout(readScrollTimer);
-  readScrollTimer = 0; readScrollReady = 0; readTouching = false;
-}
-
-function initReadTouch(log){
-  log.addEventListener("touchstart", () => {
-    resetReadScroll();
-    readOnScroll = true;
-    readTouching = true;
-  }, { passive: true });
-  const releaseTouch = () => { readTouching = false; scheduleReadProgress(); };
-  document.addEventListener("touchend", e => { if(readTouching && !e.touches.length) releaseTouch(); }, { passive: true });
-  document.addEventListener("touchcancel", () => { if(readTouching) releaseTouch(); }, { passive: true });
-}
-
-// Read-driven DOM changes wait for a quiet scroll and a released touch, and never overlap live motion.
-function scheduleReadProgress(){
-  clearTimeout(readScrollTimer);
-  readScrollReady = 0;
-  const klaxId = active;
-  readScrollTimer = setTimeout(() => {
-    readScrollTimer = 0;
-    if(klaxId !== active || readTouching || !loaded[klaxId] || !documentVisible()) return;
-    readScrollReady = klaxId;
-    flushReadProgress();
-  }, SCROLL_IDLE_MS);
-}
-
-function flushReadProgress(){
-  if(liveBusy || bottomJumpFrame || !readScrollReady) return;
-  const klaxId = readScrollReady;
-  readScrollReady = 0;
-  if(klaxId !== active || readTouching || !loaded[klaxId] || !documentVisible()) return;
-  const log = document.getElementById("log");
-  if(log) settleReadProgress(log);
-}
-
-function settleReadProgress(log){
-  const bottom = atBottom();
-  if((readOnScroll || bottom) && active && documentVisible()){
-    const oldTop = log.scrollTop;
-    const oldHeight = log.scrollHeight;
-    const advanced = !bottom && advanceReadThroughPastViewport(log);
-    if(bottom){
-      const read = markRead(active);
-      const capped = capWindow(active) > 0;
-      if(read || capped){
-        refreshStrip();
-        commitLive(active);
-      }
-    } else if(advanced){
-      refreshStrip();
-      rerenderStructural(active);
-      log.scrollTop = oldTop + (log.scrollHeight - oldHeight);
-      scrollTopFor[active] = log.scrollTop;
-    }
-  }
-}
-
-function advanceReadThroughPastViewport(log){
-  if(!active || readThrough[active] === undefined || !log || inReadGrace(active)) return false;
-  const top = log.getBoundingClientRect().top;
-  let next = readThrough[active];
-  log.querySelectorAll("[data-pos]").forEach(el => {
-    const p = parseInt(el.dataset.pos || "0", 10) || 0;
-    if(p > next && el.getBoundingClientRect().bottom < top + 1) next = p;
-  });
-  if(next <= readThrough[active]) return false;
-  readThrough[active] = next;
-  if(rawUnreadCount(active) === 0) delete unreadJump[active];
-  else startReadGrace(active);
-  reportRead(active);
-  return true;
-}
-// badgeCount is the number a tab shows: the client's precise count for a LOADED tab, or the
-// server's unread (from the sessions snapshot) for a tab not yet loaded in this client — so a
-// never-opened / background session still shows a badge (finding B).
+// Tabs, groups, folders and the page title share the same displayed count.
 function badgeCount(klaxId){
+  if(klaxId === chat.active && chat.badgeTimer) return 0;
   if(loaded[klaxId]) return rawUnreadCount(klaxId);
   const s = sessionList.find(x => x.klax_id === klaxId);
   return (s && s.unread) || 0;
 }
 
-async function selectSession(klaxId){
-  const switching = active !== klaxId;
-  if(active && switching){ rememberScroll(active); saveDraft(active); }
-  if(active && switching && documentVisible() && stick){
-    markRead(active, true);
-  }
-  if(switching) resetReadScroll();
-  active = klaxId;
-  if(switching && selectionInLog(logcol())) window.getSelection().removeAllRanges();
-  // The composer travels with the tab. Its draft swap is programmatic session state, not a reason to
-  // alter this session's scroll intent, so exclude that height change from composer resize anchoring.
-  if(switching){ loadDraft(klaxId); rebaselineComposerResize(); }
-  writeHash(klaxId);
-  // Persist the viewed tab per-browser AND per-scope so a FRESH open (no URL hash — bookmark, new
-  // tab, base URL) restores it instead of falling back to the first tab, and so a root window and a
-  // group window don't fight over one remembered tab. Cheap; survives reloads and restarts.
-  try { localStorage.setItem(storageKey(), klaxId); } catch(e){}
-  refreshStrip();
-  focusComposer();
-  if(!loaded[klaxId]){
-    stick = false;
-    showTranscriptStatus("Загрузка истории…");
-    // Not yet loaded: load first (loadTranscript seeds readThrough from the server and then
-    // positions the view — jump to the divider if unread, else the bottom).
-    await loadTranscript(klaxId);
-  } else {
-    // While its window is refreshed in place the log still shows another session: keep it hidden.
-    showTranscriptStatus(refreshing[klaxId] && shownSession !== klaxId ? "Загрузка истории…" : "");
-    // Already loaded: returning to unread jumps to the "новые сообщения" divider, else the bottom.
-    const hadUnread = rawUnreadCount(klaxId) > 0;
-    if(hadUnread) jumpToUnread(klaxId);
-    else markRead(klaxId);
-    stick = !hadUnread;
-    refreshStrip();
-    rerenderStructural(klaxId, true);
-    if(!hadUnread) restoreScroll(klaxId);
-  }
-}
 
 // onSessionsList is the SINGLE reconcile path for both the snapshot and the live `sessions` event:
 // it redraws the strip and, if the active session left this window (closed anywhere, or dropped out
@@ -876,30 +1358,30 @@ async function onSessionsList(list){
         readThrough[s.klax_id] = p;
         if(loaded[s.klax_id]){
           affected.add(s.klax_id);
-          if(s.klax_id === active) activeReadAdvanced = true;
+          if(s.klax_id === chat.active) activeReadAdvanced = true;
         }
       }
     }
   }
   const visible = filterScope(list);
-  if(active && !visible.some(s => s.klax_id === active)){
+  if(chat.active && !visible.some(s => s.klax_id === chat.active)){
     // The viewed session left THIS window's scope. Two different events land here and they are not
     // the same loss: a session closed anywhere is gone for good (tear its state down), while one
     // that merely lost the group still exists and another window may be working in it — so keep its
     // model and, above all, its composer draft. Either way focus its neighbour in the OLD visible
     // order: the same rule as closing a tab here, now shared by every way a tab can leave.
-    const gone = !list.some(s => s.klax_id === active);
-    const next = neighborIn(filterScope(oldList), active, visible);
-    if(gone) dropActive();
-    else leaveActive(); // still exists elsewhere: bank what is in the composer before letting go
-    if(next) selectLater(next); // not awaited: `active` is set synchronously, the transcript follows
+    const gone = !list.some(s => s.klax_id === chat.active);
+    const next = neighborIn(filterScope(oldList), chat.active, visible);
+    if(gone) chat.dropActive();
+    else chat.leaveActive(); // still exists elsewhere: bank what is in the composer before letting go
+    if(next) chat.selectLater(next); // not awaited: `active` is set synchronously, the transcript follows
   }
   if(pendingSelect && list.some(s => s.klax_id === pendingSelect)){
     const c = pendingSelect;
     pendingSelect = "";
-    if(c !== active) selectLater(c);
+    if(c !== chat.active) chat.selectLater(c);
   }
-  if(!active && visible.length){
+  if(!chat.active && visible.length){
     // Restore priority: explicit URL hash → this scope's last-viewed tab (localStorage) →
     // the server's active flag (writers only; a viewer starts from the top) → first tab. Both
     // remembered ids fall through if that session was since closed (find returns undefined), so a
@@ -911,49 +1393,27 @@ async function onSessionsList(list){
     try { stored = localStorage.getItem(storageKey()) || ""; } catch(e){}
     const want = parseHash().klax_id || stored;
     const a = visible.find(s => s.klax_id === want) || (!isReadOnly() && visible.find(s => s.active)) || visible[0];
-    if(a) selectLater(a.klax_id);
+    if(a) chat.selectLater(a.klax_id);
   }
-  reconcileSessions(visible, active);
+  strip.reconcileSessions(visible, chat.active);
+  maybeRefreshSettings();
   renderChip(list, badgeCount);
   // A cross-tab read advance is a DISCRETE change: start the live animation immediately so the
   // marker never lags the badge. commitLive owns the full divider-collapse sequence, including the
   // post-fade merge when the unread line used to split one bubble.
-  if(activeReadAdvanced && loaded[active]) commitLive(active);
-  else if(affected.has(active) && loaded[active]) scheduleLiveRerender(active);
+  if(activeReadAdvanced && loaded[chat.active]) chat.commitLive(chat.active);
+  else if(affected.has(chat.active) && loaded[chat.active]) chat.scheduleLiveRerender(chat.active);
   setEmptyScope(!visible.length);
 }
 
-// selectLater starts a selection without making the caller wait for the transcript. The selection
-// itself (which tab is active, its draft, the address bar) happens synchronously inside; only the
-// fetch is left running, and its own render path is guarded on the session still being active.
-function selectLater(klaxId){
-  // Transcript and API failures are already absorbed inside loadTranscript, so anything surfacing
-  // here is a programming or DOM error — swallowing it silently would hide a real bug.
-  selectSession(klaxId).catch(e => console.error("klax: select session", klaxId, e));
-}
-
-// leaveActive / dropActive are the TWO ways this window stops showing the active session, and the
-// difference between them is what survives. A session that merely left the current scope still
-// exists — another window may be typing in it — so its scroll position and, above all, the text
-// sitting in the composer are banked first; `selectSession` cannot do it for us, since it only saves
-// while `active` is still set. A session that is genuinely gone is torn down instead.
-function leaveActive(){
-  if(!active) return;
-  rememberScroll(active); saveDraft(active);
-  active = "";
-}
-function dropActive(){
-  if(!active) return;
-  markRead(active); dropDraft(active);
-  active = "";
-}
 // forgetSession drops a gone session's model, loads and pending events; a load or retry still in
 // flight sees its request superseded and stops.
 function forgetSession(c){
+  if(c === chat.active) chat.clearBadgeDelay();
   winReq[c] = (winReq[c] || 0) + 1;
   model.drop(c);
-  clearReadReport(c); clearReadGrace(c);
-  delete readThrough[c]; delete readSaved[c]; delete readSending[c]; delete readFailing[c]; delete unreadJump[c];
+  clearReadReport(c);
+  delete readThrough[c]; delete readSaved[c]; delete readSending[c]; delete readFailing[c]; delete chat.unreadJump[c];
   delete loaded[c]; delete loading[c]; delete refreshing[c]; delete buffered[c]; delete skips[c];
 }
 
@@ -962,14 +1422,13 @@ function forgetSession(c){
 // TOGGLES visibility — the log DOM is left intact so returning to a populated scope re-renders from
 // the model instead of rebuilding from scratch.
 function setEmptyScope(on){
-  document.body.classList.toggle("emptyscope", !!on);
-  const box = document.getElementById("scopeempty");
-  if(!box) return;
-  const name = currentScope().name;
-  box.innerHTML = !on ? "" :
-    (currentScope().kind === "builtin"
-      ? 'Вид «' + esc(name) + '» ещё не реализован.'
-      : 'В группе «' + esc(name) + '» нет сессий.');
+  if(document.body.classList.contains("emptyscope") !== on){ chat.dissolveView(); dissolve(modules.composer); }
+  document.body.classList.toggle("emptyscope", on);
+  const box = chat.empty;
+  if(!box || !on) return; // the text stays while it fades out
+  const {kind, name} = currentScope();
+  box.textContent = kind === "root" ? "Нет сессий" :
+    kind === "builtin" ? "Вид «" + name + "» ещё не реализован." : "В группе «" + name + "» нет сессий.";
 }
 
 // bootState loads the session snapshot and samples system status.
@@ -991,7 +1450,7 @@ async function bootState(){
 // loads the ones that were loading. Startup is a resync with nothing held.
 async function resync(){
   for(const c of Object.keys(loaded).filter(k => loaded[k]).concat(Object.keys(loading))) restoreAfterResync.add(c);
-  if(active) restoreAfterResync.add(active);
+  if(chat.active) restoreAfterResync.add(chat.active);
   for(const c of restoreAfterResync) winReq[c] = (winReq[c] || 0) + 1;
   for(const m of [loading, buffered, skips, transcriptLoads, loadingOlder, refreshing]) for(const k of Object.keys(m)) delete m[k];
   after = "";
@@ -1001,7 +1460,7 @@ async function resync(){
   for(const c of keep){
     if(!sessionList.some(s => s.klax_id === c)) continue;
     if(loaded[c] && model.has(c)) refreshWindow(c);
-    else if(c === active) selectLater(c);
+    else if(c === chat.active) chat.selectLater(c);
     else loadTranscript(c);
   }
 }
@@ -1042,6 +1501,10 @@ function routeSessionEvent(ev){
 }
 
 function applySessionEvents(klaxId, evs){
+  // An event batch can update the tab strip before the next timeline paint.
+  const canDelay = evs.length && klaxId === chat.active && klaxId === chat.shownSession &&
+    loaded[klaxId] && !refreshing[klaxId] && !chat.covered && documentVisible() &&
+    !chat.badgeTimer && !rawUnreadCount(klaxId);
   for(const ev of evs){
     if(!model.has(klaxId)) continue;
     const o = eventOrd(ev);
@@ -1050,6 +1513,7 @@ function applySessionEvents(klaxId, evs){
     else if(!model.applyGroup(klaxId, ev.group)){ reloadWindow(klaxId); return; }
     affectedNow.add(klaxId);
   }
+  if(canDelay && rawUnreadCount(klaxId)) chat.delayBadge();
 }
 
 function flushAffected(){
@@ -1069,19 +1533,15 @@ function onNoticeEvent(text){
   showNotice(t);
 }
 
-// toggleToBottom shows the down-arrow affordance only when the user has scrolled up.
-function toggleToBottom(){ const b = document.getElementById("tobottom"); if(b) b.classList.toggle("hidden", !loaded[active] || atBottom()); }
-
-// setDegraded turns the top-left logo amber while the live channel is down (the poll loop
-// is failing and backing off) and restores it on the next good poll — an explicit,
-// always-visible "нет соединения" state so a silently frozen UI is never mistaken for idle.
+// setDegraded turns the logo and the send button amber while the live channel is down (the poll loop is
+// failing and backing off) and restores them on the next good poll — an explicit "нет соединения" state
+// so a silently frozen UI is never mistaken for idle.
 function setDegraded(on){
-  const logo = document.querySelector("#bar .logo");
-  if(!logo) return;
-  logo.classList.toggle("degraded", on);
-  const button = document.getElementById("sysbtn");
-  const label = on ? "klax — нет соединения с сервером" : "klax — состояние системы";
-  if(button){ button.setAttribute("aria-label", label); button.title = label; }
+  document.body.classList.toggle("degraded", on);
+  const button = modules.system;
+  button.title = "klax — " + (on ? "нет соединения с сервером" : "интерфейс и состояние системы");
+  button.setAttribute("aria-label", button.title);
+  chat.editor.updateComposerAccess(isReadOnly());
 }
 
 // the poll host events.js drives
@@ -1092,18 +1552,8 @@ const host = {
   onAffected: set => {
     for(const c of set){
       if(!loaded[c]) continue;
-      if(c === active){
-        if(documentVisible() && (stick || bottomJumpFrame)){
-          markRead(c);
-          // NOTE: capWindow is NOT called here — the live render below runs later and the DOM is still
-          // pre-update, so a viewport measurement would be stale. The stickToBottom in that render
-          // fires a scroll event → the scroll handler re-caps with a CURRENT DOM.
-        } else if(rawUnreadCount(c) > 0){
-          stick = false;
-          startReadGrace(c);
-        }
-        scheduleLiveRerender(c);
-      } else {
+      if(c === chat.active) chat.scheduleLiveRerender(c);
+      else {
         capWindow(c); // background loaded tab: no viewport → bound its model (read rows only) so switching to it is cheap
       }
     }
@@ -1123,11 +1573,12 @@ const host = {
 // chip (its outside-this-group counter and the menu's per-group numbers) — from the same
 // client-side count, in one call. Repainting only the strip made the two disagree until the next
 // server broadcast: badges dropped the moment you read, the chip kept the stale number.
-function refreshStrip(){ updateComposerAccess(activeReadOnly()); renderTabs(active); renderChip(sessionList, badgeCount); }
+function refreshStrip(){ chat.editor.updateComposerAccess(isReadOnly()); strip.renderTabs(chat.active); renderChip(sessionList, badgeCount); }
 
 // A new session is selected once the strip carries it.
 async function onNewSession(klaxId){
-  if(sessionList.some(s => s.klax_id === klaxId)) await selectSession(klaxId);
+  closeDrawer();
+  if(sessionList.some(s => s.klax_id === klaxId)) await chat.selectSession(klaxId);
   else pendingSelect = klaxId;
 }
 // The neighbour rule itself lives in selection.js so it can be tested without the UI; here it is
@@ -1137,113 +1588,135 @@ async function afterClose(klaxId){
   // Closing the ACTIVE tab focuses its neighbor (left, else right) — not a jump to the first tab.
   // Closing a background tab never moves focus. Compute the neighbor while `closed` is still in the
   // strip order, and select it before the strip update so onSessionsList keeps it.
-  const wasActive = klaxId === active;
+  const wasActive = klaxId === chat.active;
   const next = wasActive ? neighborKlaxId(klaxId) : "";
-  forgetSession(klaxId); markRead(klaxId); dropDraft(klaxId, true);
+  forgetSession(klaxId); dropDraft(klaxId, true);
   if(wasActive){
-    active = "";
-    if(next) await selectSession(next);
+    chat.active = "";
+    if(next) await chat.selectSession(next);
   }
 }
 
-function start(){
+// The on-screen keyboard covers a part of the page. While the composer has the focus, the app takes the rest
+// and stays in sight as a whole. iOS would shift the page up to the field, and the header off the screen,
+// unless it is told not to: of the focus calls of one tap Safari 26 obeys the first, Safari 27 the last.
+// A zoomed page is left to the browser.
+function initKeyboard(app){
+  const input = chat.editor.input, view = window.visualViewport, {body} = document;
+  if(!view) return;
+  const zoomed = () => view.scale > 1.01;
+  // The page hears of the keyboard when that is half-way up. So the height comes from the last time, by the width of the page.
+  let heights = {}, margins = "", coming = 0, touched = 0;
+  try { heights = JSON.parse(localStorage.getItem("klax_keyboard")) || {}; } catch(e){}
+  const know = height => {
+    if((heights[body.clientWidth] || 0) === height) return;
+    heights[body.clientWidth] = height;
+    try { localStorage.setItem("klax_keyboard", JSON.stringify(heights)); } catch(e){}
+  };
+  const covered = () => document.activeElement === input && !zoomed() ? body.clientHeight - view.height : 0;
+  const fit = (start, calm) => {
+    let keys = covered();
+    if(keys > 1){ know(keys); expect(false); }
+    else if(coming) keys = heights[body.clientWidth];
+    const shift = Math.max(0, view.pageTop);
+    const next = keys > 1 ? `${shift}px max(0px, ${keys - shift}px - env(safe-area-inset-bottom, 0px))` : "";
+    if(next === margins) return;
+    margins = next;
+    chat.lift(app, margins, start, calm);
+  };
+  const expect = on => {
+    clearTimeout(coming);
+    coming = on && setTimeout(() => {
+      coming = 0;
+      know(0); // the device has a keyboard of its own
+      fit(performance.now());
+    }, 1000);
+  };
+  for(const type of ["mousedown", "click"]) input.addEventListener(type, () => {
+    if(!zoomed() && !input.readOnly) input.focus({preventScroll:true});
+  });
+  // The keyboard of iOS sets off so many ms after the event, or before it when the news comes from the system: its own ✓
+  // or a new size. When it leaves, the page lets it go first and follows from its place, without a jump. After a tap on
+  // the page the eyes are on the chat, and there it goes down calmly: at the speed of the keyboard the text would jerk.
+  input.addEventListener("focus", e => { expect(!input.readOnly && !zoomed()); fit(e.timeStamp + 12); });
+  input.addEventListener("blur", e => { expect(false); fit(undefined, e.timeStamp - touched < 400); });
+  document.addEventListener("pointerup", e => { touched = e.timeStamp; }, true);
+  for(const type of ["resize", "scroll"]) view.addEventListener(type, e => fit(e.timeStamp - 35));
+}
+
+function start(user){
   pendingOutboxRecovery = outboxList();
-  document.getElementById("newtab").classList.toggle("hidden", isReadOnly());
-  updateComposerAccess(isReadOnly());
+  modules.new.classList.toggle("hidden", isReadOnly());
   setScope(parseHash().scope); // the address bar decides the scope before the first strip render
   document.getElementById("gate").classList.add("hidden");
-  const app = document.getElementById("app"); if(app) app.classList.add("active");
-  initSystem({ notice: showNotice });
-  initDebug({ notice: showNotice });
-  initCompose({
-    getActive, readOnly: activeReadOnly, notice: showNotice,
-    onAfterSend: () => { releaseBottomJump(); stick = true; refreshStrip(); stickToBottom(); },
-  });
-  initTabs({ select: selectSession, onNew: onNewSession, afterClose, notice: showNotice, unread: badgeCount,
-             focus: focusComposer, allSessions: () => sessionList });
-  // Delegated copy affordances: the copied object flashes, not the button.
-  const lw = document.getElementById("log");
-  if(lw) lw.addEventListener("click", e => {
-    const target = e.target.closest && e.target.closest(".copy, .mcopy, .body code");
-    if(target){
-      let text, flash;
-      if(target.classList.contains("mcopy")){
-        const msg = target.closest(".msg");
-        if(msg) text = msg._raw;
-        flash = msg;
-      } else if(target.classList.contains("copy")){
-        const pre = target.closest("pre");
-        const code = pre && pre.querySelector("code");
-        if(code) text = code.textContent || "";
-        flash = pre;
-      } else {
-        if(target.closest("pre")) return;
-        const sel = window.getSelection && window.getSelection();
-        if(sel && !sel.isCollapsed) return;
-        text = target.textContent || "";
-        flash = target;
-      }
-      if(text === undefined) return;
-      copyText(text, () => flashCopied(flash));
-      return;
+  const app = document.getElementById("app");
+  const preference = viewPreference(user, isReadOnly());
+  initDialogs(syncCover);
+  initShortScroll();
+  window.addEventListener("resize", syncCover);
+  let current = classic;
+  initSystem(modules.system, { notice: showNotice, current: () => current, onView });
+  strip.loadPins = () => preference.pins(current);
+  strip.savePins = pins => {
+    try { preference.savePins(current, pins); }
+    catch(_){ showNotice("Не удалось сохранить закрепление в браузере.", "warning"); }
+  };
+  strip.onFolded = () => preference.saveClosed(current, strip.closed);
+  function setView(preset){
+    if(current === preset) return;
+    closeChipMenu();
+    mountLayout(app, document.getElementById("modules"), preset, modules);
+    current = preset;
+    strip.sections = preset.sections;
+    strip.pins = preference.pins(preset);
+    strip.closed = preference.closed(preset);
+    strip.setFolders(preset.sections ? modules : null);
+    if(preset.sections){
+      modules.filters.appendChild(modules.theme);
+      modules.toggle.onclick = () => {
+        const focused = document.activeElement === modules.toggle;
+        chat.preserveReadingPosition(() => {
+          if(modules.dismiss.getClientRects().length) app.classList.toggle("panel-open");
+          else preference.saveHidden(preset, app.classList.toggle("panel-hidden"));
+          syncCover();
+        }, modules.sessions.parentElement);
+        if(focused && modules.toggle.closest("[inert]")) modules.system.focus({preventScroll:true});
+      };
+      modules.dismiss.onclick = closeDrawer;
+      modules.dismiss.ontransitionend = syncCover;
     }
-    const msg = e.target.closest && e.target.closest(".msg.has-actions");
-    const sel = window.getSelection && window.getSelection();
-    const interactive = e.target.closest && e.target.closest("a, button, input, textarea, select, label");
-    if(!msg || interactive || (sel && !sel.isCollapsed)) return;
-    const show = !msg.classList.contains("show-actions");
-    lw.querySelectorAll(".msg.show-actions").forEach(el => el.classList.remove("show-actions"));
-    if(show) msg.classList.add("show-actions");
-  });
-  document.addEventListener("click", e => {
-    if(e.target.closest && e.target.closest("#log .msg.has-actions")) return;
-    document.querySelectorAll("#log .msg.show-actions").forEach(el => el.classList.remove("show-actions"));
-  });
-  const log = document.getElementById("log");
-  const allowReadOnScroll = () => { readOnScroll = true; };
-  if(log){
-    log.addEventListener("wheel", () => { releaseBottomJump(); allowReadOnScroll(); }, { passive: true });
-    log.addEventListener("pointerdown", releaseBottomJump, { passive: true });
-    initReadTouch(log);
+    app.classList.remove("panel-open");
+    app.classList.toggle("panel-hidden", preference.hidden(preset));
+    syncCover();
+    strip.renderTabs(chat.active);
+    renderChip(sessionList, badgeCount);
   }
+  function onView(preset){
+    if(preset !== current) crossfade(() => chat.preserveReadingPosition(() => setView(preset)));
+    try { preference.save(preset); }
+    catch(_){ showNotice("Не удалось сохранить выбор интерфейса в браузере.", "warning"); }
+  }
+  setView(preference.preset);
+  app.classList.add("active");
+  window.addEventListener("pageshow", refreshSafariTint);
+  syncCover();
+  if(preference.invalid) showNotice("Неизвестный интерфейс. Открыта Классика.", "warning");
   document.addEventListener("keydown", e => {
-    if(e.defaultPrevented || e.target.closest("input, textarea, select, [contenteditable]")) return;
-    if(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) releaseBottomJump();
+    if(e.key !== "Escape" || e.isComposing || e.defaultPrevented || document.querySelector(".modal:not(.hidden), .scopemenu:not(.hidden)")) return;
+    closeDrawer();
   });
-  if(log) log.addEventListener("scroll", () => {
-    if(!loaded[active]) return;
-    if(bottomJumpFrame) return;
-    stick = atBottom();
-    if(active) scrollTopFor[active] = log.scrollTop;
-    // Auto-load older history: only while the user is scrolled UP (not `stick`) and nearing the top of
-    // what's loaded. The `!stick` guard is essential: when the whole window fits the viewport (short
-    // window / small screen) the view is simultaneously "at the bottom" (stick → capWindow evicts) AND
-    // "near the top" (scrollTop small) — without it, auto-load and capWindow ping-pong the same page
-    // forever. loadOlder is guarded + preserves the scroll position, so this stays a smooth scroll up.
-    if(active && !stick && log.scrollTop < 300 && moreFor[active] && !loadingOlder[active]) loadOlder(active);
-    scheduleReadProgress();
-    toggleToBottom();
+  initDebug({ notice: showNotice });
+  chat.mount(modules.composer);
+  initKeyboard(app);
+  initSettings({ onNew: onNewSession, afterClose, notice: showNotice,
+                 focus: () => chat.focusComposer(), allSessions: () => sessionList });
+  strip.mount();
+  modules.new.addEventListener("click", () => openDraft());
+  const th = modules.theme;
+  if(th) th.addEventListener("click", () => {
+    const from = document.documentElement.dataset.theme;
+    crossfade(() => applyTheme(from === "dark" ? "light" : "dark"), th, () => applyTheme(from));
   });
-  // Composer is a normal-flow flex sibling, so layout itself reserves its exact height in the same
-  // frame. The observer only enforces the canonical `stick` decision; it must never turn sticking on
-  // itself, because unread navigation and history restoration deliberately turn it off.
-  const composer = document.getElementById("composer");
-  if(composer && log && typeof ResizeObserver !== "undefined"){
-    let lastH = composer.offsetHeight;
-    rebaselineComposerResize = () => { lastH = composer.offsetHeight; };
-    new ResizeObserver(() => {
-      const h = composer.offsetHeight;
-      if(h === lastH) return;
-      lastH = h;
-      if(stick) stickToBottom();
-      else toggleToBottom();
-    }).observe(composer, { box: "border-box" });
-  }
-  const th = document.getElementById("theme");
-  document.querySelector("#transcriptstatus button").addEventListener("click", () => { if(active) selectLater(active); });
-  if(th) th.addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
-  const tb = document.getElementById("tobottom");
-  if(tb) bindButtonActivation(tb, jumpToBottom);
   // The hash is the window's address: a changed SCOPE is real navigation (re-filter the strip and
   // re-pick a tab), a changed tab within the same scope is just a selection.
   window.addEventListener("hashchange", async () => {
@@ -1256,46 +1729,65 @@ function start(){
       // session if the new scope holds it (root always does), so moving between a group and root
       // does not lose your place; failing both, the reconcile picks this scope's remembered tab.
       const explicit = !!p.klax_id && sessionList.some(s => s.klax_id === p.klax_id && inScope(s));
-      const keep = !explicit && !!active && sessionList.some(s => s.klax_id === active && inScope(s));
-      if(!keep) leaveActive();
+      const keep = !explicit && !!chat.active && sessionList.some(s => s.klax_id === chat.active && inScope(s));
+      if(!keep) chat.leaveActive();
       await onSessionsList(sessionList);
-      if(keep) writeHash(active);
+      if(keep) writeHash(chat.active);
       return;
     }
     // Same scope, no tab named: the menu's root link is a bare `#`, so landing here from root means
     // the address stopped identifying the viewed tab. Put it back rather than leave a URL that no
     // longer points at what is on screen.
-    if(!p.klax_id){ writeHash(active); return; }
-    if(p.klax_id !== active && sessionList.some(s => s.klax_id === p.klax_id && inScope(s))) selectSession(p.klax_id);
+    if(!p.klax_id){ writeHash(chat.active); return; }
+    if(p.klax_id !== chat.active && sessionList.some(s => s.klax_id === p.klax_id && inScope(s))) chat.selectSession(p.klax_id);
   });
-  document.addEventListener("keydown", e => {
-    if(["ArrowDown","PageDown","End"," "].includes(e.key)) allowReadOnScroll();
-  });
-  // Read-through advances only while the user can actually see the bottom. Hidden tabs
-  // stop advancing; foregrounding an unread active tab performs one jump to the divider.
   window.addEventListener("online", wakeChanges);
   document.addEventListener("visibilitychange", () => {
     if(document.visibilityState === "hidden"){
-      if(active && stick) markRead(active, true);
-      resetReadScroll();
+      chat.pauseRead();
+      chat.resetReadScroll();
       for(const klaxId of Object.keys(readThrough)) flushRead(klaxId);
     } else {
       wakeChanges();
-      if(active){
-        if(rawUnreadCount(active) > 0){
-          stick = false;
-          jumpToUnread(active);
-        } else {
-          markRead(active);
+      if(chat.active){
+        if(rawUnreadCount(chat.active) > 0){
+          chat.stick = false;
+          chat.jumpToUnread(chat.active);
         }
-        rerenderStructural(active);
+        chat.rerenderStructural(chat.active);
+        chat.resumeRead();
       }
     }
   });
   resync().catch(() => {}).finally(() => changesLoop(host)); // snapshot, then the live channel (POST /api/changes)
 }
 
+const modules = mountLayout(document.getElementById("app"), document.getElementById("modules"), classic);
+const chat = new Chat(modules.chat, klaxId => {
+  writeHash(klaxId);
+  try { localStorage.setItem(storageKey(), klaxId); } catch(e){}
+  refreshStrip();
+});
+// Only the mobile layout allocates a backdrop. Keep the chat covered through its fade-out.
+function syncCover(){
+  const main = modules.chat.parentElement;
+  const mask = modules.dismiss;
+  const mobile = !!mask?.getClientRects().length;
+  const open = !!mask?.closest(".panel-open");
+  if(mask?.isConnected) modules.sessions.parentElement.inert = mobile && !open;
+  const covered = main.inert;
+  main.inert = mobile && (open || getComputedStyle(mask).visibility === "visible");
+  if(covered && !main.inert && document.activeElement === document.body) chat.focusComposer();
+  chat.setCovered(!!main.closest("[inert]"));
+}
+function closeDrawer(){
+  document.getElementById("app").classList.remove("panel-open");
+  syncCover();
+}
+const strip = new TabStrip(modules.sessions, {
+  select: c => { closeDrawer(); chat.selectSession(c); }, unread: badgeCount
+});
+const { renderChip, closeChipMenu } = initGroups(modules.groups);
 applyTheme((() => { try { return localStorage.getItem("klax_theme2"); } catch(e){ return null; } })() || "light");
 injectEmojiFont();
 initAuth(start);
-window.addEventListener("pageshow", resetMobileComposerFocus);

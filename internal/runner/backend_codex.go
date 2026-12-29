@@ -26,21 +26,10 @@ func (b *CodexBackend) Name() string { return "codex" }
 
 func (b *CodexBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 	b.startedTools, b.answered = nil, false
-	var args []string
-
+	args := []string{"exec", "--json", "--skip-git-repo-check", "--sandbox", "danger-full-access"}
 	if opts.SessionID != "" {
 		// Resume existing session.
-		args = []string{"exec", "resume", opts.SessionID, "--json", "--skip-git-repo-check"}
-	} else {
-		args = []string{"exec", "--json", "--skip-git-repo-check"}
-	}
-
-	if opts.Sandbox == "" || opts.Sandbox == "off" {
-		if opts.SessionID != "" {
-			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
-		} else {
-			args = append(args, "--sandbox", "danger-full-access")
-		}
+		args = []string{"exec", "resume", opts.SessionID, "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"}
 	}
 
 	if opts.Model != "" {
@@ -48,10 +37,6 @@ func (b *CodexBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 	}
 	if opts.Effort != "" {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", opts.Effort))
-	}
-	if opts.AppendSystemPrompt != "" {
-		instructions, _ := json.Marshal(opts.AppendSystemPrompt)
-		args = append(args, "-c", "developer_instructions="+string(instructions))
 	}
 
 	// Prompt via stdin.

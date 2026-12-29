@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/session"
 )
@@ -70,6 +71,18 @@ func TestUnreadAfterCountsBlocksPastWatermark(t *testing.T) {
 	if got := unreadAfter(cancelled, 2, 2, false); got != 0 {
 		t.Errorf("a cancelled note counts as unread: %d", got)
 	}
+	// A message from elsewhere counts for both roles, but not in the queue nor taken off it.
+	for _, c := range []struct {
+		turn uiTurn
+		want int
+	}{{uiTurn{State: "enq"}, 0}, {uiTurn{State: "run"}, 1}, {uiTurn{State: "err", Blocks: []uiBlock{{Role: "system", Kind: "cancelled"}}}, 0}} {
+		c.turn.Seq, c.turn.Role = 3, "user"
+		for _, readOnly := range []bool{false, true} {
+			if got := unreadAfter(append(page, c.turn), 2, 2, readOnly); got != c.want {
+				t.Errorf("readOnly=%v, %+v: unread %d, want %d", readOnly, c.turn, got, c.want)
+			}
+		}
+	}
 	// Turn 1 came from a messenger: unread for the writer too; turn 2, typed in the web UI, only for a viewer.
 	page[0].Read = false
 	for _, c := range []struct {
@@ -79,6 +92,30 @@ func TestUnreadAfterCountsBlocksPastWatermark(t *testing.T) {
 	}{{true, 0, 0, 7}, {true, 1, -1, 6}, {true, 1, 1, 4}, {true, 2, -1, 3}, {true, 2, 2, 0}, {false, 0, 0, 6}, {false, 1, 1, 3}} {
 		if got := unreadAfter(page, c.turn, c.block, c.readOnly); got != c.want {
 			t.Errorf("readOnly=%v: unreadAfter(page, %d, %d) = %d, want %d", c.readOnly, c.turn, c.block, got, c.want)
+		}
+	}
+}
+
+func TestLastMessage(t *testing.T) {
+	block := func(role string, second int64) uiBlock {
+		return uiBlock{Role: role, Time: time.Unix(second, 0).Format(time.RFC3339)}
+	}
+	turn := func(seq int64, blocks ...uiBlock) uiTurn { return uiTurn{Seq: seq, Role: "user", Blocks: blocks} }
+	message, tool := func(second int64) uiBlock { return block("assistant", second) }, func(second int64) uiBlock { return block("tool", second) }
+	for _, c := range []struct {
+		name  string
+		turns []uiTurn
+		want  int64
+	}{
+		{"nothing", nil, 0},
+		{"tool calls only", []uiTurn{turn(1, tool(1), tool(2))}, 0},
+		{"message before a tool call", []uiTurn{turn(1, message(1), message(2), tool(3))}, 2},
+		{"later turns without messages", []uiTurn{turn(1, message(1)), turn(2, tool(2)), turn(3)}, 1},
+		{"turns klax did not run", []uiTurn{turn(1, message(1)), turn(-7, message(2)), {Role: "assistant", Time: time.Unix(3, 0).Format(time.RFC3339)}}, 1},
+		{"message without a time", []uiTurn{turn(1, message(1), uiBlock{Role: "assistant"})}, 1},
+	} {
+		if got := lastMessage(c.turns); got != c.want*int64(time.Second) {
+			t.Errorf("%s: lastMessage = %d, want %d s", c.name, got, c.want)
 		}
 	}
 }

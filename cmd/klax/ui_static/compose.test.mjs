@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import { bindButtonActivation } from "./base.js";
+import * as still from "./still.mjs";
 
 let pageCounter=0;
 function composer(store = new Map()){
@@ -19,6 +20,7 @@ function composer(store = new Map()){
       click(){ this.clicks=(this.clicks||0)+1; },
       setAttribute(k,v){ attributes[k]=v; },
       getAttribute(k){ return attributes[k]; },
+      getBoundingClientRect(){ return {height:0}; },
       focus(){ ctx.document.activeElement=this; this.fire("focus"); },
       blur(){ this.blurs=(this.blurs||0)+1; if(ctx.document.activeElement===this) ctx.document.activeElement=null; },
       children: [],
@@ -38,11 +40,17 @@ function composer(store = new Map()){
     get length(){ return store.size; },
   };
   let active = 42;
-  const deps = {getActive:()=>active, readOnly:()=>false, notice:s=>notices.push(s)};
+  const deps = {getActive:()=>active, readOnly:()=>false, offline:()=>false, notice:s=>notices.push(s)};
   const source=readFileSync(new URL("./compose.js",import.meta.url),"utf8").replace(/^import .*;$/gm,"").replace(/export /g,"");
-  const ctx={document:{getElementById:id=>elements[id]||null,createElement:()=>element("chip")}, api:(...args)=>{ apiCalls.push(args); return new Promise((resolve,reject)=>{ pending.push({resolve,reject}); args[1].signal.addEventListener("abort",()=>reject(new Error("aborted"))); }); },localStorage,crypto:{randomUUID:()=>pageID},AbortController,FormData,URL,getToken:()=>"",hasCoarsePointer:()=>false,bindButtonActivation,performance:{now:()=>1},setTimeout:(fn,ms)=>{if(ms===3000) cancelCallback=fn; return setTimeout(fn,ms);},clearTimeout};
-  runInNewContext(source+"\nthis.inspectFiles=()=>files.length; this.initialize=initCompose; this.access=updateComposerAccess; this.submit=send;",ctx);
-  ctx.initialize(deps);
+  const ctx={...still, document:{getElementById:id=>elements[id]||null,createElement:()=>element("chip")}, api:(...args)=>{ apiCalls.push(args); return new Promise((resolve,reject)=>{ pending.push({resolve,reject}); args[1].signal.addEventListener("abort",()=>reject(new Error("aborted"))); }); },localStorage,crypto:{randomUUID:()=>pageID},AbortController,FormData,URL,getToken:()=>"",hasCoarsePointer:()=>false,bindButtonActivation,performance:{now:()=>1},setTimeout:(fn,ms)=>{if(ms===3000) cancelCallback=fn; return setTimeout(fn,ms);},clearTimeout};
+  runInNewContext(source,ctx);
+  const root={querySelector:s=>elements[s.slice(1)]||null};
+  const editor=ctx.initCompose(root,deps);
+  ctx.inspectFiles=()=>elements.chips.children.length;
+  ctx.access=editor.updateComposerAccess;
+  ctx.submit=editor.send;
+  ctx.loadDraft=editor.loadDraft;
+  ctx.saveDraft=editor.saveDraft;
   return {ctx,elements,apiCalls,pending,notices,store,localStorage,deps,
     revealCancel(){ cancelCallback(); },
     switchTo(next){ ctx.saveDraft(active); active=next; ctx.loadDraft(active); ctx.access(false); },
@@ -105,6 +113,24 @@ test("one pending send keeps the exact draft read-only and blocks every input pa
   assert.equal(elements.input.readOnly,false);
   assert.equal(elements.sendbtn.disabled,false);
   assert.equal(h.store.size,0);
+});
+
+test("two editors send to their own sessions and unlock independently",async()=>{
+  const {ctx,elements,apiCalls,pending}=composer();
+  const input={value:"second",addEventListener(){}};
+  const other=ctx.initCompose({querySelector:s=>s==="#input"?input:null},{getActive:()=>73,readOnly:()=>false,offline:()=>false});
+  const first=ctx.submit(), second=other.send();
+  assert.deepEqual(apiCalls.map(([,opts])=>{
+    const {klax_id,text}=JSON.parse(opts.body);
+    return [klax_id,text];
+  }),[[42,"hello"],[73,"second"]]);
+  pending[1].resolve({status:204}); await second;
+  assert.equal(input.value,"");
+  assert.equal(input.readOnly,false);
+  assert.equal(elements.input.value,"hello");
+  assert.equal(elements.input.readOnly,true);
+  pending[0].resolve({status:204}); await first;
+  assert.equal(elements.input.value,"");
 });
 
 for(const failure of ["http", "network", "body", "unexpected-success", "timeout"]){
@@ -676,6 +702,16 @@ for(const outcome of ["accept", "reject", "cancel", "timeout"]){
     assert.equal(h.elements.input.readOnly,false);
   });
 }
+
+test("the send button names a lost connection, but not while it is busy",async()=>{
+  const h=composer(), {ctx,elements:{sendbtn},deps}=h;
+  deps.offline=()=>true; ctx.access(false);
+  assert.equal(sendbtn.title,"Отправить — нет соединения с сервером");
+  const flight=ctx.submit(deps);
+  assert.equal(sendbtn.title,"Отправка…");
+  deps.offline=()=>false; h.pending[0].resolve({status:204}); await flight;
+  assert.equal(sendbtn.getAttribute("aria-label"),"Отправить");
+});
 
 test("background cancellation timer and completion preserve mobile editing in another session",async()=>{
   const h=composer(); h.ctx.hasCoarsePointer=()=>true;

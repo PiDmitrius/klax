@@ -58,14 +58,26 @@ expresses it, so an entry can be checked and can be proven stale.
    (`cmd/klax/ui_static/render.js`). Forbidden: a second position scheme, and forbidden: re-zeroing
    an axis the server did not move. Management and viewing access select independent persistent
    positions on this same axis (`read_pos`, `read_pos_ro`); changing a credential does not change
-   its role's position.
+   its role's position. Each visible chat observes both edges of an event in either order.
+   A dwell at the second edge or a manual scroll past both edges counts the event. Only
+   the contiguous prefix of the loaded events advances the marker. Opening a chat loads at
+   most 25 older pages to reach the unread line; unread events above them count along with
+   the first one read below. Manually reaching the bottom from above
+   or using the down arrow also counts events rendered at the start of that gesture,
+   including those above the viewport. Auto-follow, layout changes and arrivals during
+   the gesture do not qualify for this shortcut. Never advance past a running turn's
+   future output. A message in the queue stands past that output, so it is not unread
+   while it waits. The visible chat briefly delays its first unread badge.
+   The oldest remaining unread event sets the deadline. Leaving or covering the
+   chat reveals the count immediately. Read progress, the divider and navigation
+   use the actual unread positions throughout.
 
-7. **Live animation has one serialization point.** Every live trigger goes through `commitLive`
-   guarded by `liveBusy` (`cmd/klax/ui_static/app.js`), which accumulates instead of stacking.
+7. **Each chat serializes live animation.** Every live trigger goes through `Chat.commitLive`
+   guarded by that chat's `liveBusy` (`cmd/klax/ui_static/app.js`), which accumulates instead of stacking.
    Forbidden: rendering live outside it.
 
-8. **Dropdowns are a custom component** (`cmd/klax/ui_static/tabs.js`). A native `<select>` hides
-   its open state from JS, so a background refresh drops it.
+8. **Dropdowns belong to their dialog or panel** (`cmd/klax/ui_static/modal.js`, `tabs.js`, `system.js`, `app.js`).
+   Background refreshes must preserve an open menu. Escape dismisses the menu first.
 
 9. **A row's visual class is computed once.** `blockCls` (`cmd/klax/ui_static/render.js`) maps a
    row to its class for standalone rows and grouped blocks alike, and the same class is the
@@ -78,7 +90,11 @@ expresses it, so an entry can be checked and can be proven stale.
 
 11. **The context line is emitted whenever `ctx_used > 0`,** with or without a known window
     (`cmd/klax/readmodel.go`), and it is the turn's last element. Forbidden: gating it on the
-    window being known.
+    window being known. The model comes from the same assistant item as the token count
+    (`message.model` for Claude, `turn_context.model` for Codex). Omit it when unknown.
+    Until its first measurement, a running turn can display the latest measured count
+    in this chat and use its model as a hint. Settled turns display only their own
+    measurements. Session settings never relabel past turns.
 
 ## Session identity
 
@@ -135,3 +151,84 @@ expresses it, so an entry can be checked and can be proven stale.
     and a backend error replaces klax's generic one (`explainedByTranscript`,
     `cmd/klax/readmodel.go`). Forbidden: amending a published block from a later record, and
     forbidden: publishing a link recorded as text.
+
+## Web UI layout
+
+20. **A preset arranges modules.** `mountLayout` (`cmd/klax/ui_static/layout.js`) mounts the roots
+    supplied by `index.html`. Each chat owns its selection, scroll position and animations. The
+    page owns the live stream and the session model. Drafts and pending sends belong to the
+    session (`compose.js`). A change of focus must never redirect a send, cancellation or abort.
+    Switching layouts keeps the chat and composer mounted on the same DOM nodes. A chat at its
+    end stays there. Above it, the first visible line keeps its place, as far as the chat can
+    scroll. Grouping, filtering and sorting sessions do not change the open session or publish
+    a tab order.
+    The sidebar presets use activity order at every level. Activity is the latest time the
+    queue accepted a turn or ended one (`enq`, `done`, `err` or a failed `audit.turn.start`) or
+    the agent wrote a message in a durable turn. Tool calls do not count.
+    The session snapshot and tab patches share this value (`last_activity`).
+    A section ranks by its most recent matching session. Missing timestamps sort last.
+    Ties preserve tab order. In the group view the section of ungrouped sessions comes last,
+    unless it is pinned.
+    A window limited to a group lists no other group of its sessions.
+    Pinned items of a list, sections and sessions alike, come before the others and keep the
+    order they were placed in. A new pin goes below them. Dragging moves a pinned item only
+    among the pinned ones of its list, and a move in a partial list leaves the hidden ones in
+    their places (`reorder` in `tabs.js`). Pins belong to the preset and are kept in the
+    browser (`viewPreference` in `layout.js`), as are the folded sections and a hidden panel.
+    A change applies to the stored pins, not to the window's copy, so that two windows keep
+    the pins of one another (`changePins` in `tabs.js`).
+    Search looks only at what the list can show: the session name, the group and the directory
+    as it is displayed. Every word has to be found, each in any of them. Every match is tinted.
+    A row adds its directory when a word is found nowhere else on the screen (`groupFolders`,
+    `highlight` in `tabs.js`).
+    A search opens every section. Clearing it restores the folded ones (`closedBefore`), and
+    what was folded meanwhile is not kept.
+    A session in several groups is active in every copy and counts once toward
+    the window title and filter totals. Within each branch, the first
+    collapsed section shows the sum of its matching rows' unread counts. Expanding it moves
+    the counts to the visible children. Neither action changes read progress.
+
+21. **Only the top overlay is interactive.** System, session and confirmation dialogs share
+    the frame and scrollable body in `cmd/klax/ui_static/app.css`. Loading versions leaves the
+    system frame fixed. `modal.js` keeps focus and gestures inside the top dialog. An overlay
+    drawer covers the conversation even after a dialog above it closes. A docked panel leaves
+    it accessible. Hiding the panel and opening the drawer are separate states, so a change
+    of width does not turn one into the other. A newly selected session appears as soon as its
+    history is available, even while the drawer closes. A covered chat goes on with its live
+    updates, and only its read progress waits (`Chat.setCovered` in `app.js`).
+
+22. **The innermost scrolling pane owns the gesture.** The browser scrolls overflowing content
+    vertically in the folder panel (`#tabswrap`) and horizontally in the tab strip (`#tabs`).
+    When the content fits, `initShortScroll` in `cmd/klax/ui_static/scroll.js` uses the last
+    touch position even if a flick delivers no intermediate moves. The content returns to rest
+    without changing the scroll position or selecting a tab. A section held by its heading
+    takes the gesture from the pane until it is dropped.
+
+23. **Controls with the same purpose share their appearance and behavior across presets.**
+    Session deletion is available only in session settings and requires confirmation
+    naming the session. Keep focus outlines fully visible. Use the same `.cross` in
+    `app.css` for closing dialogs, clearing, removing items and cancelling, and `.plus`
+    for adding sessions and groups.
+    Hit area and color can reflect the control and its state.
+
+24. **A change of state flows from what is on the screen.** Its steps are 250 and 450 ms,
+    whatever the system's reduced motion setting. The previous content stays until it turns
+    into the next one. A repeated action turns the change back from where it has got to.
+    Colors and whatever hides by `.hidden` change by CSS transitions in `app.css`. Lists,
+    replaced content and the whole page (theme and preset) change through `motion.js`.
+    The log slides its messages itself (`playShift` in `render.js`). When the unread line leaves,
+    what it has introduced stays in place, as far as the chat can scroll, and the messages above
+    close in, in one movement. Messages at rest are drawn the same throughout. Forbidden:
+    animating the `transform` or `opacity` of a message in a live update. That puts it, and what
+    lies over it, on layers where text looks different (`--fade` in `app.css`). Trimming the
+    history of a chat on the screen moves nothing (`Chat.room` in `app.js`).
+    Another session waits for its history for up to 250 ms before the previous one goes
+    (`selectSession` in `app.js`). What is out of sight changes at once.
+
+25. **The app leaves the on-screen keyboard its part of the page.** While the composer has the
+    focus, `#app` takes what is left above it (`initKeyboard` in `app.js`). The header stays
+    where it is. The chat and the composer go along with the keyboard as pictures, and the page
+    takes its new layout once they are in place (`Chat.lift`): neither layout nor scrolling can
+    keep up with the keyboard evenly. After a tap on the page they come down slower than the
+    keyboard, as the eyes are on the text. The composer takes the focus without scrolling, or iOS
+    shifts the whole page.

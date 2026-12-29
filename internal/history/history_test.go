@@ -78,7 +78,7 @@ func TestReadClaude(t *testing.T) {
 		`{"type":"user","message":{"content":"hello"},"timestamp":"2026-06-15T10:00:00Z"}`,
 		`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"hi there"},{"type":"tool_use","name":"Read","input":{"file_path":"/x"}}]}}`,
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"out"}]}}`, // tool output fed back — no user text
-		`{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}`,
+		`{"type":"assistant","message":{"model":"alpha","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":12000}}}`,
 		`{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto","preTokens":100,"postTokens":10}}`,
 		`{"type":"user","isSidechain":true,"message":{"content":"subagent"}}`, // sidechain — dropped by Parse
 	})
@@ -99,7 +99,7 @@ func TestReadClaude(t *testing.T) {
 	if tc := items[1].Tools[0]; !strings.Contains(tc.Label, "Read") {
 		t.Fatalf("tool label not enriched: %+v", tc)
 	}
-	if items[2].Role != "assistant" || items[2].Text != "done" {
+	if items[2].Role != "assistant" || items[2].Text != "done" || items[2].CtxUsed != 12000 || items[2].ModelUsed != "alpha" {
 		t.Fatalf("item2 = %+v", items[2])
 	}
 	if items[3].Role != "tool" || !strings.Contains(items[3].Text, "🗜 Compaction: 100→10 tokens · auto") {
@@ -271,6 +271,32 @@ func TestReadCodexCompletedItems(t *testing.T) {
 	}
 }
 
+func TestCodexContextModelBelongsToItsTurn(t *testing.T) {
+	const tokens = `{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":144000}}}}`
+	const user = `{"type":"event_msg","payload":{"type":"user_message","message":"next"}}`
+	const reply = `{"type":"event_msg","payload":{"type":"agent_message","message":"answer"}}`
+	const start = `{"type":"event_msg","payload":{"type":"task_started"}}`
+	items, err := readCodex(writeLines(t, []string{
+		`{"type":"turn_context","payload":{"model":"alpha"}}`, user, reply, tokens,
+		`{"type":"event_msg","payload":{"type":"task_complete"}}`,
+		user, `{"type":"turn_context","payload":{"model":"beta"}}`, reply, tokens,
+		user, reply, tokens, // no terminal record or model
+		user, `{"type":"turn_context","payload":{"model":"gamma"}}`,
+		`{"type":"event_msg","payload":{"type":"turn_aborted"}}`,
+		user, reply, tokens,
+		start, `{"type":"turn_context","payload":{"model":"delta"}}`, user,
+		`{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c","input":"await eval(code)()"}}`,
+		start, tokens, `{"type":"turn_context","payload":{"model":"epsilon"}}`, user, reply, tokens, // cut off while its command waits
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 13 || items[1].ModelUsed != "alpha" || items[3].ModelUsed != "beta" || items[5].ModelUsed != "" || items[8].ModelUsed != "" ||
+		items[10].ModelUsed != "delta" || items[10].CtxUsed != 0 || items[12].ModelUsed != "epsilon" {
+		t.Fatalf("turn models = %+v", items)
+	}
+}
+
 func TestReadCodexTerminalError(t *testing.T) {
 	path := writeLines(t, []string{
 		`{"type":"event_msg","payload":{"type":"user_message","message":"do X"}}`,
@@ -405,8 +431,8 @@ func TestReadCodexTimestamp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 1 || items[0].Time != "2026-06-15T10:00:00Z" {
-		t.Fatalf("codex item time = %q (want 2026-06-15T10:00:00Z)", items[0].Time)
+	if len(items) != 1 || items[0].Time != "2026-06-15T10:00:00.5Z" {
+		t.Fatalf("codex item time = %q (want 2026-06-15T10:00:00.5Z)", items[0].Time)
 	}
 }
 

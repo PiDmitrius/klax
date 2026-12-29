@@ -560,7 +560,7 @@ func TestAPISendRecordsSenderRead(t *testing.T) {
 func TestAPISettingsOmittedAndEmptyFields(t *testing.T) {
 	f := newAPIFixture(t, "", "", "")
 	f.d.store.UpdateSession("user:test", f.klaxID, func(cur *session.Session) {
-		cur.ModelRequested, cur.Think, cur.SystemPrompt = "retained-model", "high", "prompt"
+		cur.ModelRequested, cur.Think = "retained-model", "high"
 		cur.Groups = []string{"group"}
 	})
 	w := f.request("/api/settings", fmt.Sprintf(`{"klax_id":%q,"groups":[null]}`, f.klaxID), "")
@@ -576,10 +576,10 @@ func TestAPISettingsOmittedAndEmptyFields(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	cur = f.d.store.Get("user:test", f.klaxID)
-	if cur.ModelRequested != "retained-model" || cur.Think != "high" || cur.SystemPrompt != "prompt" || len(cur.Groups) != 1 {
+	if cur.ModelRequested != "retained-model" || cur.Think != "high" || len(cur.Groups) != 1 {
 		t.Fatal("omitted fields changed", cur)
 	}
-	w = f.request("/api/settings", fmt.Sprintf(`{"klax_id":%q,"model_requested":"","think":"","system_prompt":"","groups":[]}`, f.klaxID), "")
+	w = f.request("/api/settings", fmt.Sprintf(`{"klax_id":%q,"model_requested":"","think":"","groups":[]}`, f.klaxID), "")
 	if w.Code != http.StatusOK {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -588,7 +588,7 @@ func TestAPISettingsOmittedAndEmptyFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur = reloaded.Get("user:test", f.klaxID)
-	if cur.Name != "renamed" || cur.ModelRequested != "" || cur.Think != "" || cur.SystemPrompt != "" || len(cur.Groups) != 0 {
+	if cur.Name != "renamed" || cur.ModelRequested != "" || cur.Think != "" || len(cur.Groups) != 0 {
 		t.Fatal("empty overrides not persisted", cur)
 	}
 }
@@ -980,9 +980,7 @@ func TestMessengerSessionControl(t *testing.T) {
 			}
 			id := f.d.store.Active("user:test").KlaxID
 			f.d.handleCommand(chatID, "", "/name renamed")
-			f.d.handleCommand(chatID, "", "/prompt instructions")
-			got := f.d.store.Get("user:test", id)
-			if got.Name != "renamed" || got.SystemPrompt != "instructions" {
+			if got := f.d.store.Get("user:test", id); got.Name != "renamed" {
 				t.Fatal("messenger settings blocked")
 			}
 			if !f.d.handleInbound(Inbound{ChatID: chatID, MsgID: "1", Text: "hello", Attachments: []attachment{{filename: "note.txt", data: []byte("note")}}}) {

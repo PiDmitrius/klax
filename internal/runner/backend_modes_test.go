@@ -39,8 +39,8 @@ func assertSetpgid(t *testing.T, cmd *exec.Cmd) {
 	}
 }
 
-func TestClaudeSandboxOffSetsBypassPermissions(t *testing.T) {
-	cmd, err := (&ClaudeBackend{}).BuildCmd(RunOptions{Sandbox: "off"})
+func TestClaudeRunsWithoutPermissionPrompts(t *testing.T) {
+	cmd, err := (&ClaudeBackend{}).BuildCmd(RunOptions{})
 	if err != nil {
 		t.Fatalf("BuildCmd: %v", err)
 	}
@@ -50,30 +50,19 @@ func TestClaudeSandboxOffSetsBypassPermissions(t *testing.T) {
 	}
 }
 
-func TestClaudeSandboxOnOmitsPermissionMode(t *testing.T) {
-	cmd, err := (&ClaudeBackend{}).BuildCmd(RunOptions{Sandbox: "on"})
-	if err != nil {
-		t.Fatalf("BuildCmd: %v", err)
-	}
-	args := strings.Join(cmd.Args, " ")
-	if strings.Contains(args, "--permission-mode") {
-		t.Fatalf("expected no explicit permission mode, got %q", args)
-	}
-}
-
-func TestCodexSandboxOffSetsDangerFlags(t *testing.T) {
-	cmd, err := (&CodexBackend{}).BuildCmd(RunOptions{Sandbox: "off"})
+func TestCodexRunsWithFullAccess(t *testing.T) {
+	cmd, err := (&CodexBackend{}).BuildCmd(RunOptions{})
 	if err != nil {
 		t.Fatalf("BuildCmd: %v", err)
 	}
 	args := strings.Join(cmd.Args, " ")
 	if !strings.Contains(args, "--sandbox danger-full-access") {
-		t.Fatalf("expected danger sandbox on new exec, got %q", args)
+		t.Fatalf("expected full access on new exec, got %q", args)
 	}
 }
 
-func TestCodexSandboxOffResumeSetsDangerBypass(t *testing.T) {
-	cmd, err := (&CodexBackend{}).BuildCmd(RunOptions{Sandbox: "off", SessionID: "thread"})
+func TestCodexResumesWithFullAccess(t *testing.T) {
+	cmd, err := (&CodexBackend{}).BuildCmd(RunOptions{SessionID: "thread"})
 	if err != nil {
 		t.Fatalf("BuildCmd: %v", err)
 	}
@@ -83,19 +72,8 @@ func TestCodexSandboxOffResumeSetsDangerBypass(t *testing.T) {
 	}
 }
 
-func TestCodexSandboxOnOmitsSandboxFlags(t *testing.T) {
-	cmd, err := (&CodexBackend{}).BuildCmd(RunOptions{Sandbox: "on"})
-	if err != nil {
-		t.Fatalf("BuildCmd: %v", err)
-	}
-	args := strings.Join(cmd.Args, " ")
-	if strings.Contains(args, "--sandbox") || strings.Contains(args, "--dangerously-bypass-approvals-and-sandbox") || strings.Contains(args, "--full-auto") {
-		t.Fatalf("expected no sandbox flags in safe mode, got %q", args)
-	}
-}
-
 func TestClaudeBuildsWithOwnProcessGroup(t *testing.T) {
-	cmd, err := (&ClaudeBackend{}).BuildCmd(RunOptions{Sandbox: "off"})
+	cmd, err := (&ClaudeBackend{}).BuildCmd(RunOptions{})
 	if err != nil {
 		t.Fatalf("BuildCmd: %v", err)
 	}
@@ -103,7 +81,7 @@ func TestClaudeBuildsWithOwnProcessGroup(t *testing.T) {
 }
 
 func TestClaudeTTYWrapsOriginalClaudeInvocation(t *testing.T) {
-	cmd, err := (&ClaudeBackend{}).BuildCmd(RunOptions{Sandbox: "off", ClaudeTTY: true})
+	cmd, err := (&ClaudeBackend{}).BuildCmd(RunOptions{ClaudeTTY: true})
 	if err != nil {
 		t.Fatalf("BuildCmd: %v", err)
 	}
@@ -124,7 +102,7 @@ func TestClaudeTTYWrapsOriginalClaudeInvocation(t *testing.T) {
 }
 
 func TestCodexBuildsWithOwnProcessGroup(t *testing.T) {
-	cmd, err := (&CodexBackend{}).BuildCmd(RunOptions{Sandbox: "off"})
+	cmd, err := (&CodexBackend{}).BuildCmd(RunOptions{})
 	if err != nil {
 		t.Fatalf("BuildCmd: %v", err)
 	}

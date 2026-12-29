@@ -63,7 +63,7 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(app), `initSystem({ notice: showNotice })`) {
+	if !strings.Contains(string(app), `initSystem(modules.system,`) {
 		t.Fatal("system modal is not initialized")
 	}
 	if !strings.Contains(string(app), `systemRestartNotice(system.startup, system.version)`) {
@@ -88,7 +88,7 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if strings.Contains(string(app), `appendStandalone(active, { role: "notice"`) {
 		t.Fatal("system notices must not enter the timeline model")
 	}
-	for _, name := range []string{"notices.js", "system.js", "debug.js"} {
+	for _, name := range []string{"notices.js", "system.js", "debug.js", "layout.js"} {
 		if _, err := moduleFS.ReadFile("ui_static/" + name); err != nil {
 			t.Fatalf("missing embedded %s: %v", name, err)
 		}
@@ -110,7 +110,7 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(css), "flex-direction: column; gap: 8px") {
+	if !strings.Contains(string(css), "flex-direction: column; pointer-events: none") {
 		t.Fatal("notification stack must append newest at the bottom and grow upward")
 	}
 	if !strings.Contains(string(app), `querySelectorAll(".msg.show-actions")`) ||
@@ -121,7 +121,7 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if strings.Contains(string(css), "left: calc(100% + 6px)") {
 		t.Fatal("timestamps outside bubbles create horizontal timeline overflow")
 	}
-	if !strings.Contains(string(css), "#bar, #bar * { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }") {
+	if !strings.Contains(string(css), ".layout-row, .layout-row * { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }") {
 		t.Fatal("tab drag must not select text on Safari")
 	}
 	if !strings.Contains(page, "viewport-fit=cover") || !strings.Contains(page, `name="theme-color"`) {
@@ -133,27 +133,20 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if strings.Count(string(css), "safe-area-inset-left") < 3 || strings.Count(string(css), "safe-area-inset-right") < 3 {
 		t.Fatal("header, timeline and composer must all account for landscape safe areas")
 	}
-	if !strings.Contains(string(css), "#composer:has(#input:focus)") {
+	if !strings.Contains(string(app), "px - env(safe-area-inset-bottom, 0px))") {
 		t.Fatal("focused mobile composer must not stack Home Indicator clearance above the keyboard")
 	}
 	if strings.Contains(string(css), "--composer-h") || strings.Contains(string(app), "setComposerH") || strings.Contains(string(app), "syncComposerH") {
 		t.Fatal("composer height reservation must be normal-flow layout, not a JS mirror")
 	}
-	if strings.Contains(string(app), "initBottomInset") || strings.Contains(string(css), "--kb-inset") {
-		t.Fatal("unsupported Safari viewport inference must not compete with the mobile focus contract")
-	}
 	if !strings.Contains(string(app), `box: "border-box"`) {
 		t.Fatal("composer scroll observer must see padding changes")
 	}
-	if !strings.Contains(string(app), "rebaselineComposerResize()") || !strings.Contains(string(app), "if(stick) stickToBottom();") {
+	if !strings.Contains(string(app), "rebaselineComposerResize()") || !strings.Contains(string(app), "if(this.stick) this.stickToBottom();") {
 		t.Fatal("composer resize must obey canonical scroll intent and ignore programmatic draft swaps")
 	}
 	if strings.Contains(string(app), "settledDistance(log) - d < 80") {
 		t.Fatal("composer observer must not independently infer and enable bottom sticking")
-	}
-	logwrapClose := strings.Index(page, "</div>\n  <div id=\"composer\">")
-	if logwrapClose < 0 {
-		t.Fatal("composer must be a normal-flow sibling after logwrap")
 	}
 	if !strings.Contains(string(css), "body:has(#app.active) { background: var(--panel); }") {
 		t.Fatal("Safari 26 body canvas must use the unchanged header/footer panel colour while the app is active")
@@ -168,7 +161,7 @@ func TestNoticeSeverity(t *testing.T) {
 		t.Skip("node not found")
 	}
 	dir := t.TempDir()
-	for _, name := range []string{"base.js", "notices.js"} {
+	for _, name := range []string{"base.js", "motion.js", "notices.js"} {
 		body, err := moduleFS.ReadFile("ui_static/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -299,7 +292,7 @@ func TestRenderModelContextFallbackAndStableGroupPositions(t *testing.T) {
 		t.Skip("node not found")
 	}
 	dir := t.TempDir()
-	for _, name := range []string{"base.js", "markdown.js", "render.js"} {
+	for _, name := range []string{"base.js", "markdown.js", "motion.js", "render.js"} {
 		body, err := moduleFS.ReadFile("ui_static/" + name)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -324,11 +317,11 @@ function runCtx(turn, prevUsed, prevWindow){
   const items = renderModel([prev(prevUsed, prevWindow), turn]);
   return items[items.length - 1].ctxLine;
 }
-assert(runCtx({ ...base, state: "run" }, 50000, 200000) === "📊 Контекст: 25% (50k/200k)", "running turn must carry the previous turn's context");
-assert(runCtx({ ...base, state: "run", ctx_used: 120000, ctx_window: 200000 }, 50000, 200000) === "📊 Контекст: 60% (120k/200k)", "turn-local context must win");
+assert(runCtx({ ...base, state: "run" }, 50000, 200000) === "25% · 50k/200k", "running turn must carry the previous turn's context");
+assert(runCtx({ ...base, state: "run", ctx_used: 120000, ctx_window: 200000 }, 50000, 200000) === "60% · 120k/200k", "turn-local context must win");
 assert(runCtx({ ...base, state: "done" }, 50000, 200000) === "", "done turn without its own tokens must not carry a fallback");
 assert(runCtx({ ...base, state: "enq" }, 50000, 200000) === "", "queued turn must not show context fallback");
-assert(runCtx({ ...base, state: "run" }, 50000, 0) === "📊 Контекст: 50k", "used-only fallback must render count");
+assert(runCtx({ ...base, state: "run" }, 50000, 0) === "50k", "used-only fallback must render count");
 assert(renderModel([{ ...base, state: "run" }])[0].ctxLine === "", "a lone running turn has nothing to carry");
 
 const tools = [
@@ -344,21 +337,6 @@ assert(split[1].startPos === pos(2, 2), "trailing split group startPos");
 const merged = renderModel([{ ...base, state: "done", blocks: tools }], pos(2, 3))[0].groups.filter(g => !g.divider);
 assert(merged.length === 1, "read groups must merge");
 assert(merged[0].startPos === pos(2, 0), "merged group must inherit leading startPos");
-
-const held = new Map([[2, new Set([pos(2, 2)])]]);
-const heldGroups = renderModel([{ ...base, state: "done", blocks: tools }], pos(2, 3), held)[0].groups;
-assert(heldGroups.length === 2, "held split must keep two groups after divider removal");
-assert(!heldGroups.some(g => g.divider), "held split must not keep the unread divider");
-assert(heldGroups[0].startPos === pos(2, 0) && heldGroups[1].startPos === pos(2, 2), "held split positions");
-const joinedGroups = renderModel([{ ...base, state: "done", blocks: tools }], pos(2, 3), held, true)[0].groups;
-assert(joinedGroups[0].joinNext === true && joinedGroups[1].joinPrev === true, "held split join flags");
-
-const mixed = [
-  { id: "m1", role: "assistant", text: "message" },
-  { id: "m2", role: "tool", text: "tool" },
-];
-const mixedJoined = renderModel([{ ...base, state: "done", blocks: mixed }], pos(2, 2), new Map([[2, new Set([pos(2, 1)])]]), true)[0].groups;
-assert(!mixedJoined.some(g => g.joinPrev || g.joinNext), "mixed-role held split must not join");
 
 const oldTool = renderModel([{ ...base, state: "done", blocks: [{ id: "old", role: "tool", text: "old label" }] }], undefined)[0].groups[0];
 const newTool = renderModel([{ ...base, state: "done", blocks: [{ id: "new", role: "tool", text: "new label" }] }], undefined)[0].groups[0];
@@ -383,7 +361,7 @@ func TestSendOutboxRecovery(t *testing.T) {
 		t.Skip("node not found")
 	}
 	dir := t.TempDir()
-	for _, name := range []string{"base.js", "compose.js"} {
+	for _, name := range []string{"base.js", "compose.js", "motion.js"} {
 		body, err := moduleFS.ReadFile("ui_static/" + name)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -452,7 +430,7 @@ func TestComposerEnterContract(t *testing.T) {
 		t.Skip("node not found")
 	}
 	dir := t.TempDir()
-	for _, name := range []string{"base.js", "compose.js"} {
+	for _, name := range []string{"base.js", "compose.js", "motion.js"} {
 		body, err := moduleFS.ReadFile("ui_static/" + name)
 		if err != nil {
 			t.Fatal(err)

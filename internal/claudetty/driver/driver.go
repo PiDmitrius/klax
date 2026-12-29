@@ -30,14 +30,13 @@ import (
 
 // Options is the claude flag subset klax actually uses, plus test hooks.
 type Options struct {
-	Prompt             string
-	Model              string
-	Effort             string
-	PermissionMode     string // e.g. "bypassPermissions"
-	AppendSystemPrompt string
-	DisallowedTools    string
-	Resume             string // session id to resume
-	Cwd                string
+	Prompt          string
+	Model           string
+	Effort          string
+	PermissionMode  string // e.g. "bypassPermissions"
+	DisallowedTools string
+	Resume          string // session id to resume
+	Cwd             string
 
 	ClaudePath string // override binary (testing); default "claude"
 	// Timeout caps the whole turn. Zero means no cap — matching klax's
@@ -648,9 +647,6 @@ func buildArgv(settingsJSON string, opts Options) []string {
 	}
 	if opts.PermissionMode != "" {
 		argv = append(argv, "--permission-mode", opts.PermissionMode)
-	}
-	if opts.AppendSystemPrompt != "" {
-		argv = append(argv, "--append-system-prompt", opts.AppendSystemPrompt)
 	}
 	if opts.DisallowedTools != "" {
 		argv = append(argv, "--disallowedTools", opts.DisallowedTools)

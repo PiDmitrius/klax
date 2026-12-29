@@ -121,9 +121,8 @@ func projectEntry(cfg map[string]any, cwd string) (map[string]any, error) {
 // --settings payload when launching in bypassPermissions mode. The bypass
 // warning dialog defaults to "No, exit" — a blind Enter on a host whose user
 // settings never accepted it would kill the session. Flag settings are
-// scoped to this process, so no user file is touched; klax only passes
-// bypassPermissions when its own /sandbox setting is off, i.e. the operator
-// already made this call.
+// scoped to this process, so no user file is touched. Klax runs every session
+// in this mode: isolation is up to the deployment.
 func withBypassAccepted(settingsJSON, permissionMode string) string {
 	if permissionMode != "bypassPermissions" {
 		return settingsJSON

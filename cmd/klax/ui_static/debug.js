@@ -4,7 +4,7 @@ export function initDebug({ notice }){
   if(typeof location === "undefined" || !new URLSearchParams(location.search).has("debug")) return;
   const panel = document.createElement("div"); panel.id = "debugpanel";
   const head = document.createElement("div"); head.className = "debug-head"; head.textContent = "Notifications";
-  const close = document.createElement("button"); close.className = "debug-close"; close.title = "Закрыть"; close.textContent = "✕"; close.onclick = () => panel.remove(); head.appendChild(close);
+  const close = document.createElement("button"); close.className = "debug-close cross"; close.title = "Закрыть"; close.setAttribute("aria-label", "Закрыть"); close.onclick = () => panel.remove(); head.appendChild(close);
   const actions = document.createElement("div"); actions.className = "debug-actions";
   const add = (label, run) => { const b = document.createElement("button"); b.textContent = label; b.onclick = run; actions.appendChild(b); };
   add("Info", () => notice("Информационное системное сообщение", "info"));

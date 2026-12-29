@@ -22,6 +22,10 @@ At a high level:
 3. It starts or resumes the selected backend in that session's working directory.
 4. It streams tool activity and the final result back to the messenger.
 
+The agent runs without permission prompts and without the CLI's own sandbox, so it
+can do whatever the service's user account can. Where that is too much, isolate the
+deployment: a separate account, container or machine.
+
 Telegram, MAX, and VK use long polling: the server waits up to 29 seconds, and
 the complete HTTP response has a 30-second deadline. Yandex Messenger uses short
 polling with a 10-second deadline and a 2.5-second pause after a successful empty
@@ -36,7 +40,7 @@ Other outbound messenger API requests allow 10 seconds. Failed polls retry after
 - Incoming Telegram Rich Messages: structured text as Markdown and embedded media as attachments
 - `claude` and `codex` backends
 - Persistent sessions with resume support
-- Per-session backend, model, thinking level, and sandbox mode
+- Per-session backend, model, and thinking level
 - Group mode with a dedicated working directory per group chat
 - Optional web UI and session control API over HTTP
 - systemd user service management
@@ -98,10 +102,6 @@ Minimal example:
   "tg_allowed_users": [123456789],
   "default_cwd": "/home/user/work",
   "default_backend": "claude",
-  "backends": {
-    "claude": {},
-    "codex": {}
-  },
   "source_dir": ""
 }
 ```
@@ -126,7 +126,7 @@ Common fields:
 | `ui_title` | product name shown in the web UI, `klax` by default |
 | `audit` | optional synchronous per-turn JSON audit hook |
 
-Runtime backend settings such as backend selection, model, thinking level, and sandbox mode are configured per session from chat via `/settings`.
+Runtime backend settings such as backend selection, model, and thinking level are configured per session from chat via `/settings`.
 
 Use the refresh icon beside **По умолчанию** in either the model or thinking menu, or `/m_update` / `/t_update` in chat, to refresh the selected backend’s shared catalog of models and supported effort levels. Catalogs are saved locally and shared by new-session settings, existing-session settings, and chat commands. Lists start with the default option; chat lists place the update command second. Refreshing preserves selected values, including values absent from the catalog; a failed refresh keeps the previous catalog.
 
@@ -153,6 +153,73 @@ Open `http://127.0.0.1:8799/` and sign in with the token. A user's web UI and
 messenger DMs share sessions. The bearer token travels in cleartext, so keep
 `ui_listen` on loopback or serve it through a TLS proxy. Access roles are
 described in [Access roles and read markers](#access-roles-and-read-markers).
+
+Open **k → Интерфейс** to choose **Классика** (tabs), **Группы** (session
+groups), **Каталоги** (working directories) or **Группы + Каталоги**
+(directories nested within each group). In the sidebar layouts, **k** and
+search are at the top of the list. The theme switch sits next to the filters
+at the bottom. On a phone, tap the sidebar button to open the list.
+
+Once a session has a group, three bars appear beside **k** in every layout. They
+limit the window to one group and bring all sessions back.
+
+Where groups are listed, a session appears under each group assigned in session
+settings. Use **+** beside a section to start a draft with that group,
+directory or both. To start a session without a group, use **+** beside
+**Без группы**. A collapsed section shows its total unread count. A window
+limited to a group lists only that group.
+
+Search by session name, directory or, where groups are listed, group name.
+Every word must match, each in any of these places. Matches are highlighted.
+In **Группы**, a session found by its directory shows it beside the name.
+Collapsed sections open for the search and fold back once it is cleared. The
+hourglass filters sessions in progress and the envelope filters sessions with
+unread events. Each session counts once even when listed under several groups.
+
+The sidebars put the most recently active sessions first. Every message, yours
+or the agent's, and the end of a turn count as activity, tool calls do not. Each
+group and directory ranks by its most recent matching session. Ties follow the tab
+order in **Классика**. Searching and filtering keep the current conversation open.
+
+To keep a group, directory or session at the top of its list, press the pin in the
+heading or at the right of the session. Pinned items stay in place, and you can drag
+them past one another, a group or directory by its heading. On a phone, hold the item
+first. The others keep following activity. The pin of a session appears under the
+pointer. On a phone, open the session to see it. This browser keeps the pins of each
+sidebar layout.
+
+To open session settings, double-click or double-tap the tab in **Классика**
+or select the session name in the chat header in a sidebar layout. To delete the
+session, choose **Удалить** and confirm. Deleting a session stops any running
+turn. You cannot delete your last session.
+
+The envelope marks the start of a batch of new messages. The green up arrow
+takes you to the first unread message above the visible area. A reply
+counts as read after its start and end have appeared on screen, in either
+order, with a brief pause at the second edge. Scrolling past the whole reply
+also counts. You can skip the middle of a long reply and leave queued messages
+below it.
+
+In the open, visible conversation, the first unread badge waits briefly for
+you to read new messages. If you keep up, the tab and browser title stay
+quiet. Switching away shows any remaining unread count immediately. So does
+opening the list on a phone or a dialog: the conversation goes on underneath, but
+nothing in it counts as read.
+
+Scrolling down to the end or pressing **↓** marks earlier messages as read,
+including any you skipped. This applies only to events already displayed in
+the conversation when you started the gesture. Automatic scrolling and
+opening a session still follow the normal visibility rules.
+
+While a reply starts, the context line can show the previous token count
+and model from this session. The first usage report replaces that estimate.
+Completed replies show only their own measurements.
+
+The browser remembers the layout, its collapsed sections and a hidden sidebar
+separately for each application path, user and access role. Open `?ui=classic`,
+`?ui=groups`, `?ui=folders` or `?ui=groups-folders` before the URL fragment to
+override that choice for one window. Selecting a layout in the dialog clears the
+override and saves the selection.
 
 ### Turn audit hook
 
@@ -201,8 +268,8 @@ release gate: transport progress edits and the web transcript can already have
 shown partial or complete content.
 
 Audit documents are highly sensitive. They can contain raw messages, effective
-prompts, answers, sender identities, working directories, system prompts, and
-attachment metadata. The configured executable also inherits the klax process
+prompts, answers, sender identities, working directories, and attachment
+metadata. The configured executable also inherits the klax process
 environment. On failure, its bounded stderr is included in the klax log, so a
 hook must never echo its input there. Treat the command and its destination as
 part of the trusted klax deployment.
@@ -218,7 +285,7 @@ not as proof that it is still running.
 
 ## Session control API
 
-Compatibility is best effort within 0.9; long-term API compatibility is not guaranteed.
+Compatibility is best effort within 0.10; long-term API compatibility is not guaranteed.
 
 The UI HTTP server also serves programmatic clients. A browser is not required.
 Requests use the existing `Authorization: Bearer <api-token>` header and the
@@ -230,19 +297,17 @@ for `/api/new` and `/api/system/check`. Multipart `/api/send` uses the same
 scalar fields, each at most once, and the `files` attachment field.
 
 `POST /api/settings` changes only supplied fields. Empty `model_requested`
-and `think` select backend defaults, empty `system_prompt` clears the appended
-prompt, and `groups: []` clears group membership. Successful settings, read-marker,
-rename, reorder and close responses follow persistence; a failed save leaves
-the prior session state intact. Closing persists session removal before
+and `think` select backend defaults, and `groups: []` clears group membership.
+Successful settings, read-marker, rename, reorder and close responses follow
+persistence; a failed save leaves the prior session state intact. Closing persists session removal before
 stopping its work and deleting its files.
 
 ### Create a session
 
 `POST /api/new` accepts the initial session settings: `name`, `cwd`, `backend`,
-`model_requested`, `think`, `sandbox`, `tty`, `system_prompt` (additional backend
-instructions) and `groups`. Settings are validated
-before the session and its defaults are saved and published. A failed request
-creates no session. An empty body creates a session with the scope defaults.
+`model_requested`, `think`, `tty` and `groups`. Settings are validated before the
+session and its defaults are saved and published. A failed request creates no
+session. An empty body creates a session with the scope defaults.
 
 ```json
 {
@@ -285,7 +350,7 @@ block on the current turn's completion.
     "update": {"mode": "release", "running": false, "ok": false, "checked": false, "checking": false}
   },
   "sessions": [
-    {"klax_id": "lOGezVsS", "name": "developer-01", "backend": "claude", "cwd": "/work", "busy": true, "queued": 1}
+    {"klax_id": "lOGezVsS", "name": "developer-01", "backend": "claude", "cwd": "/work", "busy": true, "queued": 1, "last_activity": "1767225630000000000"}
   ]
 }
 ```
@@ -293,6 +358,10 @@ block on the current turn's completion.
 Each session carries `klax_id`, `name`, `backend`, `cwd` (absolute), `busy` and
 `queued` (messages waiting behind the running one), plus the state of its UI tab.
 Empty optional fields, including `model_requested` and `model_used`, are omitted.
+`last_activity` is the latest time a message was accepted, the agent wrote one or
+a turn finished (including errors), in Unix nanoseconds as a decimal string. It is
+absent until the first such event. Reading a session and tool calls leave the
+timestamp unchanged.
 `at` is the cursor of the session live
 channel; `system` is sampled at request time. Uptime and resource measurements do
 not advance `at` or emit live events. A client that only lists sessions ignores
@@ -322,8 +391,9 @@ The Web UI collects read-progress reports over the same fixed window and flushes
 pending progress for all sessions when the browser tab is hidden.
 Live retries wait 625 ms, 1.25 s, 2.5 s, then 5 s; a successful response resets
 this sequence. The live channel alone decides whether the server is reachable:
-while it is down the Web UI holds read-progress reports, and failed history and
-read-progress requests retry after its next successful response.
+while it is down the klax mark and an enabled send button of the Web UI are amber,
+read-progress reports are held, and failed history and read-progress requests
+retry after its next successful response.
 
 ### System status
 
@@ -422,7 +492,8 @@ trace and raw-file range reference are retained; raw history is not embedded.
 `read: true` records that the sender has already seen the message: it does not
 count as unread for the management role. The web UI sets it for messages typed
 there; other messages, including programmatic and messenger ones, are unread for
-both roles until read. Multipart spells it `true` or `false`.
+both roles until read. They do not count while they wait in the queue. Multipart
+spells it `true` or `false`.
 
 `nonce` is optional. Omission generates a unique nonce. An explicit value must
 be a nonempty string. Repeating a nonce in the same session never starts another
@@ -518,11 +589,10 @@ Primary commands available in messenger chats:
 | `/status` | show active session, runner status, queue length |
 | `/sessions` | list sessions for the current chat/user |
 | `/new [name]` | create a new session |
-| `/settings` | choose backend, model, thinking level, and sandbox mode |
+| `/settings` | choose backend, model, and thinking level |
 | `/name <name>` | rename the active session |
 | `/cleanup` | session cleanup UI |
 | `/cwd [path]` | show or change the active session working directory |
-| `/prompt [text]` | show or set append system prompt |
 | `/groups` | list or manage group mode |
 | `/transports` | list or enable/disable transports |
 | `/abort` | stop the current run and clear the queue |
@@ -562,7 +632,7 @@ Each session stores:
 - session name
 - working directory
 - selected backend
-- model, thinking, and sandbox overrides
+- model and thinking overrides
 - counters and context metadata
 
 Direct-message sessions are keyed by user identity. With `users` mapping configured, one person can share the same DM sessions across transports.

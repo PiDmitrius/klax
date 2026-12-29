@@ -1,0 +1,94 @@
+// The page supplies the module roots. A preset only describes their arrangement.
+export const classic = {
+  name: "classic", label: "Классика",
+  layout: { column: [
+    { row: ["system", "groups", "sessions", "new", "theme"] },
+    "chat",
+    "composer"
+  ] }
+};
+
+const panelLayout = (...actions) => ({ row: [
+  { panel: "list", column: [
+    { row: ["system", "groups", "search", ...actions] },
+    "sessions", "filters"
+  ] },
+  { column: [
+    { row: [{ row: ["toggle", "title"] }] },
+    "chat", "composer"
+  ] },
+  "dismiss"
+] });
+export const groups = { name: "groups", label: "Группы", layout: panelLayout(), sections: ["group"] };
+export const folders = { name: "folders", label: "Каталоги", layout: panelLayout("new"), sections: ["folder"] };
+export const nested = { name: "groups-folders", label: "Группы + Каталоги", layout: panelLayout(), sections: ["group", "folder"] };
+export const presets = [classic, groups, folders, nested];
+
+export function viewPreference(user, readOnly){
+  const key = "klax_ui:" + JSON.stringify([location.pathname, user, readOnly]);
+  const own = (preset, what) => key + ":" + preset.name + ":" + what;
+  function read(k){
+    try { return localStorage.getItem(k); } catch(_){ return null; }
+  }
+  // A damaged list counts as none.
+  function readList(k, List){
+    try { return new List(JSON.parse(read(k))); } catch(_){ return new List(); }
+  }
+  // For what is not worth a warning when it cannot be saved.
+  function write(k, v){
+    try { localStorage.setItem(k, v); } catch(_){}
+  }
+  const query = new URLSearchParams(location.search);
+  const name = query.get("ui") ?? read(key);
+  const selected = presets.find(p => p.name === name);
+  return {
+    preset: selected || classic,
+    // Pinned items, as in TabStrip.pins.
+    pins: preset => readList(own(preset, "pins"), Map),
+    savePins(preset, pins){ localStorage.setItem(own(preset, "pins"), JSON.stringify([...pins])); },
+    // Folded sections, as in TabStrip.closed.
+    closed: preset => readList(own(preset, "closed"), Set),
+    saveClosed(preset, closed){ write(own(preset, "closed"), JSON.stringify([...closed])); },
+    // The docked sidebar is put away.
+    hidden: preset => read(own(preset, "hidden")) === "true",
+    saveHidden(preset, hidden){ write(own(preset, "hidden"), String(hidden)); },
+    invalid: name !== null && !selected,
+    save(preset){
+      if(query.has("ui")){
+        query.delete("ui");
+        const search = query.toString();
+        history.replaceState(null, "", location.pathname + (search ? "?" + search : "") + location.hash);
+      }
+      localStorage.setItem(key, preset.name);
+    }
+  };
+}
+
+// A view change moves existing roots, including the live transcript and pending composer.
+export function mountLayout(host, template, preset, modules = Object.create(null)){
+  const doc = host.ownerDocument;
+  const roots = new Map(Array.from(template.content.children, el => [el.dataset.module, el]));
+  const used = new Set();
+  function mount(node, parent){
+    if(typeof node === "string"){
+      const root = roots.get(node);
+      if(!root || used.has(node)) throw new Error("Invalid layout module: " + node);
+      used.add(node);
+      if(!modules[node]) modules[node] = root.cloneNode(true);
+      parent.appendChild(modules[node]);
+      return;
+    }
+    const row = Array.isArray(node.row);
+    const children = row ? node.row : node.column;
+    if(!Array.isArray(children) || !children.length || (row && node.column)) throw new Error("Invalid layout container");
+    const box = doc.createElement("div");
+    box.className = row ? (children.some(c => c.column) ? "layout-split" : "layout-row") : "layout-column";
+    if(node.panel) box.className += " layout-panel";
+    for(const child of children) mount(child, box);
+    parent.appendChild(box);
+  }
+  const tree = doc.createDocumentFragment();
+  mount(preset.layout, tree);
+  host.replaceChildren(tree);
+  return modules;
+}

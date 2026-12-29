@@ -98,7 +98,6 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 		def.Backend = "codex"
 		def.ModelRequested = "gpt-5.6-sol"
 		def.Think = "high"
-		def.Sandbox = "on"
 		def.TTY = true
 	})
 
@@ -112,9 +111,6 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 	if sess.Think != "high" {
 		t.Fatalf("think = %q, want high", sess.Think)
 	}
-	if sess.Sandbox != "on" {
-		t.Fatalf("sandbox = %q, want on", sess.Sandbox)
-	}
 	if !sess.TTY {
 		t.Fatal("claude tty default was not copied to new session")
 	}
@@ -123,7 +119,6 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 		def.Backend = "claude"
 		def.ModelRequested = "sonnet"
 		def.Think = "medium"
-		def.Sandbox = "off"
 		def.TTY = false
 	})
 
@@ -139,9 +134,6 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 	}
 	if sess.Think != "high" {
 		t.Fatalf("snapshot think changed to %q", sess.Think)
-	}
-	if sess.Sandbox != "on" {
-		t.Fatalf("snapshot sandbox changed to %q", sess.Sandbox)
 	}
 	if !sess.TTY {
 		t.Fatal("snapshot claude tty changed")
@@ -313,7 +305,7 @@ func TestAddInsertsFullyFormedSessionActivating(t *testing.T) {
 
 func TestAddWithDefaultsCommitsSessionAndTemplateTogether(t *testing.T) {
 	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
-	def := &ScopeDefaults{Backend: "codex", ModelRequested: "m", Think: "high", Sandbox: "on"}
+	def := &ScopeDefaults{Backend: "codex", ModelRequested: "m", Think: "high"}
 	added := store.AddWithDefaults("user:alice", &Session{Name: "new", CWD: "/tmp", Backend: "codex"}, def)
 	if added == nil || added.KlaxID == "" {
 		t.Fatalf("session was not added: %+v", added)

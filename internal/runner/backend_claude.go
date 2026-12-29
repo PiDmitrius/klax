@@ -40,10 +40,6 @@ func (b *ClaudeBackend) Name() string { return "claude" }
 // so the tty arg parser can be coupled to the real flag set in a test without
 // the claude binary being installed.
 func BuildClaudeArgs(opts RunOptions) []string {
-	var mode string
-	if opts.Sandbox == "" || opts.Sandbox == "off" {
-		mode = "bypassPermissions"
-	}
 	args := []string{
 		"-p",
 		"--output-format", "stream-json",
@@ -62,9 +58,7 @@ func BuildClaudeArgs(opts RunOptions) []string {
 		// silently fails, returns no answer, and the turn ends with an empty
 		// "🔧 AskUserQuestion ✅ Готово" stub in chat.
 		"--disallowed-tools", "Agent,AskUserQuestion",
-	}
-	if mode != "" {
-		args = append(args, "--permission-mode", mode)
+		"--permission-mode", "bypassPermissions",
 	}
 	if opts.Model != "" {
 		// The alias launches as-is; the CLI resolves it to the current model.
@@ -72,9 +66,6 @@ func BuildClaudeArgs(opts RunOptions) []string {
 	}
 	if opts.Effort != "" {
 		args = append(args, "--effort", opts.Effort)
-	}
-	if opts.AppendSystemPrompt != "" {
-		args = append(args, "--append-system-prompt", opts.AppendSystemPrompt)
 	}
 	if opts.SessionID != "" {
 		args = append(args, "--resume", opts.SessionID)

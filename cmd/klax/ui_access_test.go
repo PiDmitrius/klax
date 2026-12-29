@@ -195,7 +195,7 @@ func TestAccessTokenCollisions(t *testing.T) {
 
 func TestNewSessionSettingsWithManagementAccess(t *testing.T) {
 	f := readerFixture(t)
-	body := fmt.Sprintf(`{"name":"configured","cwd":%q,"backend":"codex","model_requested":"gpt-5.6-sol","think":"high","sandbox":"on","system_prompt":"instructions","groups":["work"]}`, f.dir)
+	body := fmt.Sprintf(`{"name":"configured","cwd":%q,"backend":"codex","model_requested":"gpt-5.6-sol","think":"high","groups":["work"]}`, f.dir)
 	w := f.request("/api/new", body, "")
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
@@ -205,7 +205,7 @@ func TestNewSessionSettingsWithManagementAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := reloaded.Active("user:test")
-	if got.Name != "configured" || got.CWD != f.dir || got.Backend != "codex" || got.ModelRequested != "gpt-5.6-sol" || got.Think != "high" || got.Sandbox != "on" || got.SystemPrompt != "instructions" || len(got.Groups) != 1 || got.Groups[0] != "work" {
+	if got.Name != "configured" || got.CWD != f.dir || got.Backend != "codex" || got.ModelRequested != "gpt-5.6-sol" || got.Think != "high" || len(got.Groups) != 1 || got.Groups[0] != "work" {
 		t.Fatal("settings lost during creation")
 	}
 	req := httptest.NewRequest("POST", "/api/send", strings.NewReader(fmt.Sprintf(`{"klax_id":%q,"text":"hello"}`, got.KlaxID)))

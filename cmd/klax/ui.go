@@ -58,6 +58,7 @@ type uiSessionInfo struct {
 	ModelUsed      string `json:"model_used,omitempty"`
 	CWD            string `json:"cwd"`
 	Messages       int    `json:"messages"`
+	LastActivity   int64  `json:"last_activity,omitempty,string"` // Unix nanoseconds exceed JavaScript's safe integer range
 	CtxUsed        int    `json:"ctx_used"`
 	CtxWindow      int    `json:"ctx_window"`
 	// Durable unread state for the requesting role. ReadPos is the "<turn_seq>.<block_seq>" position
@@ -93,16 +94,22 @@ type uiUnreadKey struct {
 	sk     string
 	klaxID string
 }
+
+type sessionModel struct {
+	rows         []uiTurn
+	lastActivity int64
+	build        uint64 // the detector skips a build it already published
+}
+
 type readModelEntry struct {
 	tMtime   time.Time
 	tSize    int64
 	qMtime   time.Time
 	qSize    int64
 	busy     bool // buildReadModel input NOT captured by the file stats — a busy⇄idle flip rebuilds
-	rows     []uiTurn
+	model    sessionModel
 	memo     map[rowKey]uiTurn
 	gen      uint64 // transcript index generation the memo was built from
-	build    uint64 // identifies this build; the detector skips a session whose build it published
 	degraded bool   // a file link's outcome could not be recorded; rebuilt once uiFileLinkRetry has passed
 	builtAt  time.Time
 }
@@ -205,7 +212,6 @@ func (d *daemon) createUISessionAtomic(sk, chatID string, patch uiSettingsPatch)
 		Backend:        backend,
 		ModelRequested: def.ModelRequested,
 		Think:          def.Think,
-		Sandbox:        effectiveSandboxMode(def, nil),
 		TTY:            def.TTY && backend == "claude",
 		CWD:            d.defaultSessionCWD(chatID, sk),
 	}
@@ -220,7 +226,6 @@ func (d *daemon) createUISessionAtomic(sk, chatID string, patch uiSettingsPatch)
 		Backend:             resolveSessionBackend(sess, def, d.cfg.GetDefaultBackend()),
 		ModelRequested:      sess.ModelRequested,
 		Think:               sess.Think,
-		Sandbox:             sess.Sandbox,
 		TTY:                 sess.TTY,
 		CWD:                 def.CWD,
 		GroupMode:           def.GroupMode,
@@ -268,11 +273,12 @@ func (d *daemon) closeSession(sk string, klaxID string) (bool, error) {
 
 // sessionsSnapshot builds the tab strip of one access role from the sessions and read-model rows
 // the detector took in one pass, so the strip and the published groups describe the same build.
-func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, rows map[string][]uiTurn, readOnly bool) []uiSessionInfo {
+func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, models map[string]sessionModel, readOnly bool) []uiSessionInfo {
 	out := make([]uiSessionInfo, 0, len(sessions))
 	for _, s := range sessions {
 		backend := resolveSessionBackend(s, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
 		readTurn, readBlock := s.ReadPosition(readOnly)
+		model := models[s.KlaxID]
 		out = append(out, uiSessionInfo{
 			KlaxID:         s.KlaxID,
 			Name:           s.Name,
@@ -284,10 +290,11 @@ func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, rows m
 			ModelUsed:      s.ModelUsed,
 			CWD:            s.CWD,
 			Messages:       s.Messages,
+			LastActivity:   model.lastActivity,
 			CtxUsed:        s.ContextUsed,
 			CtxWindow:      s.ContextWindow,
 			ReadPos:        session.FormatReadPos(readTurn, readBlock),
-			Unread:         unreadAfter(rows[s.KlaxID], readTurn, readBlock, readOnly),
+			Unread:         unreadAfter(model.rows, readTurn, readBlock, readOnly),
 			Groups:         s.Groups,
 		})
 	}
@@ -296,15 +303,15 @@ func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, rows m
 
 // readModelBuild returns a session's full read-model rows (durable queue ⋈ transcript) — the SAME
 // rows the client renders — and the build they come from. It is a stat-keyed MEMOIZATION of
-// buildReadModel, not a delivery channel: the key is EVERY input — the transcript's and queue's
-// (mtime,size) plus busy — so a hit is identical to a rebuild, and any change rebuilds once, reusing
-// the rows of turns it did not touch (rowMemo). A build whose file link outcome could not be
-// recorded is retried once uiFileLinkRetry has passed. ok is false, and nothing is cached, when the history could
-// not be read or is not indexed yet: every session of a user is built in one pass, which must not wait for one.
-func (d *daemon) readModelBuild(sk string, sess *session.Session) (rows []uiTurn, build uint64, ok bool) {
+// buildReadModel, not a delivery channel: the key is the (mtime,size) of the transcript and of the
+// queue plus busy, and a change of it rebuilds once, reusing the rows of turns it did not touch
+// (rowMemo). A build whose file link outcome could not be recorded is retried once uiFileLinkRetry
+// has passed. ok is false, and nothing is cached, when the history could not be read or is not
+// indexed yet: every session of a user is built in one pass, which must not wait for one.
+func (d *daemon) readModelBuild(sk string, sess *session.Session) (sessionModel, bool) {
 	st := d.sessionStore(sk, sess.KlaxID)
 	if st == nil {
-		return nil, 0, false
+		return sessionModel{}, false
 	}
 	backend := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
 	tm, ts, _ := history.Stat(backend, sess.BackendID, sess.CWD)
@@ -319,36 +326,43 @@ func (d *daemon) readModelBuild(sk string, sess *session.Session) (rows []uiTurn
 		if hit && e.tSize == ts && e.tMtime.Equal(tm) && e.qSize == qs && e.qMtime.Equal(qm) && e.busy == busy &&
 			!(e.degraded && time.Since(e.builtAt) >= uiFileLinkRetry) {
 			h.rmMu.Unlock()
-			return e.rows, e.build, true
+			return e.model, true
 		}
 		prev = e
 		h.rmMu.Unlock()
 	}
+	queueTurns, activity, err := st.InboundSnapshot()
+	if err != nil {
+		log.Printf("ui: queue load (%s/%s): %v", sk, sess.KlaxID, err)
+		return prev.model, false
+	}
+	// The queue already knows the activity while the transcript is indexing.
+	prev.model.lastActivity = max(prev.model.lastActivity, activity)
 	if !history.Indexed(backend, sess.BackendID, sess.CWD) {
 		d.warmTranscripts(transcriptRef{sk, backend, sess.BackendID, sess.CWD})
-		return prev.rows, prev.build, false
+		return prev.model, false
 	}
 	items, gen, err := history.LoadGeneration(backend, sess.BackendID, sess.CWD)
 	if err != nil {
 		log.Printf("ui: transcript load (%s/%s): %v", sk, sess.KlaxID, err)
-		return prev.rows, prev.build, false
+		return prev.model, false
 	}
 	memo := &rowMemo{}
 	if prev.gen == gen {
 		memo.prev = prev.memo
 	}
-	queueTurns, _ := st.InboundLog()
-	rows = d.buildReadModel(sk, sess.KlaxID, groupTurns(items), queueTurns, busy, memo)
+	rows := d.buildReadModel(sk, sess.KlaxID, groupTurns(items), queueTurns, busy, memo)
+	model := sessionModel{rows: rows, lastActivity: max(activity, lastMessage(rows))}
 	if d.uiHub != nil {
 		h := d.uiHub
 		h.rmMu.Lock()
 		h.rmBuild++
-		build = h.rmBuild
-		h.rm[key] = readModelEntry{tMtime: tm, tSize: ts, qMtime: qm, qSize: qs, busy: busy, rows: rows, memo: memo.next, gen: gen,
-			build: build, degraded: memo.degraded, builtAt: time.Now()}
+		model.build = h.rmBuild
+		h.rm[key] = readModelEntry{tMtime: tm, tSize: ts, qMtime: qm, qSize: qs, busy: busy, model: model,
+			memo: memo.next, gen: gen, degraded: memo.degraded, builtAt: time.Now()}
 		h.rmMu.Unlock()
 	}
-	return rows, build, true
+	return model, true
 }
 
 // dropReadModel forgets a closed session's cached rows.
