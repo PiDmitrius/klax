@@ -5,8 +5,10 @@
 // retry nonce) is PER SESSION: app.js stashes it on tab switch and restores it on return,
 // so a draft typed in one tab never shows up in another. One request may be in flight per session;
 // the composer is read-only during it, and only HTTP 204 clears the submitted draft.
+// An attachment is read once, when it is added: its chip and every request show that copy, whatever
+// becomes of the original.
 
-import { api, apiError, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
+import { api, apiError, attachLimit, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
 import { MOTION_MS, flow, resize, dissolve } from "./motion.js";
 
 // Phones have no practical Shift+Enter gesture, so their primary coarse pointer changes plain Enter
@@ -49,9 +51,10 @@ const recoveryQueues = {};      // klaxId -> remaining recovered drafts, each re
 
 // One durable outbox holds typed and submitted text, scoped by identity. Text is immutable per
 // nonce: edits write a new entry before removing the previous one, so browser tabs cannot overwrite
-// each other's edits. Sending marks the same entry sent; retries keep its nonce. Only acceptance or
-// an explicit edit/discard removes it. Storage failure preserves the prior entry and blocks sending.
-// Attachments remain in memory; localStorage stores no blobs.
+// each other's edits. A request marks the entry sent and names its attachments, which remain in memory
+// (localStorage stores no blobs); a message without text gets its entry only then. Retries keep the
+// nonce. Only acceptance or an explicit edit/discard removes an entry. Storage failure preserves the
+// prior one and blocks sending.
 const OB_PREFIX = "klax_outbox.";
 const LEGACY_OB_PREFIX = "klax_ob."; // entries addressing numeric sessions, which no longer exist
 const OB_CAP = 500; // hard bound on retained unconfirmed entries per identity (never evicted — refused beyond)
@@ -81,10 +84,12 @@ function outboxDrop(nonce){
 function discardUnsent(entry){ return entry.sent === false && outboxDrop(entry.nonce); }
 export function outboxList(prefix = OB_PREFIX){ const p = prefix + idTag() + "."; const out = []; obScan(k => { if(k.indexOf(p) === 0){ try { const e = JSON.parse(localStorage.getItem(k)); if(e) out.push(e); } catch(_){} } }); return out; }
 
+const quoted = names => names.map(name => "«" + name + "»").join(", ");
+
 // Thumb blob URLs are cached on the staged entry and re-created lazily after a release,
 // so tab switches and send/rollback cycles do not leak object URLs.
 function thumbURL(f){
-  if(!f.url && /^image\//.test(f.file.type)) f.url = URL.createObjectURL(f.file);
+  if(!f.url && f.file && /^image\//.test(f.file.type)) f.url = URL.createObjectURL(f.file);
   return f.url || "";
 }
 function releaseThumb(f){
@@ -103,7 +108,7 @@ export function dropDraft(klaxId, confirmedDeletion = false){
 export function initCompose(root, deps){
   const { getActive } = deps;
   let accessReadOnly = deps.readOnly();
-  let files = [];                 // staged { file, name, url? } for the next send (url = lazy thumb blob)
+  let files = [];                 // staged { name, size, read, file?, url? }: file is the copy once read, url its lazy thumb
   let attachmentsChanged = false;
   let retryNonce = "";            // outbox nonce this live composer currently corresponds to ("" = none)
   const ta = root.querySelector("#input");
@@ -127,18 +132,18 @@ export function initCompose(root, deps){
     ta.addEventListener("keydown", e => { if(composerEnterSends(e, hasCoarsePointer())){ e.preventDefault(); send(); } });
     ta.addEventListener("paste", e => {
       if(pendingSends.has(getActive()) || deps.readOnly()){ e.preventDefault(); return; }
-      let added = false;
+      const picked = [];
       for(const it of (e.clipboardData && e.clipboardData.items) || []){
-        if(it.kind === "file"){ const f = it.getAsFile(); if(f){ files.push({ file: f, name: f.name || "pasted.png" }); added = true; } }
+        if(it.kind === "file"){ const f = it.getAsFile(); if(f) picked.push(f); }
       }
-      if(added){ attachmentsChanged = true; renderChips(); }
+      stage(picked);
     });
   }
-  if(fileInput) fileInput.addEventListener("change", () => { if(pendingSends.has(getActive()) || deps.readOnly()) return; for(const f of fileInput.files){ files.push({ file: f, name: f.name }); attachmentsChanged = true; } fileInput.value = ""; renderChips(); });
+  if(fileInput) fileInput.addEventListener("change", () => { if(pendingSends.has(getActive()) || deps.readOnly()) return; stage(fileInput.files); fileInput.value = ""; });
   if(bar){
     ["dragover","dragenter"].forEach(ev => bar.addEventListener(ev, e => { e.preventDefault(); if(pendingSends.has(getActive()) || deps.readOnly()) return; bar.classList.add("drag"); }));
     ["dragleave","drop"].forEach(ev => bar.addEventListener(ev, e => { e.preventDefault(); bar.classList.remove("drag"); }));
-    bar.addEventListener("drop", e => { if(pendingSends.has(getActive()) || deps.readOnly()) return; for(const f of (e.dataTransfer && e.dataTransfer.files) || []){ files.push({ file: f, name: f.name }); attachmentsChanged = true; } renderChips(); });
+    bar.addEventListener("drop", e => { if(pendingSends.has(getActive()) || deps.readOnly()) return; stage((e.dataTransfer && e.dataTransfer.files) || []); });
   }
   const btn = root.querySelector("#sendbtn");
   if(btn) bindButtonActivation(btn, () => {
@@ -151,22 +156,23 @@ export function initCompose(root, deps){
   if(ab && fileInput) ab.addEventListener("click", () => { if(!pendingSends.has(getActive()) && !deps.readOnly()) fileInput.click(); });
   updateComposerAccess(accessReadOnly);
 
-  function persistDraft(klaxId, text, transmitted = false){
+  // persistDraft keeps the message of the composer in the outbox. The same message stays the same entry,
+  // whatever a request has marked in it.
+  function persistDraft(klaxId, text, sending = false){
     if(!klaxId) return false;
     const previous = retryNonce;
     const cur = previous ? outboxGet(previous) : null;
-    if(!text){
+    if(!attachmentsChanged && cur && cur.text === text) return true;
+    if(!text && !sending){
       if(cur && !outboxDrop(previous)) return false;
-      retryNonce = transmitted ? (!attachmentsChanged && previous) || newNonce() : "";
+      retryNonce = "";
       attachmentsChanged = false;
       return true;
     }
     if(!sendTabSecure) return false;
-    if(!transmitted && !attachmentsChanged && cur && cur.text === text) return true;
-    const reuse = transmitted && !attachmentsChanged && previous && (!cur || cur.text === text);
-    const nonce = reuse ? previous : newNonce();
-    if(!outboxPut({ klax_id: klaxId, text, nonce, sent: transmitted, at: (cur && cur.at) || Date.now() })){
-      if(!cur && !transmitted) retryNonce = "";
+    const nonce = sending && !attachmentsChanged && !cur && previous || newNonce();
+    if(text && !outboxPut({ klax_id: klaxId, text, nonce, sent: false, at: (cur && cur.at) || Date.now() })){
+      if(!cur && !sending) retryNonce = "";
       return false;
     }
     retryNonce = nonce;
@@ -228,6 +234,33 @@ export function initCompose(root, deps){
     attachmentsChanged = !!(d && d.attachmentsChanged);
   }
 
+  // Picked files take their places at once and show when all are read; slow ones show by name before.
+  function stage(picked){
+    const home = files, added = [], refused = [];
+    let room = attachLimit() - files.reduce((sum, f) => sum + f.size, 0);
+    for(const file of picked){
+      const f = { name: file.name || "pasted.png", size: file.size };
+      if(f.size > room){ refused.push(f); continue; }
+      room -= f.size;
+      f.read = file.arrayBuffer().then(data => { f.file = new Blob([data], { type: file.type }); }, () => {});
+      added.push(f);
+    }
+    const names = list => quoted(list.map(f => f.name));
+    if(refused.length && deps.notice) deps.notice("Не удалось приложить " + names(refused) + ": все вложения вместе — не больше " + Math.floor(attachLimit() / 2 ** 20) + " МиБ.");
+    if(!added.length) return;
+    files.push(...added);
+    attachmentsChanged = true;
+    const show = () => { if(files === home) renderChips(); };
+    const slow = setTimeout(show, MOTION_MS);
+    Promise.all(added.map(f => f.read)).then(() => {
+      clearTimeout(slow);
+      const lost = added.filter(f => !f.file && home.includes(f));
+      for(const f of lost) home.splice(home.indexOf(f), 1);
+      if(lost.length && deps.notice) deps.notice("Не удалось прочитать " + names(lost) + ". Приложите заново.");
+      show();
+    });
+  }
+
   // The row of files opens for the first one, closes after the last one and dissolves in between.
   function renderChips(){
     const chips = root.querySelector("#chips");
@@ -237,23 +270,28 @@ export function initCompose(root, deps){
       return;
     }
     if(shown){ dissolve(chips, paintChips); return; }
+    const closing = chips.inert;
     paintChips();
-    flow([chips], false);
+    if(!closing) flow([chips], false);
   }
   function paintChips(){
     const chips = root.querySelector("#chips");
     if(!chips) return;
+    if(files.length && chips.inert) flow([chips], false); // it opens back
     chips.classList.toggle("hidden", files.length === 0);
     chips.innerHTML = "";
-    files.forEach((f, i) => {
+    files.forEach(f => {
       const c = document.createElement("div");
       c.className = "chip";
       const thumb = thumbURL(f);
       c.innerHTML = (thumb ? '<img alt="">' : '<span class="ic">📎</span>') + '<span class="nm"></span><button type="button" class="rm cross" title="Убрать вложение" aria-label="Убрать вложение"></button>';
       c.querySelector(".nm").textContent = f.name;
       if(thumb) c.querySelector("img").src = thumb;
-      c.querySelector(".rm").addEventListener("click", () => {
-        if(pendingSends.has(getActive()) || accessReadOnly) return;
+      const rm = c.querySelector(".rm");
+      rm.disabled = pendingSends.has(getActive()) || accessReadOnly;
+      rm.addEventListener("click", () => {
+        const i = files.indexOf(f);
+        if(i < 0 || pendingSends.has(getActive()) || accessReadOnly) return;
         releaseThumb(f);
         files.splice(i, 1); attachmentsChanged = true; renderChips();
       });
@@ -269,10 +307,8 @@ export function initCompose(root, deps){
     const klaxId = getActive();
     if(!klaxId) return;
 
-    if(!persistDraft(klaxId, text, true)){
-      if(deps.notice) deps.notice("Не удалось сохранить сообщение локально — отправка отменена. Черновик остаётся во вводе.");
-      return;
-    }
+    const refuse = () => { if(deps.notice) deps.notice("Не удалось сохранить сообщение локально — отправка отменена. Черновик остаётся во вводе."); };
+    if(!persistDraft(klaxId, text, true)) return refuse();
     const nonce = retryNonce;
     const controller = new AbortController();
     const sending = { controller, cancelReady: false };
@@ -283,8 +319,15 @@ export function initCompose(root, deps){
       sending.cancelReady = true;
       updateComposerAccess(accessReadOnly);
     }, 3000);
-    let accepted = false;
+    let accepted = false, posted = false;
     try {
+      if(staged.some(f => !f.file)){
+        await Promise.race([Promise.all(staged.map(f => f.read)), new Promise((_, stop) => controller.signal.addEventListener("abort", stop))]);
+        if(staged.some(f => !f.file)) return; // stage names the unread one and takes it out
+      }
+      // From here on the server may take the message, whatever becomes of the answer.
+      posted = outboxPut({ at: Date.now(), ...outboxGet(nonce), klax_id: klaxId, text, nonce, sent: true, files: staged.map(f => f.name) });
+      if(!posted) return refuse();
       let r;
       if(staged.length){
         const fd = new FormData();
@@ -299,7 +342,7 @@ export function initCompose(root, deps){
       if(!accepted && deps.notice) deps.notice(await apiError(r, "Отправка не подтверждена — сообщение сохранено во вводе"));
     } catch(e){
       if(deps.notice) deps.notice(controller.signal.reason === "cancelled"
-        ? "Ожидание отменено. Черновик сохранён; сообщение могло быть принято сервером."
+        ? posted ? "Ожидание отменено. Черновик сохранён; сообщение могло быть принято сервером." : "Отправка отменена. Черновик сохранён."
         : "Отправка не подтверждена — сообщение сохранено во вводе. Можно повторить отправку.");
     } finally {
       clearTimeout(cancelTimer);
@@ -356,10 +399,13 @@ export function recoverOutbox(deps, observedBeforeRequest = []){
   const list = outboxList().sort((a, b) => (a.at || 0) - (b.at || 0));
   const isLive = deps && deps.isLive;
   const groups = new Map(); // target klaxId -> separate original drafts, in submission order
+  const lost = []; // attachments of submitted messages: they lived in the page
   let orphaned = outboxList(LEGACY_OB_PREFIX).filter(e => e.text).length;
   for(const e of list){
-    if(!e || !e.text){ outboxDrop(e && e.nonce); continue; } // nothing recoverable (no text)
-    if(isLive && !isLive(e.klax_id)){
+    const live = !isLive || isLive(e.klax_id);
+    if(live) lost.push(...e.files || []);
+    if(!e.text){ outboxDrop(e.nonce); continue; } // nothing recoverable (no text)
+    if(!live){
       if(!discardable.has(e.nonce) || !discardUnsent(e)) orphaned++;
       continue;
     }
@@ -374,9 +420,10 @@ export function recoverOutbox(deps, observedBeforeRequest = []){
     if(entries.length) recoveryQueues[target] = entries;
     recovered += 1 + entries.length;
   }
-  if(recovered && deps && deps.notice){
-    deps.notice("Восстановлено черновиков: " + recovered);
+  if(deps && deps.notice){
+    if(recovered) deps.notice("Восстановлено черновиков: " + recovered);
+    if(lost.length) deps.notice("Вложения не восстановлены: " + quoted(lost) + ". Проверьте, дошло ли сообщение, и приложите их заново.", "warning");
+    if(orphaned) deps.notice("Сохранено сообщений без доступной сессии: " + orphaned);
   }
-  if(orphaned && deps && deps.notice) deps.notice("Сохранено сообщений без доступной сессии: " + orphaned);
   return recovered;
 }

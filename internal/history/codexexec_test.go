@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -66,6 +67,12 @@ func TestDecodeCodexExecTools(t *testing.T) {
 			input:     `const r = await tools.write_stdin({session_id: 7, chars: "y\n"}); text(r.output);`,
 			wantName:  "Exec",
 			wantLabel: "ввод: y",
+		},
+		{
+			name:      "write_stdin with a control character -> Exec input",
+			input:     `await tools.write_stdin({session_id: 7, chars: "\u0003"})`,
+			wantName:  "Exec",
+			wantLabel: "ввод: ^C`",
 		},
 		{
 			name:      "string-aware: tools.* inside the command is not a call",
@@ -190,9 +197,9 @@ func TestDecodeCodexExecBatch(t *testing.T) {
 		{"array before the next statement", "const calls = [{cmd:\"pwd\"}]\nawait Promise.all(calls.map(x => tools.exec_command(x)))", "pwd"},
 		{"interpolating template", "await Promise.all(files.map(f => tools.exec_command({cmd: `cat ${f}`})))", "cat ${f}"},
 		{"array of calls mapped to outputs", `text([await tools.exec_command({cmd:"pwd"}), await tools.exec_command({cmd:"ls"})].map(r => r.output))`, "pwd|ls"},
-		{"regex with a quote", `const q=s=>"'"+s.replace(/'/g,"'\\''")+"'"; text(await tools.exec_command({cmd:"cat "+q("a b")}));`, `cat ${q("a b")}`},
+		{"regex with a quote", `const q=s=>"'"+s.replace(/'/g,"'\\''")+"'"; text(await tools.exec_command({cmd:"cat "+q("a b")}));`, `cat '${s.replace(/'/g,"'\\''")}'`},
 		{"array of ids", "await Promise.all([31,65].map(id => tools.exec_command({cmd:`gh run watch ${id}`})))", "gh run watch 31|gh run watch 65"},
-		{"arithmetic of numbers stays open", "await tools.exec_command({cmd:'sleep '+(1+2)}); await tools.exec_command({cmd:1+2+'s'}); await Promise.all([1.50,07].map(n => tools.exec_command({cmd:`x ${n}`})))", "sleep ${(1+2)}|1${2}s|x ${n}|x ${n}"},
+		{"arithmetic of numbers stays open", "await tools.exec_command({cmd:'sleep '+(1+2)}); await tools.exec_command({cmd:1+2+'s'}); await Promise.all([1.50,07].map(n => tools.exec_command({cmd:`x ${n}`})))", "sleep ${1+2}|${1+2}s|x ${n}|x ${n}"},
 		{"division is not a regex", `const n = a / 2; await tools.exec_command({cmd:"x/y"})`, "x/y"},
 		{"escaped interpolation", "await tools.exec_command({cmd:`echo \\${x} \\`q\\``})", "echo ${x} `q`"},
 	} {
@@ -243,6 +250,197 @@ func TestDecodeCodexExecStoredHelpers(t *testing.T) {
 		if got := strings.Join(execCommands(t, decodedTools(tc.src, store)), "|"); got != tc.want {
 			t.Fatalf("%s: commands = %q, want %q", tc.src, got, tc.want)
 		}
+	}
+}
+
+// The names of an array pattern — in a declaration, a loop head or a parameter — stand for the
+// elements the source states. A command it states nothing of, also because a name may have got
+// another value, is unknown.
+func TestDecodeCodexExecArrayPatterns(t *testing.T) {
+	const none = "команда не определена"
+	for _, tc := range []struct{ name, src, want string }{
+		{"declaration", `const [cmd, n] = ["pwd", 3000]; await tools.exec_command({cmd, max_output_tokens: n})`, "`pwd`"},
+		{"loop head", `for (const [n, cmd] of [["a","pwd"],["b","date"]]) { text(n); await tools.exec_command({cmd}) }`, "`pwd`|`date`"},
+		{"parameter", `await Promise.all([["a","pwd"],["b","date"]].map(async ([n, cmd]) => tools.exec_command({cmd})))`, "`pwd`|`date`"},
+		{"skipped, nested and default", `const [, [cmd = "ls"], dir = "/w"] = ["x", ["pwd"], "/v"]; await tools.exec_command({cmd: cmd + " " + dir})`, "`pwd /v`"},
+		{"flattened", `const [a, b, c] = ["pwd", ["ls", "date"]].flat(); await tools.exec_command({cmd: c})`, "`date`"},
+		{"a flattened parameter", `await Promise.all([[["pwd"], 10]].map(c => { const [cmd] = c.flat(); return tools.exec_command({cmd}) }))`, "`pwd`"},
+		{"a function called at once", "store('go',`async (cmd, n) => await (async (cmd, n = 2600) => { text(await tools.exec_command({cmd, max_output_tokens: n})) })('cd /w && ' + cmd, n)`); await eval(load('go'))('make', 100)", "`cd /w && make`"},
+		{"called at once twice over", "store('go',`async cmd => (async cmd => (async cmd => tools.exec_command({cmd}))('a && ' + cmd))('b && ' + cmd)`); await eval(load('go'))('c')", "`a && b && c`"},
+		{"called at once with a call", `(r => text(r.output))(await tools.exec_command({cmd: "pwd"}))`, "`pwd`"},
+		{"a literal that looks like a name", "const [cmd] = ['${cmd}']; await tools.exec_command({cmd})", "`${cmd}`"},
+		{"an index is no change", `const out = {}; for (const [cmd] of [["pwd"]]) out[cmd] = await tools.exec_command({cmd})`, "`pwd`"},
+		{"partly stated", "const [f] = pick(); await tools.exec_command({cmd: `cat ${f}`}); await tools.exec_command({cmd: 'ls ' + f})", "`cat ${f}`|`ls ${f}`"},
+		{"computed", "const cmd = select(); await tools.exec_command({cmd}); await tools.exec_command({cmd: `${pick({a: 1})}`}); await tools.exec_command(opts)", none + "|" + none + "|" + none},
+		{"computed array", `const [cmd] = pick(); await tools.exec_command({cmd})`, none},
+		{"after a spread", `const [cmd] = [...xs, "pwd"]; await tools.exec_command({cmd})`, none},
+		{"after an unknown flattened element", `const [a, cmd] = [xs, "pwd"].flat(); await tools.exec_command({cmd})`, none},
+		{"assigned", `let [cmd] = ["pwd"]; if (f) cmd = "rm x"; await tools.exec_command({cmd})`, none},
+		{"assigned by a pattern", `let [cmd, b] = ["pwd", "date"]; [cmd, b] = [b, cmd]; await tools.exec_command({cmd})`, "`date`"},
+		{"shadowed by a parameter", `const [cmd] = ["pwd"]; const run = cmd => tools.exec_command({cmd}); await run("date")`, "`date`"},
+		{"a block's name ends with it", `const [cmd] = pick(); { const [cmd] = ["date"]; await tools.exec_command({cmd}) } await tools.exec_command({cmd})`, "`date`|" + none},
+		{"shadowed in a stored function", "store('a',`async x => { const cmd = pick(x); await tools.exec_command({cmd}) }`); store('b',`async cmd => { await tools.exec_command({cmd}); await eval(load('a'))('x') }`); await eval(load('b'))('pwd')", "`pwd`|" + none},
+		{"a changed rest parameter", "store('r',`async (...cs) => { cs.push('ls'); await Promise.all(cs.map(cmd => tools.exec_command({cmd}))) }`); await eval(load('r'))('pwd')", "`pwd`|`ls`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, tool := range decodedTools(tc.src, codexStore{}) {
+				got = append(got, strings.TrimPrefix(tool.Label, "⚙️ Exec: "))
+			}
+			if got := strings.Join(got, "|"); got != tc.want {
+				t.Fatalf("commands = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A command is stated to run, without a mark, only when the wrapper surely runs it with exactly this
+// text, whatever the values klax does not know. `~` marks a text with something unknown in it, `?` a
+// command that may not run.
+func TestDecodeCodexExecCertainty(t *testing.T) {
+	const none = "команда не определена"
+	run := "const run = cmd => tools.exec_command({cmd}); "
+	for _, tc := range []struct{ name, src, want string }{
+		{"arguments run before the call", run + `const both = async (a, b) => { await a; await run("c") }; await both(run("a"), run("b"))`, "a|b|c"},
+		{"a function nobody calls", `const clean = () => tools.exec_command({cmd:"rm x"}); await tools.exec_command({cmd:"ls"})`, "ls"},
+		{"unknown conditions", run + `if (x) run("a"); x && run("b"); x ? run("c") : run("d"); x || run("e"); await run("f")`, "a?|b?|c?|d?|e?|f"},
+		{"known conditions", run + `const dry = false; if (dry) run("a"); else run("b"); dry || run("c"); run(dry ? "d" : "e")`, "b|c|e"},
+		{"an optional call", run + `x?.each(await run("a")); run("b")`, "a?|b"},
+		{"braces in the strings of a template", "await tools.exec_command({cmd: `echo ${'}'} ${`{${'`'}`}.`})", "echo } {`."},
+		{"keys after a spread and before it", `await tools.exec_command({...opts, cmd:"a"}); await tools.exec_command({cmd:"b", ...opts}); await tools.exec_command({cmd:"c", ...undefined})`, "a|" + none + "~|c"},
+		{"places after a flattened list", run + `const [, b] = [["x", "y"], "z"].flat(); run(b); const [, c] = [list(), "z"].flat(); run(c)`, "y|" + none + "~"},
+		{"one list under two names", run + `const a = ["x"], b = a; b.push("y"); a.map(run); seen(b); a.map(run)`, "x|y|" + none + "~?"},
+		{"a value set in a part that may not run", run + `let a = "x"; if (y) a = "z"; run(a); const o = {a: "x"}; try { o.a = "y" } catch {} run(o.a)`, none + "~|" + none + "~"},
+		{"a loop that may be left", run + `let a = "x"; for (const m of ["y", "z"]) { a = m; if (y) break } run(a); for (const m of ["1", "2"]) { if (y) continue; a = m } run(a)`, none + "~|" + none + "~"},
+		{"a list walk that may be cut short", run + `let a = "x"; (async () => { ["y", "z"].map(m => { a = m; if (y) throw 1 }) })(); run(a)`, none + "~"},
+		{"after a way out", run + `run("a"); if (x) exit(); run("b")`, "a|b?"},
+		{"after a function that may throw", run + `const check = r => { if (r) throw 1 }; run("a"); check(x); run("b"); try { check(x) } finally { run("c") }`, "a|b?|c?"},
+		{"after code that is not followed", run + `run("a"); await eval(load("x"))(); run("b")`, "a|b?"},
+		{"a return ends its function only", run + `const f = a => { if (a) return "x"; return "y" }; run(f(1)); run(f(z)); run("a")`, "x|" + none + "~|a"},
+		{"a task runs on by itself", run + `let a = "x"; const job = async () => { run("a"); await wait(); a = "y"; run("b") }; const j = job(); run(a); await j`, "a|b?|" + none + "~"},
+		{"a failure waits for its await", run + `const job = async m => { run(m); if (x) throw 1 }; await Promise.all(["a", "b"].map(job)); run("c")`, "a|b|c?"},
+		{"strings", `await tools.exec_command({cmd: "\x41\u0042\t" + '\'' + "a\` + "\n" + `b"}); await tools.exec_command({cmd: "\ud83d\ude00 " + "x"})`, "AB '" + "ab|" + `${"\ud83d\ude00 "}x~`},
+		{"ends of statements and comments", "const a = 1 /* x\n */ const b = 4 / 2 / 1\nconst c = /[/']/.test(b) // tools.exec_command({cmd:'x'})\n;[1].map(n => tools.exec_command({cmd: 'n ' + n}))\nif (a) { } else tools.exec_command({cmd:'x'})", "n 1"},
+		{"what is no wrapper", `await tools.exec_command({cmd:"a"}); class X {}`, ""},
+		{"what an optional chain leaves out", run + `const a = null, b = ["x"]; a?.[run("a")].c(run("b")); b?.map(run); b.missing?.(run("c"))`, "x|c?"},
+		{"a value a pattern starts with", run + `let a = "x", b = "x"; try { throw {} } catch ({c = (a = "y")}) {} run(a); const l = [2, "y"]; [l.length, b = "z"] = l; run(b)`, none + "~|" + none + "~"},
+		{"eval under another name", run + `let a = "x"; const f = eval; f("a = 'y'"); run(a)`, none + "~?"},
+		{"parameters and the names of the body", run + `const a = "x"; function f(get = () => a) { const a = "y"; return get() + a } run(f()); run(((b, get = () => b) => { var b; b += "y"; return get() + b })("x"))`, "xy|xxy"},
+		{"arguments change along with parameters", `const o = {cmd: "x"}; function f(p) { arguments[0].cmd = "y" } f(o); await tools.exec_command(o)`, ""},
+		{"functions JavaScript calls itself", run + `let a = "x", b = "x"; const o = {toString: () => { a = "y"; return "" }}; text("" + o); run(a); await {then: f => { b = "y"; f() }}; run(b); if (await {then: f => f("")}) run("c")`, none + "~|" + none + "~|c?"},
+		{"a tag", "const f = (texts, o) => { o.cmd = 'y' }, o = {cmd: 'x'}; f`a ${o}`; await tools.exec_command(o)", "y"},
+		{"what a pass of a loop leaves to the next", run + `const o = {cmd: "x"}, seen = []; for (const f of list()) { if (seen.length) o.cmd = "y"; seen.push(f) } await tools.exec_command(o); let a = "x", on = false; const set = () => { a = "y" }, turn = () => { on = true }; [...list()].map(() => { if (on) set(); turn() }); run(a)`, none + "~|" + none + "~"},
+		{"a way out of a later pass", run + `let on = false; do { if (on) run("a"); run("b"); on = true } while (x); run("c"); const s = {on}; for (let i = 0; i < 2; i++) { if (!s.on) exit(); s.on = false } run("d")`, "b|a?|c|d?"},
+		{"a pass waits for the one before", run + `let j; for (const f of list()) { await j; j = (async () => { throw 1 })() } run("a")`, "a?"},
+		{"what a task has made and changes later", run + `let get; const box = {}; (async () => { let a = "x"; const o = {cmd: a}; get = () => a; box.o = o; await wait(); a = o.cmd = "y" })(); run(get()); await tools.exec_command(box.o)`, none + "~|" + none + "~"},
+		{"a task that waits in a loop", run + `let a = "x"; (async () => { for (const f of list()) await f; a = "y" })(); run(a)`, none + "~"},
+		{"a helper called in a loop", "const run = async cmd => tools.exec_command({cmd}); for (const f of list()) run(`cat ${f}`)", "cat ${f}~?"},
+		{"a finally that may be left by itself", run + `let a = "x"; for (const m of ["y"]) { try { if (q) break } finally { if (q) break; a = m } } run(a)`, none + "~"},
+		{"a function given to unknown code may throw later", run + `try { keep(() => { throw 1 }) } catch {} run("a"); text(1); run("b")`, "a|b?"},
+		{"members of the kernel's functions", run + `if (x) globalThis.exit(); run("a"); globalThis.exit(); run("b")`, "a?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acts, _, _ := decodeCodexExecTools(tc.src, codexStore{})
+			var got []string
+			for _, a := range acts {
+				cmd := strings.Trim(strings.TrimPrefix(a.tool.Label, "⚙️ Exec: "), "`")
+				if a.key == "" {
+					cmd += "~"
+				}
+				if a.maybe {
+					cmd += "?"
+				} else if a.open != (a.key == "") {
+					t.Errorf("%s: open = %v", cmd, a.open)
+				}
+				got = append(got, cmd)
+			}
+			if got := strings.Join(got, "|"); got != tc.want {
+				t.Fatalf("commands = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// load gives back exactly what store kept last, or nothing is known of it.
+func TestDecodeCodexExecMemory(t *testing.T) {
+	store := codexStore{}
+	const none = "команда не определена"
+	for _, tc := range []struct{ src, want string }{
+		{`store("a", "x"); store("b", ["y", {c: "z"}]); store("part-1", "p")`, ""},
+		{`const b = load("b"); b.push("w"); await tools.exec_command({cmd: load("a") + b[1].c + load("b").length})`, "`xz2`"},
+		{`if (q) store("a", "w"); const keep = async (n, v) => { await v; store("part-" + n, v) }; keep(q, 1)`, ""},
+		{`await tools.exec_command({cmd: load("a")}); await tools.exec_command({cmd: load("part-1")}); await tools.exec_command({cmd: load("b")[0]})`, none + "|" + none + "|`y`"},
+		{`store("a", "v"); if (q) exit(); store("b", ["u"])`, ""},
+		{`await tools.exec_command({cmd: load("a")}); await tools.exec_command({cmd: load("b")[0]})`, "`v`|" + none},
+		{`store("a", "broken"`, ""},
+		{`await tools.exec_command({cmd: load("a")})`, none},
+		{`store("a", "x"); store("b", "x"); store("c", ["x", undefined]); const l = null; l?.[store("a", "y")]; try { throw {} } catch ({e = store("b", "y")}) {}`, ""},
+		{`await tools.exec_command({cmd: load("a")}); await tools.exec_command({cmd: load("b")}); await tools.exec_command({cmd: load("c")[1] + "x"})`, "`x`|" + none + "|`${load(\"c\")[1]}x`"},
+		{`store("b", "x"); const s = {}; for (const f of list()) { if (s.on) store("b", "y"); s.on = 1 }`, ""},
+		{`await tools.exec_command({cmd: load("a")}); await tools.exec_command({cmd: load("b")}); store.call(null, "a", "y")`, "`x`|" + none},
+		{`await tools.exec_command({cmd: load("a")})`, none},
+	} {
+		var got []string
+		for _, tool := range decodedTools(tc.src, store) {
+			got = append(got, strings.TrimPrefix(tool.Label, "⚙️ Exec: "))
+		}
+		if got := strings.Join(got, "|"); got != tc.want {
+			t.Fatalf("%s: commands = %q, want %q", tc.src, got, tc.want)
+		}
+	}
+}
+
+// Decoding takes bounded work, whatever the wrapper holds.
+func TestDecodeCodexExecLimits(t *testing.T) {
+	for name, src := range map[string]string{
+		"nesting":   strings.Repeat("[", maxExecInput/2) + strings.Repeat("]", maxExecInput/2),
+		"recursion": `const f = n => { f(n); f(n) }; f(1)`,
+		"loops":     `const l = [1,2,3,4,5,6,7,8,9]; ` + strings.Repeat("for (const a of l) ", 9) + `text(a)`,
+		"doubling":  `let l = ["x"]; ` + strings.Repeat("l = [...l, ...l]; ", 40),
+		"growth":    `const l = ["x"]; for (const a of l) l.push(a)`,
+		"length":    `text("` + strings.Repeat("x", maxExecInput) + `")`,
+		"copies":    `const l = [` + strings.Repeat("0,", 4000) + `]; [` + strings.Repeat("l,", 4000) + `].flat()`,
+		"holes":     `const f = ([` + strings.Repeat(",", 50000) + `]) => 1; ` + strings.Repeat("f(); ", 10000),
+		"cycle":     `const l = [` + strings.Repeat("0,", 20000) + `]; l[0] = l; store("l", l)`,
+		"changes":   `let v; ` + strings.Repeat("if (a) { ", 180) + strings.Repeat("v = 1; ", 15000) + strings.Repeat("}", 180),
+		"long rows": `let s = "x"; ` + strings.Repeat("s += s; ", 16) + `tools.view_image({path: s})`,
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if acts, _, opaque := decodeCodexExecTools(src, codexStore{}); len(acts) > 0 || !opaque {
+			t.Errorf("%s: %d actions, opaque %v", name, len(acts), opaque)
+		}
+		if runtime.ReadMemStats(&after); after.TotalAlloc-before.TotalAlloc > 64<<20 {
+			t.Errorf("%s takes %d bytes", name, after.TotalAlloc-before.TotalAlloc)
+		}
+	}
+	store := codexStore{}
+	for i := range 100 {
+		decodeCodexExecTools(fmt.Sprintf(`let s = "x"; %s store("a%d", s)`, strings.Repeat("s += s; ", 16), i), store)
+	}
+	if size := jsSize(&jsObject{fields: store}); size > maxJSMemory+64 || size < maxJSMemory/2 {
+		t.Errorf("%d bytes are kept between wrappers", size)
+	}
+	store = codexStore{}
+	for i := range 4 {
+		decodeCodexExecTools(fmt.Sprintf(`[%s].forEach((v, i) => { store("%d-" + i, 1) })`, strings.Repeat("0,", 1000), i), store)
+	}
+	if n := len(store); n > maxJSMemory/jsNameCost || n < 900 {
+		t.Errorf("%d names are kept between wrappers", n)
+	}
+	store = codexStore{}
+	heap := func() int64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	before := heap()
+	for i := range 40 {
+		decodeCodexExecTools(fmt.Sprintf(`store("a%d", ["x", 1, true, {b: "y"}]) //%s`, i, strings.Repeat("-", 100000)), store)
+	}
+	if size := heap() - before; len(store) != 40 || size > 1<<20 {
+		t.Errorf("%d values between wrappers take %d bytes", len(store), size)
 	}
 }
 
@@ -417,7 +615,7 @@ func TestCodexExecCompletionRows(t *testing.T) {
 		execDone(120, "head -45 notes.md", 0),
 		execOutput(130, "c1"),
 		// Computed commands: only completion items say what ran.
-		execCall(200, "c2", "const fs=['a.go','b.go'];await eval(load('h'))(...fs.map(f=>'sed -n 1,20p '+f))"),
+		execCall(200, "c2", "const fs=changed();await eval(load('h'))(...fs.map(f=>'sed -n 1,20p '+f))"),
 		execDone(220, "sed -n 1,20p b.go", 0),
 		execDone(230, "sed -n 1,20p a.go", 2),
 		execOutput(240, "c2"),
@@ -491,6 +689,46 @@ func TestCodexExecCompletionRepeats(t *testing.T) {
 	}
 }
 
+// A stored function that takes its command out of an array pattern shows every command once and in
+// launch order, like the same commands written out: with their completion items, late, out of order
+// or without them.
+func TestCodexExecPatternCommands(t *testing.T) {
+	helper := "store(\"r\",`async (...cs)=>Promise.all(cs.map(async c=>{let [cmd,max_output_tokens]=[c].flat();let r=await tools.exec_command({cmd,max_output_tokens});text(r.output)}))`);"
+	for _, src := range []string{
+		`await tools.exec_command({cmd:"pwd"});await tools.exec_command({cmd:"date"})`,
+		helper + `await eval(load("r"))("pwd","date")`,
+		helper + `await eval(load("r"))(["pwd",3000],"date")`,
+		helper + `await eval(load("r"))("pwd");await eval(load("r"))("date")`,
+	} {
+		for _, rest := range [][]string{
+			{execOutput(5, "a")},
+			{execDone(2, "pwd", 0), execDone(3, "date", 0), execOutput(5, "a")},
+			{execDone(2, "date", 0), execOutput(5, "a")},
+			{execOutput(5, "a"), execDone(6, "date", 0), execDone(7, "pwd", 0)},
+		} {
+			lines := append([]string{execUser(0, "go"), execCall(1, "a", src)}, append(rest, execTaskComplete(9))...)
+			if got := toolLabels(checkFinalRows(t, lines)); !reflect.DeepEqual(got, []string{"⚙️ Exec: `pwd`", "⚙️ Exec: `date`"}) {
+				t.Fatalf("%s\nrows = %q", strings.Join(lines, "\n"), got)
+			}
+		}
+	}
+	lines := []string{
+		execUser(0, "go"),
+		execCall(100, "a", helper+`await eval(load("r"))("pwd","pwd")`),
+		execDone(110, "pwd", 0),
+		execDone(120, "pwd", 0),
+		execOutput(130, "a"),
+		execCall(200, "b", `await eval(load("r"))("pwd",["ls",100])`),
+		execDone(210, "ls", 0),
+		execOutput(220, "b"),
+		execTaskComplete(300),
+	}
+	want := []string{"⚙️ Exec: `pwd`", "⚙️ Exec: `pwd`", "⚙️ Exec: `pwd`", "⚙️ Exec: `ls`"}
+	if got := toolLabels(checkFinalRows(t, lines)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
+	}
+}
+
 // Findings of the completion rows: each scenario ends as a full read and keeps published rows.
 func TestCodexExecCompletionCases(t *testing.T) {
 	for _, tc := range []struct {
@@ -537,12 +775,12 @@ func TestCodexExecCompletionCases(t *testing.T) {
 			execFileChange(110, map[string]string{"/w/a": "add"}),
 			execOutput(120, "a"),
 		}, []string{"📝 Write: /w/a"}},
-		{"a patch concatenated over lines stays open", []string{
+		{"a patch concatenated over lines is known", []string{
 			execUser(0, "go"),
 			execCall(100, "a", "const f = \"a\";\nconst p = \"*** Begin Patch\\n*** Add File: \"\n  + f + \"\\n+x\\n*** End Patch\";\nawait tools.apply_patch(p)"),
 			execFileChange(110, map[string]string{"/w/a": "add"}),
 			execOutput(120, "a"),
-		}, []string{"📝 Write: /w/a"}},
+		}, []string{"📝 Write: a"}},
 		{"a turn's late item after its end is not shown", []string{
 			execUser(0, "go"),
 			execCall(100, "a", "await eval(load('x'))()"),
@@ -577,7 +815,7 @@ func TestCodexExecCompletionCases(t *testing.T) {
 			execCall(400, "d", `text(load("k")); await eval(load("run"))()`),
 			execOutput(410, "d"),
 		}, []string{"🔧 exec", "🔧 exec", "🔧 frobnicate", "🔧 exec"}},
-		{"a memory wrapper waiting for its output is replaced by its late command item", []string{
+		{"a memory wrapper waiting for its output is replaced by its late command item, one that only names a tool does not wait", []string{
 			execUser(0, "go"),
 			execCall(100, "a", `store("r", await eval(load("m"))("make"))`),
 			execOutput(110, "a"),
@@ -587,7 +825,7 @@ func TestCodexExecCompletionCases(t *testing.T) {
 			execOutput(220, "b"),
 			execCall(300, "c", `store("s", "tools.exec_command")`),
 			execTaskComplete(310),
-		}, []string{"🔧 exec", "⚙️ Exec: `make`", "⚙️ Exec: `date`", "🧮 JS · store"}},
+		}, []string{"🔧 exec", "⚙️ Exec: `make`", "🔧 exec", "⚙️ Exec: `date`", "🧮 JS · store"}},
 		{"the kernel's memory ends with the turn: a helper of an earlier turn is unknown, a real repeat stays", []string{
 			execUser(0, "go"),
 			execCall(100, "a", "store(\"b\",`async cmds=>{for(const r of await Promise.allSettled(cmds.map(cmd=>tools.exec_command({cmd}))))text(r)}`)"),
@@ -618,7 +856,7 @@ func TestCodexExecCompletionCases(t *testing.T) {
 			execCall(400, "d", `let ps=(await tools.exec_command({cmd:"ls *.png"})).output.split("\n");for(let path of ps){let im=await tools.view_image({path});image(im.image_url)}`),
 			execDone(410, "ls *.png", 0),
 			execOutput(420, "d"),
-			execCall(500, "e", `await Promise.all(rr.map(p=>tools.view_image({path:p})))`),
+			execCall(500, "e", `const rr=pick(); await Promise.all(rr.map(p=>tools.view_image({path:p})))`),
 			execOutput(510, "e"),
 		}, []string{
 			"🖼️ Image: /tmp/demo/image.png", "🖼️ Image: /tmp/demo/image-2.png",
@@ -638,7 +876,7 @@ func TestCodexExecCompletionCases(t *testing.T) {
 		}, []string{"🎨 Image gen", "🎨 Image edit", "🎨 Image"}},
 		{"a command outliving its script shows once, from its completion item, after the polls", []string{
 			execUser(0, "go"),
-			execCall(100, "a", "store(\"sh\",`async(cmd,args={})=>{const r=await tools.exec_command({cmd:\"set -eu; \"+cmd,yield_time_ms:30000,...args});text(r)}`);store(\"collect\",[\"make a\",\"make b\"].join(\" && \"))"),
+			execCall(100, "a", "store(\"sh\",`async(cmd,args={})=>{const r=await tools.exec_command({cmd:\"set -eu; \"+cmd,yield_time_ms:30000,...args});text(r)}`);store(\"collect\",pick())"),
 			execOutput(110, "a"),
 			execCall(200, "b", `await eval(load("sh"))(load("collect"))`),
 			execOutput(210, "b"),
@@ -658,7 +896,7 @@ func TestCodexExecCompletionCases(t *testing.T) {
 		}, []string{
 			"🧮 JS · store", "⏳ Wait", "⚙️ Exec: `set -eu; make a && make b`", "⏳ Wait",
 			"⚙️ Exec: `echo \"${HOME}\"`", "⚙️ Exec: `echo \"${HOME}\"`",
-			"⚙️ Exec: `${cmd}`",
+			"⚙️ Exec: команда не определена",
 		}},
 		{"a script running on waits for its items; a poll that may not run is no row", []string{
 			execUser(0, "go"),
@@ -715,7 +953,7 @@ func TestCodexExecCompletionCases(t *testing.T) {
 			execFileChange(220, map[string]string{"/w/b.go": "update"}),
 			execOutput(230, "b"),
 			execTaskComplete(300),
-		}, []string{"⚙️ Exec: `make a`", "✏️ Edit: /w/b.go", "🔧 exec", "⚙️ Exec: `${cmd}`"}},
+		}, []string{"⚙️ Exec: `make a`", "✏️ Edit: /w/b.go", "🔧 exec", "⚙️ Exec: команда не определена"}},
 		{"a command that surely ran takes an item before one in a branch", []string{
 			execUser(0, "go"),
 			execCall(100, "a", `const cmd="sleep 5"; await tools.exec_command({cmd,yield_time_ms:1})`),
@@ -756,18 +994,18 @@ func TestCodexExecCompletionCases(t *testing.T) {
 			execOutput(520, "e"),
 			execCall(600, "f", `await tools.image_gen__imagegen({num_last_images_to_include:1,prompt:"x"})`),
 			execOutput(610, "f"),
-		}, []string{"🖼️ Images", "🔧 exec", "🖼️ Image: /a1", "🖼️ Image: /a2", "🧮 JS · load", "⚙️ Exec: `echo 1e-7`", "🎨 Image edit"}},
+		}, []string{"🖼️ Image: /tmp/a.png", "🖼️ Image: /tmp/b.png", "🖼️ Image: /tmp/a.png", "🖼️ Image: /a1", "🖼️ Image: /a2", "🧮 JS · load", "⚙️ Exec: `echo 1e-7`", "🎨 Image edit"}},
 		{"an item an ended script's command may stand for leaves a running wrapper's own row waiting", []string{
 			execUser(0, "go"),
-			execCall(100, "a", `const cmd="sleep 5"; await tools.exec_command({cmd,yield_time_ms:1})`),
+			execCall(100, "a", `await tools.exec_command({cmd:"sleep "+n,yield_time_ms:1})`),
 			execOutput(110, "a"),
-			execCall(200, "b", "store(\"run\",`async cmd=>tools.exec_command({cmd})`); const run=eval(load(\"run\")); await run(\"pwd\")"),
+			execCall(200, "b", `await eval(load("missing"))("pwd")`),
 			execDone(210, "pwd", 0),
 			execOutput(220, "b"),
 			execDone(300, "sleep 5", 0),
 			execCall(400, "c", `await tools.exec_command({cmd,yield_time_ms:1})`),
 			execOutput(410, "c"),
-			execCall(500, "d", "const run=eval(load(\"run\")); await run(\"ls\")"),
+			execCall(500, "d", `await eval(load("missing"))("ls")`),
 			execDone(510, "make", 0),
 			execOutput(520, "d"),
 			execTaskComplete(600),
@@ -793,7 +1031,7 @@ func TestCodexExecCompletionCases(t *testing.T) {
 		}, []string{"🖼️ Image: /a", "🖼️ Image: /b", "⚙️ Exec: `ls`", "⏳ Wait"}},
 		{"a branch command with its text takes its item before another wrapper's waiting own row", []string{
 			execUserItem(0, "go"),
-			execCall(100, "a", `const cmd="sleep 5"; await tools.exec_command({cmd,yield_time_ms:1})`),
+			execCall(100, "a", `await tools.exec_command({cmd:"sleep "+n,yield_time_ms:1})`),
 			execOutput(110, "a"),
 			execCall(200, "b", `await eval(load("missing"))()`),
 			execDone(210, "sleep 5", 0),

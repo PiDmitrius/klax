@@ -193,6 +193,10 @@ or select the session name in the chat header in a sidebar layout. To delete the
 session, choose **Удалить** and confirm. Deleting a session stops any running
 turn. You cannot delete your last session.
 
+Attach files with the paperclip, by pasting or by dropping them on the message
+field. The page copies a file when you add it and sends that copy. The attachments
+of a message take up to 63 MiB together. They do not survive a page reload.
+
 The envelope marks the start of a batch of new messages. The green up arrow
 takes you to the first unread message above the visible area. A reply
 counts as read after its start and end have appeared on screen, in either

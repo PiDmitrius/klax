@@ -601,6 +601,14 @@ func (s *uiServer) handleAuth(w http.ResponseWriter, r *http.Request) {
 
 func (s *uiServer) chatID(user string) string { return uiPrefix + ":" + user }
 
+// maxSendBody caps a send request, attachments included, so a buggy or hostile client cannot
+// exhaust memory or disk while it is parsed. The page keeps attachments below maxAttachBytes, which
+// leaves room for the text and the form around them.
+const (
+	maxSendBody    = 64 << 20
+	maxAttachBytes = 63 << 20
+)
+
 func (s *uiServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.auth(r)
 	if !ok {
@@ -614,9 +622,7 @@ func (s *uiServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	// Accept-during-drain: do NOT refuse here. enqueueToSession durably persists the
 	// message and lets startup replay run it after the restart — the single
 	// acceptance decision lives there, so a UI send during drain is not lost.
-	// Cap the whole request body (attachments included) so a buggy or hostile
-	// client cannot exhaust memory/disk while parsing.
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, maxSendBody)
 	var (
 		text                string
 		nonce               string
@@ -1054,6 +1060,7 @@ func (s *uiServer) handleSPA(w http.ResponseWriter, r *http.Request) {
 		"retry_min_ms": timing.RetryMin.Milliseconds(),
 		"retry_max_ms": timing.RetryMax.Milliseconds(),
 		"sync_ms":      uiSyncInterval.Milliseconds(),
+		"attach_bytes": maxAttachBytes,
 	})
 	page = bytes.ReplaceAll(page, []byte("__KLAX_REQUEST_POLICY__"), policy)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

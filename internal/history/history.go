@@ -955,7 +955,15 @@ func codexWriteStdinTool(chars string) ToolCall {
 	if chars == "" {
 		return toolCall("Wait", "")
 	}
-	return toolCall("Exec", jsonObject("command", "ввод: "+chars))
+	var b strings.Builder
+	for _, c := range chars {
+		if c < ' ' && c != '\n' && c != '\t' { // Ctrl-C is ^C
+			b.WriteByte('^')
+			c += '@'
+		}
+		b.WriteRune(c)
+	}
+	return toolCall("Exec", jsonObject("command", "ввод: "+b.String()))
 }
 
 // codexImageGenTool labels an image generation, or an edit of referenced or earlier images,
