@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -58,36 +59,28 @@ func TestFormattedGroupTrigger(t *testing.T) {
 	}
 }
 
-func TestDispatchInboundFormattedGroupTrigger(t *testing.T) {
+func TestGroupMessageIsStoredAsSent(t *testing.T) {
 	for _, chatID := range []string{"ym:0/0/group", "tg:-1"} {
-		for _, direct := range []bool{false, true} {
-			t.Run(chatID, func(t *testing.T) {
-				t.Setenv("KLAX_DATA_DIR", t.TempDir())
-				d := newTestDeliveryDaemon(&fakeTransport{})
-				d.groupChats = map[string]string{chatID: t.TempDir()}
-				d.store = newStoreWithChat(chatID, "one")
-				d.runners = make(map[runnerKey]*sessionRunner)
-				klaxID := d.store.SessionsFor(chatID)[0].KlaxID
-				sr := d.getRunner(chatID, klaxID)
-				sr.processing = true
-				origin := inbound.Origin{Transport: strings.SplitN(chatID, ":", 2)[0]}
-				text := " \n**КЛ** [тест](https://example.com)\n```go\n  file_name := 1\n```\n "
-				if direct {
-					if !d.handleInbound(Inbound{ChatID: chatID, MsgID: "1", Text: text, Origin: origin}) {
-						t.Fatal("direct admission rejected the trigger")
-					}
-				} else {
-					d.dispatchInbound(chatID, "1", text, nil, nil, false, origin)
-				}
-				log, err := sr.store.InboundLog()
-				if err != nil || len(log) != 1 {
-					t.Fatalf("inbound log: %+v, %v", log, err)
-				}
-				if log[0].Text != text || log[0].OriginalText != text || log[0].Origin != origin {
-					t.Fatalf("formatted message changed: %+v", log[0])
-				}
-			})
-		}
+		t.Run(chatID, func(t *testing.T) {
+			t.Setenv("KLAX_DATA_DIR", t.TempDir())
+			d := newTestDeliveryDaemon(&fakeTransport{})
+			d.groupChats = map[string]groupMode{chatID: {cwd: t.TempDir(), verbose: true}}
+			d.store = newStoreWithChat(chatID, "one")
+			d.runners = make(map[runnerKey]*sessionRunner)
+			klaxID := d.store.SessionsFor(chatID)[0].KlaxID
+			sr := d.getRunner(chatID, klaxID)
+			sr.processing = true
+			origin := inbound.Origin{Transport: transportPrefix(chatID)}
+			text := " \n**КЛ** [тест](https://example.com)\n```go\n  file_name := 1\n```\n "
+			d.handlePosting(posting{chatID: chatID, text: text, origin: origin})
+			log, err := sr.store.InboundLog()
+			if err != nil || len(log) != 1 {
+				t.Fatalf("inbound log: %+v, %v", log, err)
+			}
+			if log[0].Text != text || log[0].OriginalText != text || log[0].Origin != origin {
+				t.Fatalf("formatted message changed: %+v", log[0])
+			}
+		})
 	}
 }
 
@@ -124,33 +117,29 @@ func TestRichMessageFormattedGroupTrigger(t *testing.T) {
 	}
 }
 
-func TestDispatchInboundBareGroupTrigger(t *testing.T) {
+func TestBareGroupTrigger(t *testing.T) {
 	for _, text := range []string{"кл", "кл.", "**кл**", "` кл `", "> кл"} {
-		for _, mode := range []string{"empty", "download_error", "file", "direct"} {
+		for _, mode := range []string{"empty", "download_error", "file"} {
 			t.Run(mode+"/"+text, func(t *testing.T) {
 				t.Setenv("KLAX_DATA_DIR", t.TempDir())
 				const chatID = "tg:-1"
 				tp := &fakeTransport{}
 				d := newTestDeliveryDaemon(tp)
-				d.groupChats = map[string]string{chatID: t.TempDir()}
+				d.groupChats = map[string]groupMode{chatID: {cwd: t.TempDir(), verbose: true}}
 				d.store = newStoreWithChat(chatID, "one")
 				d.runners = make(map[runnerKey]*sessionRunner)
 				sr := d.getRunner(chatID, d.store.SessionsFor(chatID)[0].KlaxID)
 				sr.processing = true
-				var files []attachment
-				var errors []string
-				if mode == "download_error" {
-					errors = []string{"фото: unavailable"}
-				} else if mode == "file" {
-					files = []attachment{{filename: "report.txt", data: []byte("content")}}
+				var files []postedFile
+				if mode != "empty" {
+					files = []postedFile{{"document", "файл", func() ([]byte, string, error) {
+						if mode == "file" {
+							return []byte("content"), "report.txt", nil
+						}
+						return nil, "", errors.New("unavailable")
+					}}}
 				}
-				if mode == "direct" {
-					if d.handleInbound(Inbound{ChatID: chatID, MsgID: "1", Text: text}) {
-						t.Fatal("direct admission accepted a bare trigger")
-					}
-				} else {
-					d.dispatchInbound(chatID, "1", text, files, errors, false, inbound.Origin{Transport: "tg"})
-				}
+				d.handlePosting(posting{chatID: chatID, text: text, files: files})
 				log, err := sr.store.InboundLog()
 				if err != nil {
 					t.Fatal(err)
@@ -162,7 +151,7 @@ func TestDispatchInboundBareGroupTrigger(t *testing.T) {
 				} else if len(log) != 0 {
 					t.Fatalf("bare trigger queued without a file: %+v", log)
 				}
-				if mode == "download_error" && (len(tp.sendLog) != 1 || !strings.Contains(tp.sendLog[0].text, errors[0])) {
+				if mode == "download_error" && (len(tp.sendLog) != 1 || !strings.Contains(tp.sendLog[0].text, "файл: unavailable")) {
 					t.Fatalf("download error not reported: %+v", tp.sendLog)
 				}
 			})

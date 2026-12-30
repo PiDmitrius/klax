@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -81,6 +82,42 @@ type GroupChat struct {
 	ID      string `json:"id"`                // chat ID (e.g. "tg:-100123456")
 	CWD     string `json:"cwd"`               // working directory for the group
 	Verbose *bool  `json:"verbose,omitempty"` // nil = on, for backward-compatible progress output
+}
+
+// DirectChats lists the user's direct chats in the messengers, as chat ids with their prefixes.
+func (u UserIdentity) DirectChats() []string {
+	var chats []string
+	if u.TelegramID != 0 {
+		chats = append(chats, fmt.Sprintf("tg:%d", u.TelegramID))
+	}
+	if u.MaxID != 0 {
+		chats = append(chats, fmt.Sprintf("mx:%d", u.MaxID))
+	}
+	if u.VKID != 0 {
+		chats = append(chats, fmt.Sprintf("vk:%d", u.VKID))
+	}
+	if u.YmLogin != "" {
+		chats = append(chats, "ym:"+u.YmLogin)
+	}
+	return chats
+}
+
+// AllowedChats lists the direct chats of everyone allowed to use klax, messenger by messenger.
+func (c *Config) AllowedChats() []string {
+	var chats []string
+	for _, id := range c.AllowedUsers {
+		chats = append(chats, UserIdentity{TelegramID: id}.DirectChats()...)
+	}
+	for _, id := range c.MaxAllowedUsers {
+		chats = append(chats, UserIdentity{MaxID: id}.DirectChats()...)
+	}
+	for _, id := range c.VKAllowedUsers {
+		chats = append(chats, UserIdentity{VKID: int64(id)}.DirectChats()...)
+	}
+	for _, login := range c.YmAllowedUsers {
+		chats = append(chats, UserIdentity{YmLogin: login}.DirectChats()...)
+	}
+	return chats
 }
 
 // GetDefaultBackend returns the default backend name.

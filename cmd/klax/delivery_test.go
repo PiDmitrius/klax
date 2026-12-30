@@ -234,8 +234,7 @@ func (f *fakeTransport) EditMessage(chatID, messageID, text, replyTo, format str
 func newTestDeliveryDaemon(tp transport.Transport) *daemon {
 	return &daemon{
 		cfg:        &config.Config{},
-		transports: map[string]transport.Transport{"tg": tp},
-		formats:    map[string]string{"tg": "html"},
+		channels:   map[string]channel{"tg": {Transport: tp, format: "html"}},
 		sendPause:  make(map[string]time.Time),
 		sendFails:  make(map[string]int),
 		chatEvents: make(map[string]uint64),

@@ -430,7 +430,7 @@ func buildUITokens(users []config.UserIdentity) (map[string]uiAccess, error) {
 // uiTransport adapts the web UI to transport.Transport so every existing reply
 // path (sendMessage/sendPlain, command output, errors) reaches the UI as a
 // notice without touching those call sites. It is registered in
-// d.transports["ui"] but deliberately excluded from /transports (it is not a
+// d.channels["ui"] but deliberately excluded from /transports (it is not a
 // pollable messenger).
 type uiTransport struct {
 	d *daemon
@@ -451,7 +451,7 @@ func (t *uiTransport) EditMessage(chatID, messageID, text, replyTo, format strin
 	return nil
 }
 
-// uiServer is the HTTP Source. It binds 127.0.0.1 (per config), serves the
+// uiServer is the web UI's channel in. It binds 127.0.0.1 (per config), serves the
 // SPA and the JSON API, and authenticates every request by bearer token.
 type uiServer struct {
 	d        *daemon
@@ -460,9 +460,7 @@ type uiServer struct {
 	sendTest uiSendTest
 }
 
-func (s *uiServer) Name() string { return uiPrefix }
-
-func (s *uiServer) Run(ctx context.Context) {
+func (s *uiServer) run(ctx context.Context) {
 	s.sendTest.enabled = os.Getenv("KLAX_UI_SEND_TEST") == "1"
 	srv := &http.Server{Addr: s.addr, Handler: s.routes()}
 	go func() {

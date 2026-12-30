@@ -5,10 +5,51 @@ package main
 import (
 	"html"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
+
+// groupTriggerPrefixes are the recognized prefixes for group mode messages.
+// Checked case-insensitively with a punctuation or whitespace boundary.
+// Copy-on-write behind an atomic: registrations happen on background connect goroutines while
+// other transports are already reading the list.
+var groupTriggerPrefixes atomic.Value // []string
+
+var groupTriggerMu sync.Mutex // serializes the read-copy-append-store of groupTriggerPrefixes
+
+func init() {
+	groupTriggerPrefixes.Store([]string{
+		"klax", "клакс", "клэкс", "клац",
+		"kl", "кл",
+	})
+}
+
+func triggerPrefixes() []string { return groupTriggerPrefixes.Load().([]string) }
+
+// registerSelfMentionTrigger adds "@<login>" as one more recognized group trigger,
+// alongside "клакс"/"kl"/..., once the bot's own username/login on a transport is known
+// (GetMe at startup) — called for both Telegram (Username) and Yandex Messenger (Login).
+// An @mention insert has no separate structured-entity handling here: inspecting a real
+// raw YM update showed it already renders as plain "@<bot login> " text (in addition to
+// a structured mentioned_users field, deliberately ignored), and Telegram's entities are
+// likewise offsets into a text that already contains the literal "@username" — the bot's
+// own username is never used by anyone else, so this alone makes an @mention behave
+// exactly like typing the trigger word, with no new parsing path to keep in sync with
+// hasGroupTrigger.
+func registerSelfMentionTrigger(login string) {
+	login = strings.ToLower(strings.TrimSpace(login))
+	groupTriggerMu.Lock()
+	defer groupTriggerMu.Unlock()
+	cur := triggerPrefixes()
+	if login == "" || slices.Contains(cur, "@"+login) {
+		return
+	}
+	groupTriggerPrefixes.Store(append(slices.Clone(cur), "@"+login))
+}
 
 func hasGroupTrigger(text string) bool {
 	addressed, _ := readGroupTrigger(text)

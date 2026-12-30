@@ -14,7 +14,6 @@ import (
 
 	"github.com/PiDmitrius/klax/internal/runner"
 	"github.com/PiDmitrius/klax/internal/sessfiles"
-	"github.com/PiDmitrius/klax/internal/transport"
 )
 
 func TestFormatRunFailureUsesAbortMarkerOnCancel(t *testing.T) {
@@ -357,9 +356,9 @@ func newStuckQueue(t *testing.T) (*apiFixture, *stuckTransport) {
 	d := f.d
 	d.uiHub = newUIHub()
 	d.sendFails, d.sendPause, d.chatEvents = map[string]int{}, map[string]time.Time{}, map[string]uint64{}
-	d.identities = map[int64]string{1: "test"}
+	d.identities = map[string]string{"tg:1": "test"}
 	tp := newStuckTransport(t)
-	d.transports, d.formats = map[string]transport.Transport{"tg": tp}, map[string]string{"tg": ""}
+	d.channels = map[string]channel{"tg": {Transport: tp}}
 	if w := f.send("queued", "running"); w.Code != http.StatusNoContent {
 		t.Fatalf("send: %d %s", w.Code, w.Body)
 	}

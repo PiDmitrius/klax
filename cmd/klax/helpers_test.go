@@ -15,6 +15,11 @@ import (
 	"github.com/PiDmitrius/klax/internal/ym"
 )
 
+func groupCWD(d *daemon, chatID string) string {
+	g, _ := d.group(chatID)
+	return g.cwd
+}
+
 // addSession adds a session configured by the chat's template and makes it active, without a save.
 func addSession(store *session.Store, sk, name, cwd string, fallback session.ScopeDefaults) *session.Session {
 	for _, sess := range store.SessionsFor(sk) {
@@ -53,8 +58,7 @@ func newTestDaemon(t *testing.T) *daemon {
 		models:     models,
 		cfg:        &config.Config{DefaultBackend: "codex", DefaultCWD: "/tmp"},
 		store:      store,
-		groupChats: map[string]string{},
-		groupVerb:  map[string]bool{},
+		groupChats: map[string]groupMode{},
 	}
 }
 
@@ -133,7 +137,7 @@ func TestThinkTextMarksDefaultWhenThinkIsEmpty(t *testing.T) {
 func TestVerboseTextDefaultsOn(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "tg:-1001"
-	d.groupChats[chatID] = "/tmp/groups/tg_-1001"
+	d.groupChats[chatID] = groupMode{cwd: "/tmp/groups/tg_-1001", verbose: true}
 
 	text := d.verboseText(chatID)
 
@@ -145,8 +149,7 @@ func TestVerboseTextDefaultsOn(t *testing.T) {
 func TestVerboseTextMarksOff(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "tg:-1001"
-	d.groupChats[chatID] = "/tmp/groups/tg_-1001"
-	d.groupVerb[chatID] = false
+	d.groupChats[chatID] = groupMode{cwd: "/tmp/groups/tg_-1001"}
 
 	text := d.verboseText(chatID)
 
@@ -216,7 +219,7 @@ func TestSettingsTextContainsBackendModelAndThinkSections(t *testing.T) {
 func TestSettingsTextShowsGroupModeSectionInGroupChat(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "tg:-1001"
-	d.groupChats[chatID] = "/tmp/groups/tg_-1001"
+	d.groupChats[chatID] = groupMode{cwd: "/tmp/groups/tg_-1001", verbose: true}
 	d.store.UpdateScopeDefaults(chatID, func(def *session.ScopeDefaults) {
 		def.Backend = "codex"
 		def.ModelRequested = "gpt-5.6-sol"
@@ -357,7 +360,7 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	}
 	// A thread continues its parent group — same working directory, not a
 	// fresh groups/<...> sibling.
-	threadCWD := d.groupCWD(threadChatID)
+	threadCWD := groupCWD(d, threadChatID)
 	if threadCWD != parentCWD {
 		t.Fatalf("thread should reuse the parent's CWD, got %q (parent %q)", threadCWD, parentCWD)
 	}
@@ -449,13 +452,13 @@ func TestYMThreadChatIDUsesLiveCWDNotStaleGroupRegistry(t *testing.T) {
 	newCWD := t.TempDir()
 	d.store.UpdateSession(d.sessionKey(parent), d.store.Active(d.sessionKey(parent)).KlaxID, func(sess *session.Session) { sess.CWD = newCWD })
 	d.store.UpdateScopeDefaults(d.sessionKey(parent), func(def *session.ScopeDefaults) { def.CWD = newCWD })
-	if d.groupCWD(parent) == newCWD {
+	if groupCWD(d, parent) == newCWD {
 		t.Fatal("test setup invalid: groupChats registry should NOT track /cwd")
 	}
 
 	threadChatID := d.ymThreadChatID(parent, 999)
 
-	if got := d.groupCWD(threadChatID); got != newCWD {
+	if got := groupCWD(d, threadChatID); got != newCWD {
 		t.Fatalf("thread CWD = %q, want the parent's live /cwd override %q (not the stale registry %q)",
 			got, newCWD, originalCWD)
 	}
@@ -567,7 +570,7 @@ func TestRegisterSelfMentionTriggerDoesNotMatchUnrelatedNameWithSamePrefix(t *te
 func TestGroupPromptAttachmentModes(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "ym:0/0/group"
-	d.groupChats[chatID] = "/tmp/group"
+	d.groupChats[chatID] = groupMode{cwd: "/tmp/group", verbose: true}
 
 	if d.groupAttachmentMode(chatID) != "on" {
 		t.Fatal("attachments must default to on")
@@ -603,7 +606,7 @@ func TestGroupPromptAttachmentModes(t *testing.T) {
 func TestAttachmentsTextHasNoRedundantDescriptions(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "ym:0/0/group"
-	d.groupChats[chatID] = "/tmp/group"
+	d.groupChats[chatID] = groupMode{cwd: "/tmp/group", verbose: true}
 	d.setGroupAttachmentMode(chatID, "any")
 
 	want := "/attachments_on\n<b>/attachments_any ✅</b>\n/attachments_off"

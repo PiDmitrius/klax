@@ -11,7 +11,6 @@ import (
 
 	"github.com/PiDmitrius/klax/internal/modelcatalog"
 	"github.com/PiDmitrius/klax/internal/session"
-	"github.com/PiDmitrius/klax/internal/transport"
 )
 
 func TestModelRefreshFeedsAllSelectorsAndKeepsSelection(t *testing.T) {
@@ -132,7 +131,7 @@ cat >/dev/null
 			t.Setenv("PATH", filepath.Dir(bin)+":"+os.Getenv("PATH"))
 			chatID := f.s.chatID("test")
 			tr := &fakeTransport{}
-			f.d.transports = map[string]transport.Transport{"ui": tr}
+			f.d.channels = map[string]channel{uiPrefix: {Transport: tr}}
 			delivery := newTestDeliveryDaemon(tr)
 			f.d.chatEvents = delivery.chatEvents
 			f.d.sendPause = delivery.sendPause

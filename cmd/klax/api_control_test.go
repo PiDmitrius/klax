@@ -971,10 +971,7 @@ func TestMessengerSessionControl(t *testing.T) {
 	for _, chatID := range []string{"tg:1", "mx:1", "vk:1", "ym:test@example.org"} {
 		t.Run(chatID, func(t *testing.T) {
 			f := newAPIFixture(t, "", "", "block")
-			f.d.identities = map[int64]string{1: "test"}
-			f.d.maxIdents = map[int64]string{1: "test"}
-			f.d.vkIdents = map[int]string{1: "test"}
-			f.d.ymIdents = map[string]string{"test@example.org": "test"}
+			f.d.identities = map[string]string{"tg:1": "test", "mx:1": "test", "vk:1": "test", "ym:test@example.org": "test"}
 			if w := f.request("/api/new", `{"name":"managed"}`, ""); w.Code != 200 {
 				t.Fatal(w.Code, w.Body.String())
 			}
@@ -1019,7 +1016,7 @@ func TestMessengerSessionControl(t *testing.T) {
 
 func TestMessengerNukeWakesAPI(t *testing.T) {
 	f := newAPIFixture(t, "block", "", "")
-	f.d.identities = map[int64]string{1: "test"}
+	f.d.identities = map[string]string{"tg:1": "test"}
 	if w := f.request("/api/new", `{"name":"managed"}`, ""); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"log"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/PiDmitrius/klax/internal/session"
@@ -185,4 +187,49 @@ func (d *daemon) ensureSession(chatID, sk string) {
 	}
 	d.store.Ensure(sk, "default", d.defaultSessionCWD(chatID, sk), d.fallbackScopeDefaults())
 	d.saveStore()
+}
+
+// defaultSessionCWD resolves the working directory a fresh session would inherit
+// (explicit /cwd default → chat cwd → user default → config default → home).
+func (d *daemon) defaultSessionCWD(chatID, sk string) string {
+	if cwd := d.scopeDefaults(sk).CWD; cwd != "" {
+		return cwd
+	}
+	cwd := d.sessionCWD(chatID)
+	if cwd == "" {
+		cwd = d.userDefaultCWD(sk)
+	}
+	if cwd == "" {
+		cwd = d.cfg.DefaultCWD
+	}
+	if cwd == "" {
+		cwd, _ = os.UserHomeDir()
+	}
+	return cwd
+}
+
+func (d *daemon) userDefaultCWD(sk string) string {
+	if d.cfg == nil {
+		return ""
+	}
+	const prefix = "user:"
+	if !strings.HasPrefix(sk, prefix) {
+		return ""
+	}
+	id := strings.TrimPrefix(sk, prefix)
+	for _, u := range d.cfg.Users {
+		if u.ID == id {
+			cwd := strings.TrimSpace(u.CWD)
+			if cwd == "" {
+				return ""
+			}
+			resolved, err := resolveWorkingDir(cwd)
+			if err != nil {
+				log.Printf("user cwd ignored for %s: %v", sk, err)
+				return ""
+			}
+			return resolved
+		}
+	}
+	return ""
 }

@@ -223,7 +223,7 @@ func TestUIServerAuth(t *testing.T) {
 // The UI shares the session list with messenger DMs for the same person: a
 // ui:<id> chat and a mapped tg DM both resolve to user:<id>.
 func TestSessionKeyUISharesIdentity(t *testing.T) {
-	d := &daemon{identities: map[int64]string{42: "alice"}}
+	d := &daemon{identities: map[string]string{"tg:42": "alice"}}
 	if got := d.sessionKey("ui:alice"); got != "user:alice" {
 		t.Fatalf("ui sessionKey = %q, want user:alice", got)
 	}
@@ -311,7 +311,7 @@ func TestUIDeliveryUsesCanonicalSessionUser(t *testing.T) {
 
 func TestUITransportUsesCanonicalSessionUser(t *testing.T) {
 	h := newUIHub()
-	d := &daemon{uiHub: h, identities: map[int64]string{42: "alice"}}
+	d := &daemon{uiHub: h, identities: map[string]string{"tg:42": "alice"}}
 	if err := (&uiTransport{d: d}).SendMessage("tg:42", "status", "", ""); err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}

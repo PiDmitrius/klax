@@ -66,7 +66,7 @@ func TestConnectTransportRetriesUntilThePlatformAnswers(t *testing.T) {
 func TestStartPollRespectsDisabledAtTheMomentItStarts(t *testing.T) {
 	d := &daemon{
 		disabled: map[string]bool{"tg": true},
-		sources:  map[string]Source{"tg": &legacySource{name: "tg", poll: func(context.Context) {}}},
+		channels: map[string]channel{"tg": {run: func(context.Context) {}}},
 		pollCtx:  make(map[string]context.CancelFunc),
 	}
 
@@ -105,8 +105,7 @@ func TestConnectRevalidatesBeforePolling(t *testing.T) {
 		disabled:   map[string]bool{},
 		connecting: map[string]bool{},
 		pollCtx:    make(map[string]context.CancelFunc),
-		sources:    map[string]Source{"tg": &legacySource{name: "tg", poll: func(context.Context) { close(ready) }}},
-		handshakes: map[string]func() error{"tg": func() error { shook.Add(1); return nil }},
+		channels:   map[string]channel{"tg": {run: func(context.Context) { close(ready) }, hello: func() error { shook.Add(1); return nil }}},
 	}
 
 	d.connect("tg")
@@ -131,8 +130,7 @@ func TestConnectIsIdempotentWhileAlreadyPolling(t *testing.T) {
 		disabled:   map[string]bool{},
 		connecting: map[string]bool{},
 		pollCtx:    make(map[string]context.CancelFunc),
-		sources:    map[string]Source{"tg": &legacySource{name: "tg", poll: func(context.Context) { once.Do(func() { close(ready) }) }}},
-		handshakes: map[string]func() error{"tg": func() error { shook.Add(1); return nil }},
+		channels:   map[string]channel{"tg": {run: func(context.Context) { once.Do(func() { close(ready) }) }, hello: func() error { shook.Add(1); return nil }}},
 	}
 
 	d.connect("tg")

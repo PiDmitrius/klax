@@ -41,7 +41,7 @@ func New(token string) *Bot {
 // composite per-dialog value ("<bot_id>_<user_id>") that is neither a login
 // nor a routable chat_id (confirmed empirically 2026-07-15). A private chat
 // must be addressed by the sender's Sender.Login instead; group/channel by ID
-// (see IsLogin/IsGroup, and the caller in cmd/klax/daemon.go pollYM).
+// (see IsLogin/IsGroup, and readYM in cmd/klax/messenger_ym.go).
 type Chat struct {
 	Type     string `json:"type"` // "private", "group", "channel"
 	ID       string `json:"id,omitempty"`

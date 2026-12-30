@@ -225,7 +225,7 @@ func TestAttachmentsAnyCommandPersistsMode(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "ym:0/0/group"
 	sk := d.sessionKey(chatID)
-	d.groupChats[chatID] = t.TempDir()
+	d.groupChats[chatID] = groupMode{cwd: t.TempDir(), verbose: true}
 	d.store.Ensure(sk, "group", t.TempDir(), d.fallbackScopeDefaults())
 
 	d.handleCommand(chatID, "m1", "/attachments any")
@@ -296,7 +296,7 @@ func TestGroupsOnUsesScopeDefaultsCWDNotStaleRegistry(t *testing.T) {
 
 	d.handleCommand(chatID, "m1", "/groups on")
 
-	if got := d.groupCWD(chatID); got != newCWD {
+	if got := groupCWD(d, chatID); got != newCWD {
 		t.Fatalf("group registry CWD = %q after /groups on, want the /cwd override %q (not stale %q)", got, newCWD, originalCWD)
 	}
 	if got := d.store.Active(sk).CWD; got != newCWD {

@@ -85,7 +85,7 @@ func TestEnqueueToSessionRendersMessengerDMInReadModel(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	tp := &fakeTransport{}
 	d := newTestDeliveryDaemon(tp)
-	d.identities = map[int64]string{1: "alice"} // tg:1 -> user:alice (a mapped DM)
+	d.identities = map[string]string{"tg:1": "alice"} // tg:1 -> user:alice (a mapped DM)
 	d.store = newStoreWithChat("user:alice", "one")
 	d.runners = make(map[runnerKey]*sessionRunner)
 	d.uiHub = newUIHub()
@@ -116,7 +116,7 @@ func TestEnqueueToSessionRendersInboundImageAsMarkdown(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	tp := &fakeTransport{}
 	d := newTestDeliveryDaemon(tp)
-	d.identities = map[int64]string{1: "alice"} // tg:1 -> user:alice (a mapped DM)
+	d.identities = map[string]string{"tg:1": "alice"} // tg:1 -> user:alice (a mapped DM)
 	d.store = newStoreWithChat("user:alice", "one")
 	d.runners = make(map[runnerKey]*sessionRunner)
 	d.uiHub = newUIHub()
@@ -158,7 +158,7 @@ func TestAbortSessionMarksQueuedTurnsErrInReadModel(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	tp := &fakeTransport{}
 	d := newTestDeliveryDaemon(tp)
-	d.identities = map[int64]string{1: "alice"} // tg:1 -> user:alice (a mapped DM)
+	d.identities = map[string]string{"tg:1": "alice"} // tg:1 -> user:alice (a mapped DM)
 	d.store = newStoreWithChat("user:alice", "one")
 	d.runners = make(map[runnerKey]*sessionRunner)
 	d.uiHub = newUIHub()

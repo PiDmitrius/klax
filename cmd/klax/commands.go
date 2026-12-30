@@ -16,18 +16,7 @@ import (
 	"github.com/PiDmitrius/klax/internal/config"
 	"github.com/PiDmitrius/klax/internal/pathutil"
 	"github.com/PiDmitrius/klax/internal/session"
-	"github.com/PiDmitrius/klax/internal/tg"
 )
-
-var tgMenuCommands = []tg.BotCommand{
-	{Command: "status", Description: "Статус"},
-	{Command: "sessions", Description: "Сессии"},
-	{Command: "new", Description: "Новая сессия"},
-	{Command: "settings", Description: "Настройки"},
-	{Command: "abort", Description: "Прервать"},
-}
-
-var transportOrder = []string{"tg", "mx", "vk", "ym"}
 
 // sessionBusyText is shown when a setting that feeds into RunOptions is
 // changed while the session has work in flight. The current run captured the
@@ -267,24 +256,6 @@ func (d *daemon) handleName(chatID, msgID, sk string, args []string) {
 	}
 }
 
-func (d *daemon) handleMenu(chatID, msgID string) {
-	if transportPrefix(chatID) != "tg" {
-		d.sendMessage(chatID, msgID, "Команда /menu доступна только в Telegram.")
-		return
-	}
-	bot, ok := d.transports["tg"].(*tg.Bot)
-	if !ok {
-		d.sendMessage(chatID, msgID, "Telegram транспорт недоступен.")
-		return
-	}
-	_, rawID, _ := d.transportFor(chatID)
-	if err := bot.SetMyCommandsForChat(rawID, tgMenuCommands); err != nil {
-		d.sendMessage(chatID, msgID, fmt.Sprintf("Ошибка: %v", err))
-		return
-	}
-	d.sendMessage(chatID, msgID, "✅ Меню установлено.")
-}
-
 func (d *daemon) handleVerboseSet(chatID, msgID, sk, mode string) {
 	if !isGroupChatID(chatID) {
 		d.sendMessage(chatID, msgID, "❌ Команда /verbose работает только в групповых чатах.")
@@ -407,25 +378,6 @@ func (d *daemon) handleNew(chatID, msgID, sk string, args []string, nuke bool) {
 		}
 	}
 	d.sendMessage(chatID, msgID, text)
-}
-
-// defaultSessionCWD resolves the working directory a fresh session would inherit
-// (explicit /cwd default → chat cwd → user default → config default → home).
-func (d *daemon) defaultSessionCWD(chatID, sk string) string {
-	if cwd := d.scopeDefaults(sk).CWD; cwd != "" {
-		return cwd
-	}
-	cwd := d.sessionCWD(chatID)
-	if cwd == "" {
-		cwd = d.userDefaultCWD(sk)
-	}
-	if cwd == "" {
-		cwd = d.cfg.DefaultCWD
-	}
-	if cwd == "" {
-		cwd, _ = os.UserHomeDir()
-	}
-	return cwd
 }
 
 // deleteInactiveSessions persists removal of each inactive session before aborting
@@ -601,29 +553,6 @@ func (d *daemon) handleGroups(chatID, msgID string, args []string) {
 	}
 }
 
-func (d *daemon) groupsText() string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.groupChats) == 0 {
-		return "Нет активных групп."
-	}
-	keys := make([]string, 0, len(d.groupChats))
-	for id := range d.groupChats {
-		keys = append(keys, id)
-	}
-	sort.Strings(keys)
-	var sb strings.Builder
-	sb.WriteString("Группы:\n")
-	for _, id := range keys {
-		verbose := "on"
-		if enabled, ok := d.groupVerb[id]; ok && !enabled {
-			verbose = "off"
-		}
-		sb.WriteString(fmt.Sprintf("- <code>%s</code>\n  📂 <code>%s</code>\n  🗣 verbose: <code>%s</code>\n", html.EscapeString(id), html.EscapeString(pathutil.TildePathsInText(d.groupChats[id])), verbose))
-	}
-	return sb.String()
-}
-
 const transportsUsage = "Использование: /transports [on|off <tg|max|vk|ym>]"
 
 // handleTransports lists the messengers or turns one on or off: /transports [on|off <name>].
@@ -651,7 +580,7 @@ func (d *daemon) handleTransports(chatID, msgID string, args []string) {
 		d.sendMessage(chatID, msgID, "Транспорт ui не управляется через /transports.")
 		return
 	}
-	if _, ok := d.transports[name]; !ok {
+	if _, ok := d.channels[name]; !ok {
 		d.sendMessage(chatID, msgID, fmt.Sprintf("Транспорт %q не настроен.", name))
 		return
 	}
@@ -683,8 +612,8 @@ func (d *daemon) transportsText() string {
 	defer d.mu.Unlock()
 	var sb strings.Builder
 	sb.WriteString("Транспорты:\n")
-	for _, name := range transportOrder {
-		if _, ok := d.transports[name]; !ok {
+	for _, name := range messengers {
+		if _, ok := d.channels[name]; !ok {
 			continue
 		}
 		if d.disabled[name] {
