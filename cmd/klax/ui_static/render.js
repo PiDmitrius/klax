@@ -30,7 +30,7 @@ function contextText(used, window, model){
 // Block -1 is the turn's user message: unread unless the writer typed it in the web UI (`read`) and
 // the viewer is that writer. A message waiting in the queue, or taken off it, does not count: it stands
 // past the output the running turn is still to give.
-export const POS_MULT = 1e6;
+const POS_MULT = 1e6;
 export function pos(turn, block){ return turn * POS_MULT + block; }
 function userReadable(t, readOnly){ return (readOnly || !t.read) && t.state !== "enq" && (t.blocks || []).every(answerBlock); }
 // readPositions is the ONE list of a row's unread-bearing positions, in order: the user message

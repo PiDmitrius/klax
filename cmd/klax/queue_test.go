@@ -190,29 +190,6 @@ func TestProgressLogChunksAlwaysEndWithEllipsis(t *testing.T) {
 	}
 }
 
-func TestSyncFinalMessageChainUsesFreshDeliveryContext(t *testing.T) {
-	tp := &fakeTransport{}
-	d := newTestDeliveryDaemon(tp)
-	chain := newMessageChain("progress-1")
-	chain.msgs["progress-1"] = "...\x00html"
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := d.syncMessageChain(runCtx, "tg:1", "user-msg", chain, "❌ Прервано.", "html"); err == nil {
-		t.Fatal("expected syncMessageChain to fail with canceled run context")
-	}
-
-	if _, err := d.syncFinalMessageChain("tg:1", "user-msg", chain, "❌ Прервано.", "html"); err != nil {
-		t.Fatalf("syncFinalMessageChain failed: %v", err)
-	}
-	if tp.editCalls != 1 {
-		t.Fatalf("expected one final edit, got %d", tp.editCalls)
-	}
-	if tp.lastEdit.text != "❌ Прервано." {
-		t.Fatalf("unexpected final edit text: %q", tp.lastEdit.text)
-	}
-}
-
 func TestSyncFinalMessageChainChunksUsesFreshDeliveryContext(t *testing.T) {
 	tp := &fakeTransport{}
 	d := newTestDeliveryDaemon(tp)
@@ -490,7 +467,7 @@ func TestCancelQueuedDropsOnlyThatMessage(t *testing.T) {
 	sr := d.getRunner("user:alice", klaxID)
 	var queue []queuedMsg
 	for _, text := range []string{"first", "second", "third"} {
-		seq, _, _, _, err := sr.store.Enqueue("tg:1", "", "n"+text, text, nil)
+		seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "tg:1", Nonce: "n" + text, Text: text})
 		if err != nil {
 			t.Fatal(err)
 		}

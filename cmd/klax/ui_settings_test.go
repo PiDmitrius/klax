@@ -60,24 +60,10 @@ func TestApplyUISessionSettingsCoreRejectsCWDOnceMessagesStarted(t *testing.T) {
 	}
 }
 
-// A session already gone before the request is handled (stale created id) must 404 via
-// the top-of-function Get check — this does NOT exercise UpdateSessionChecked's
-// ErrSessionNotFound branch (see TestMapSessionStoreErrConvertsErrSessionNotFoundTo404 for
-// that; a real "deleted mid-flight, between Get and the store mutation" race can't be
-// reproduced deterministically without an injected barrier).
-func TestApplyUISessionSettingsCoreReturns404ForAlreadyDeletedSession(t *testing.T) {
+func TestSettingsOfAnUnknownSessionAreNotFound(t *testing.T) {
 	d := newTestDaemon(t)
-	chatID := "tg:test"
-	sk := d.sessionKey(chatID)
-	sess := d.store.Ensure(sk, "default", t.TempDir(), d.fallbackScopeDefaults())
-	if !d.store.Delete(sk, 0) {
-		t.Fatal("test setup: could not delete the session")
-	}
-
-	newCWD := t.TempDir()
-	err := d.applyUISessionSettingsCore(sk, sess.KlaxID, uiSettingsPatch{CWD: &newCWD})
-
-	if err != session.ErrSessionNotFound {
+	cwd := t.TempDir()
+	if err := d.applyUISessionSettingsCore("tg:test", "unknown", uiSettingsPatch{CWD: &cwd}); err != session.ErrSessionNotFound {
 		t.Fatalf("err = %v, want session.ErrSessionNotFound (reported as session-not-found)", err)
 	}
 }

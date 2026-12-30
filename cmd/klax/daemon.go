@@ -1856,10 +1856,6 @@ func isGroupCommand(text string) bool {
 	return false
 }
 
-func (d *daemon) handleMessageWithAttachments(chatID, msgID, text string, attachments []attachment) {
-	d.handleInbound(Inbound{ChatID: chatID, MsgID: msgID, Text: text, Attachments: attachments})
-}
-
 // handleInbound is the unified intake for every source. It trims, ensures a
 // session, then routes: a "/"-command goes to handleCommand; in group mode the
 // trigger/attachment policy is applied; otherwise the message is queued. TargetKlaxID is
@@ -1907,10 +1903,6 @@ func (d *daemon) handleInbound(in Inbound) bool {
 
 	// Queue for Claude
 	return d.enqueueToSessionOrigin(in.ChatID, in.MsgID, text, in.Text, in.Attachments, in.TargetKlaxID, in.Nonce, in.Origin, in.admission)
-}
-
-func (d *daemon) ensureSession(sessionKey string) {
-	d.ensureSessionWithCWD(sessionKey, "")
 }
 
 func (d *daemon) ensureSessionWithCWD(sessionKey, forceCWD string) {

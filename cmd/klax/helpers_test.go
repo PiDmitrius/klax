@@ -397,9 +397,7 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	if !d.isGroupChat(parent) {
 		t.Fatal("disabling the thread's group mode must not affect the parent")
 	}
-	if !d.store.Delete(d.sessionKey(threadChatID), 0) {
-		t.Fatal("failed to simulate nuking the thread's last session")
-	}
+	delete(d.store.Chats, threadChatID) // its last session is gone
 	again := d.ymThreadChatID(parent, 1784109957039064)
 	if d.isGroupChat(again) {
 		t.Fatal("re-encountering an already-independent thread must not re-inherit parent state")
@@ -453,7 +451,7 @@ func TestYMThreadChatIDUsesLiveCWDNotStaleGroupRegistry(t *testing.T) {
 
 	// Simulate /cwd <newdir>: Session.CWD and ScopeDefaults.CWD change, groupChats is untouched.
 	newCWD := t.TempDir()
-	d.store.UpdateActive(d.sessionKey(parent), func(sess *session.Session) { sess.CWD = newCWD })
+	d.store.UpdateSession(d.sessionKey(parent), d.store.Active(d.sessionKey(parent)).KlaxID, func(sess *session.Session) { sess.CWD = newCWD })
 	d.store.UpdateScopeDefaults(d.sessionKey(parent), func(def *session.ScopeDefaults) { def.CWD = newCWD })
 	if d.groupCWD(parent) == newCWD {
 		t.Fatal("test setup invalid: groupChats registry should NOT track /cwd")
@@ -489,7 +487,7 @@ func TestCWDOverrideSurvivesNextInboundMessageInGroup(t *testing.T) {
 
 	// Simulate "/cwd <newdir>": only Session.CWD changes, groupChats registry is untouched.
 	newCWD := t.TempDir()
-	d.store.UpdateActive(sk, func(sess *session.Session) { sess.CWD = newCWD })
+	d.store.UpdateSession(sk, d.store.Active(sk).KlaxID, func(sess *session.Session) { sess.CWD = newCWD })
 
 	// Every inbound message in the group re-derives forceCWD from the (now stale)
 	// registry and passes it through ensureSessionWithCWD, exactly like handleInbound does.

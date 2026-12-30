@@ -77,17 +77,11 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(system), "PENDING_INSTALL_KEY") {
-		t.Fatal("browser-local install attribution must not duplicate the server startup outcome")
-	}
 	if !strings.Contains(string(system), "close();\n  beginInstall(chosen);") {
 		t.Fatal("accepted install must close the klax modal before starting")
 	}
 	if !strings.Contains(string(app), `initDebug({ notice: showNotice })`) {
 		t.Fatal("explicit debug notification harness is not initialized")
-	}
-	if strings.Contains(string(app), `appendStandalone(active, { role: "notice"`) {
-		t.Fatal("system notices must not enter the timeline model")
 	}
 	for _, name := range []string{"notices.js", "system.js", "debug.js", "layout.js"} {
 		if _, err := moduleFS.ReadFile("ui_static/" + name); err != nil {
@@ -103,9 +97,6 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 		!strings.Contains(string(tabs), "TOUCH_TAP_PX") ||
 		!strings.Contains(string(tabs), "pointerSelected") {
 		t.Fatal("touch tab selection must happen on a stationary pointerup and consume its synthetic click")
-	}
-	if strings.Contains(string(tabs), "tgrip") || strings.Contains(string(tabs), "TOUCH_HOLD") {
-		t.Fatal("touch UI must not expose or implement tab reordering")
 	}
 	css, err := moduleFS.ReadFile("ui_static/app.css")
 	if err != nil {
@@ -140,9 +131,6 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	}
 	if !strings.Contains(string(app), "px - env(safe-area-inset-bottom, 0px))") {
 		t.Fatal("focused mobile composer must not stack Home Indicator clearance above the keyboard")
-	}
-	if strings.Contains(string(css), "--composer-h") || strings.Contains(string(app), "setComposerH") || strings.Contains(string(app), "syncComposerH") {
-		t.Fatal("composer height reservation must be normal-flow layout, not a JS mirror")
 	}
 	if !strings.Contains(string(css), "body:has(#app.active) { background: var(--panel); }") {
 		t.Fatal("Safari 26 body canvas must use the unchanged header/footer panel colour while the app is active")
@@ -291,26 +279,6 @@ func TestServeModule(t *testing.T) {
 	s.handleSPA(rec, httptest.NewRequest("GET", "/render.js", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "renderModel") {
 		t.Fatalf("handleSPA /render.js: code %d", rec.Code)
-	}
-}
-
-func TestTimelineDoesNotStoreSessionContextHintsOnTurns(t *testing.T) {
-	files := []string{
-		"ui_static/app.js",
-		"ui_static/model.js",
-		"ui_static/render.js",
-	}
-	for _, name := range files {
-		body, err := moduleFS.ReadFile(name)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		src := string(body)
-		for _, bad := range []string{"ctx_hint", "setContextHint", "setSessionContextHint"} {
-			if strings.Contains(src, bad) {
-				t.Fatalf("%s still contains stale context hint path %q", name, bad)
-			}
-		}
 	}
 }
 

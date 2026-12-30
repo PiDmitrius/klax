@@ -646,15 +646,14 @@ func (c *codexParser) add(rec rawRecord) {
 		return
 	}
 	var entry struct {
-		Type      string            `json:"type"`
-		Timestamp string            `json:"timestamp"`
-		Payload   json.RawMessage   `json:"payload"`
-		Item      *codexHistoryItem `json:"item"`
+		Type      string          `json:"type"`
+		Timestamp string          `json:"timestamp"`
+		Payload   json.RawMessage `json:"payload"`
 	}
 	if json.Unmarshal(raw, &entry) != nil {
 		return
 	}
-	if entry.Type != "event_msg" && entry.Type != "turn_context" && entry.Type != "response_item" && entry.Type != "compacted" && !strings.HasPrefix(entry.Type, "item.") {
+	if entry.Type != "event_msg" && entry.Type != "turn_context" && entry.Type != "response_item" && entry.Type != "compacted" {
 		return
 	}
 	var p struct {
@@ -727,12 +726,6 @@ func (c *codexParser) add(rec rawRecord) {
 			it := c.at(c.lastAssistant)
 			it.CtxUsed, it.CtxWindow = p.Info.LastTokenUsage.InputTokens, p.Info.ModelContextWindow
 		}
-	case entry.Type == "item.started":
-		if tool, ok := codexHistoryItemTool(entry.Item); ok {
-			c.appendAssistant(Item{Role: "assistant", Tools: []ToolCall{tool}, Time: ts})
-		}
-	case entry.Type == "item.completed" && entry.Item != nil && entry.Item.Type == "web_search" && entry.Item.Query != "":
-		c.appendAssistant(Item{Role: "assistant", Tools: []ToolCall{toolCall("WebSearch", jsonObject("query", entry.Item.Query))}, Time: ts})
 	case entry.Type == "response_item" && p.Type == "custom_tool_call" && p.Name == "exec":
 		c.appendExec(p.CallID, rawJSONArgument(p.Input), ts)
 	case entry.Type == "response_item" && p.Type == "custom_tool_call_output":
@@ -867,57 +860,6 @@ func (it *codexEventItem) text() string {
 		b.WriteString(part.Text)
 	}
 	return b.String()
-}
-
-type codexHistoryItem struct {
-	Type     string                 `json:"type"`
-	Command  string                 `json:"command,omitempty"`
-	Query    string                 `json:"query,omitempty"`
-	FilePath string                 `json:"file_path,omitempty"`
-	Changes  []codexHistoryChange   `json:"changes,omitempty"`
-	Server   string                 `json:"server,omitempty"`
-	Tool     string                 `json:"tool,omitempty"`
-	Items    []codexHistoryPlanItem `json:"items,omitempty"`
-}
-
-type codexHistoryChange struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"`
-}
-
-type codexHistoryPlanItem struct {
-	Text      string `json:"text"`
-	Completed bool   `json:"completed"`
-}
-
-func codexHistoryItemTool(item *codexHistoryItem) (ToolCall, bool) {
-	if item == nil {
-		return ToolCall{}, false
-	}
-	switch item.Type {
-	case "command_execution":
-		return toolCall("Exec", jsonObject("command", item.Command)), true
-	case "web_search":
-		if item.Query != "" {
-			return toolCall("WebSearch", jsonObject("query", item.Query)), true
-		}
-		return toolCall("WebSearch", ""), true
-	case "file_read":
-		return toolCall("Read", jsonObject("file_path", item.FilePath)), true
-	case "file_edit":
-		return toolCall("Edit", jsonObject("file_path", item.FilePath)), true
-	case "file_change":
-		name := "Edit"
-		if len(item.Changes) == 1 && item.Changes[0].Kind == "add" {
-			name = "Write"
-		}
-		return toolCall(name, jsonObject("file_path", codexHistoryChangePaths(item.Changes))), true
-	case "todo_list":
-		return toolCall("Plan", codexHistoryPlanInput(item.Items)), true
-	case "mcp_tool_call":
-		return toolCall("MCP", mcpInput(item.Server, item.Tool)), true
-	}
-	return ToolCall{}, false
 }
 
 // codexWriteStdinTool maps a Codex write_stdin call (structured or decoded from an exec wrapper) to a
@@ -1088,33 +1030,6 @@ func codexPlanFromFunctionArgs(input string) string {
 		}
 	}
 	return runner.MarshalPlanProgress(done, len(inp.Plan), current)
-}
-
-func codexHistoryPlanInput(items []codexHistoryPlanItem) string {
-	if len(items) == 0 {
-		return ""
-	}
-	done := 0
-	current := ""
-	for _, item := range items {
-		if item.Completed {
-			done++
-		} else if current == "" {
-			current = item.Text
-		}
-	}
-	return runner.MarshalPlanProgress(done, len(items), current)
-}
-
-func codexHistoryChangePaths(changes []codexHistoryChange) string {
-	if len(changes) == 1 {
-		return changes[0].Path
-	}
-	var paths []string
-	for _, change := range changes {
-		paths = append(paths, change.Path)
-	}
-	return strings.Join(paths, ", ")
 }
 
 func codexWebSearchTool(raw json.RawMessage) (ToolCall, bool) {

@@ -50,7 +50,7 @@ func testRM(d *daemon, klaxID string, items []history.Item, busy bool) []uiTurn 
 func TestReadModelQueuedSurfaced(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	if _, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "hello", nil); err != nil {
+	if _, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	turns := testRM(d, klaxID, nil, false)
@@ -65,7 +65,7 @@ func TestReadModelQueuedSurfaced(t *testing.T) {
 func TestReadModelKeepsDurableUserTimeWhenTranscriptAppears(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "screenshot", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "screenshot"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestReadModelKeepsDurableUserTimeWhenTranscriptAppears(t *testing.T) {
 func TestReadModelRunningVsStale(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "go", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "go"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestReadModelRunningVsStale(t *testing.T) {
 func TestReadModelRunningKeepsToolProgressVisible(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "go", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "go"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestReadModelLegacyMarkerless(t *testing.T) {
 func TestReadModelUnboundRecordPresentIsOneUnknownRow(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "go", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "go"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestReadModelLegacyMarkerWithoutTranscriptIsUnknown(t *testing.T) {
 func TestReadModelCarriesContextOnTurn(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "u", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestGroupTurns(t *testing.T) {
 func TestReadModelAbortedSurfaced(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "doomed", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "doomed"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,15 +365,15 @@ func TestAppendHookWarningsOnlyAddsFinishFailure(t *testing.T) {
 func TestReadModelAbortedKeepsTurnOrder(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq1, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n1", "first", nil)
+	seq1, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n1", Text: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq2, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n2", "aborted", nil)
+	seq2, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n2", Text: "aborted"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq3, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n3", "third", nil)
+	seq3, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n3", Text: "third"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestReadModelAbortedKeepsTurnOrder(t *testing.T) {
 func TestReadModelUsesTranscriptTerminalError(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n1", "work", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n1", Text: "work"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestReadModelRecoveredErrorIsNotTheOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d, klaxID := newReadModelDaemon(t)
 			sr := d.getRunner("user:alice", klaxID)
-			seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n1", "work", nil)
+			seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n1", Text: "work"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -474,7 +474,7 @@ func TestReadModelQueueOnlyTurnStaysOnItsPage(t *testing.T) {
 	sr := d.getRunner("user:alice", klaxID)
 	var seqs []int64
 	for _, text := range []string{"first", "cancelled", "third", "fourth"} {
-		seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n"+text, text, nil)
+		seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n" + text, Text: text})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -518,7 +518,7 @@ func TestReadModelMemoMatchesFullBuild(t *testing.T) {
 		return got
 	}
 	for i, text := range []string{"one", "two"} {
-		seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n"+text, text, nil)
+		seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n" + text, Text: text})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -555,7 +555,7 @@ func TestReadModelMemoMatchesFullBuild(t *testing.T) {
 func TestReadModelUnpublishedLinkStaysText(t *testing.T) {
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "q", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "q"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,7 +590,7 @@ func TestReadModelMemoRetriesUnpublishedAttachment(t *testing.T) {
 	}
 	d, klaxID := newReadModelDaemon(t)
 	sr := d.getRunner("user:alice", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "n", "q", []sessfiles.NamedReader{{Name: "a.txt", R: strings.NewReader("x")}})
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "n", Text: "q", Files: []sessfiles.NamedReader{{Name: "a.txt", R: strings.NewReader("x")}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,7 +655,7 @@ func TestReadModelLooksForMissingTranscript(t *testing.T) {
 	rows("build repeated", 1)
 	lose()
 	st := f.d.getRunner(key.sk, key.klaxID).store
-	seq, _, _, _, err := st.Enqueue("ui:alice", "", "", "question", nil)
+	seq, _, _, _, err := st.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Text: "question"})
 	if err == nil {
 		err = st.MarkDone(seq, 0)
 	}

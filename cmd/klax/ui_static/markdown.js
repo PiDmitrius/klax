@@ -6,7 +6,6 @@
 import { apiHref } from "./base.js";
 
 export function esc(s){ return (s||"").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-export function stripTags(s){ return (s||"").replace(/<[^>]+>/g, ""); }
 
 // --- time (hover-revealed stamp: Y.m.d over H:i:s) ---
 export function fmtDate(unix){
@@ -18,12 +17,6 @@ export function fmtTime(unix){
   if(!unix) return "";
   const d = new Date(unix), p = n => String(n).padStart(2,"0");
   return p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds());
-}
-export function fmtDelta(ms){
-  if(ms < 1000) return ms+"ms";
-  const s = ms/1000; if(s < 60) return s.toFixed(1)+"s";
-  const m = s/60;    if(m < 60) return m.toFixed(1)+"min";
-  return (m/60).toFixed(1)+"h";
 }
 
 // Inline-level Markdown for a single line.
@@ -97,7 +90,7 @@ function imageSizeAttrs(href){
 // untouched. This must not linkify URLs inside attributes of HTML we just generated,
 // such as <img src="https://...">.
 // Safe: h is already escaped, so a URL match holds no raw <, >, or "; only https?:// matches.
-export function linkifyBare(h){
+function linkifyBare(h){
   return h.replace(/(<a\b[^>]*>[\s\S]*?<\/a>|<code>[\s\S]*?<\/code>|<u>[\s\S]*?<\/u>|<[^>]+>)|(https?:\/\/[^\s<]+)/g, function(m, span, url){
     if(span) return span;
     var u = url, tail = "";

@@ -142,10 +142,10 @@ func TestInboundTextShowsAttachmentSize(t *testing.T) {
 	var err error
 
 	store := sessfiles.Open("user:alice", "s1")
-	_, _, _, _, err = store.Enqueue("user:alice", "", "nonce", "see attached", []sessfiles.NamedReader{{
+	_, _, _, _, err = store.Enqueue(sessfiles.Incoming{ChatID: "user:alice", Nonce: "nonce", Text: "see attached", Files: []sessfiles.NamedReader{{
 		Name: "report.md",
 		R:    bytes.NewReader(bytes.Repeat([]byte("x"), 10000)),
-	}})
+	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,9 +210,7 @@ func TestNewSessionAfterDeleteGetsFreshStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.removeSessionStore(sk, a.KlaxID) // marks a's canonical Store removed
-	if !d.store.Delete(sk, 0) {
-		t.Fatal("delete failed")
-	}
+	delete(d.store.Chats, sk)
 
 	b := d.store.New(sk, "b", "/tmp", session.ScopeDefaults{})
 	if b.KlaxID == a.KlaxID {

@@ -346,7 +346,7 @@ func TestAPIQueuedAbortAndDeleteWakeWaiters(t *testing.T) {
 func TestAPINonceUnavailableAndValidation(t *testing.T) {
 	f := newAPIFixture(t, "", "", "")
 	sr := f.d.getRunner("user:test", f.klaxID)
-	if _, _, _, _, err := sr.store.Enqueue("ui:test", "", "historical", "hello", nil); err != nil {
+	if _, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:test", Nonce: "historical", Text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	if w := f.send("queued", "historical"); w.Code != 204 {
@@ -859,7 +859,7 @@ func TestMessengerDeletionPreservesFilesOnSaveFailure(t *testing.T) {
 			sr := f.d.getRunner(sk, f.klaxID)
 			cancelled := false
 			sr.cancel = func() { cancelled = true }
-			_, _, files, _, err := sr.store.Enqueue("tg:1", "", "pending", "pending", []sessfiles.NamedReader{{Name: "report.txt", R: strings.NewReader("DATA")}})
+			_, files, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "tg:1", Nonce: "pending", Text: "pending", Files: []sessfiles.NamedReader{{Name: "report.txt", R: strings.NewReader("DATA")}}})
 			if err != nil {
 				t.Fatal(err)
 			}

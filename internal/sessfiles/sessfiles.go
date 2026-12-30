@@ -13,7 +13,6 @@
 package sessfiles
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -222,26 +221,6 @@ func (s *Store) putDurable(stored string, r io.Reader) (string, error) {
 	return stored, durable.SyncDir(dir)
 }
 
-// Blob is one in-memory file for WriteTurn.
-type Blob struct {
-	Name string
-	Data []byte
-}
-
-// WriteTurn writes all of a turn's files (1-based index) and returns the stored
-// names in order. Convenience over WriteFile for in-memory blobs.
-func (s *Store) WriteTurn(turnSeq int64, blobs []Blob) ([]string, error) {
-	out := make([]string, 0, len(blobs))
-	for i, b := range blobs {
-		stored, err := s.WriteFile(turnSeq, i+1, b.Name, bytes.NewReader(b.Data))
-		if err != nil {
-			return out, err
-		}
-		out = append(out, stored)
-	}
-	return out, nil
-}
-
 var storedPrefix = regexp.MustCompile(`^(?:\d+-\d+-|out-[0-9a-f]{32}-)`)
 
 func stripPrefix(name string) string { return storedPrefix.ReplaceAllString(name, "") }
@@ -346,10 +325,8 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// Sanitize reduces a user/agent-supplied filename to a safe base name. Mirrors
-// cmd/klax.sanitizeAttachmentFilename, plus strips control characters (the name
-// becomes a run-view directory entry and appears in prompt text). The two will be
-// unified onto this when the intake path is wired.
+// Sanitize reduces a user/agent-supplied filename to a safe base name without control
+// characters: the name becomes a run-view directory entry and appears in prompt text.
 func Sanitize(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = filepath.Base(name)

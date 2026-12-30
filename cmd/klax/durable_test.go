@@ -41,7 +41,7 @@ func TestRemoveSessionStoreLatchesRunnerStore(t *testing.T) {
 	d.runners = make(map[runnerKey]*sessionRunner)
 	klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
 	sr := d.getRunner("tg:1", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("tg:1", "", "n", "hi", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "tg:1", Nonce: "n", Text: "hi"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,11 +120,11 @@ func TestReplayDurableQueuesLeavesRecoveredRunUnchanged(t *testing.T) {
 
 	klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
 	sr := d.getRunner("tg:1", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("tg:1", "", "n", "already ran", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "tg:1", Nonce: "n", Text: "already ran"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sr.store.MarkRun(seq); err != nil {
+	if err := sr.store.MarkRunMeta(seq, "", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
 

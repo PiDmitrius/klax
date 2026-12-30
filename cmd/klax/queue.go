@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -28,16 +27,6 @@ import (
 // openclaw draft-stream default (DEFAULT_THROTTLE_MS = 1000) — at 500ms the
 // rapid look-ahead/idle bursts from the runner could flicker.
 const progressEditInterval = 1 * time.Second
-
-func sanitizeAttachmentFilename(name string) string {
-	name = strings.ReplaceAll(name, "\\", "/")
-	name = filepath.Base(name)
-	name = strings.TrimSpace(name)
-	if name == "" || name == "." || name == string(filepath.Separator) {
-		return "attachment"
-	}
-	return name
-}
 
 func formatRunFailureChunks(logItems []runner.ProgressEvent, format string, err error) []string {
 	// In rich mode each trailing marker must be its own block, and the error text
@@ -73,12 +62,6 @@ func formatRunFailureChunks(logItems []runner.ProgressEvent, format string, err 
 		return formatLogChunks(logItems, errLine(err), format, maxMessageLen)
 	}
 	return splitMessage(errLine(err), maxMessageLen, format)
-}
-
-func (d *daemon) syncFinalMessageChain(fullChatID, replyTo string, chain *messageChain, text, format string) (*messageChain, error) {
-	ctx, cancel := withDeliveryTimeout(context.Background())
-	defer cancel()
-	return d.syncMessageChain(ctx, fullChatID, replyTo, chain, text, format)
 }
 
 // enqueueToSessionOrigin queues a message against a session in the chat. targetKlaxID
@@ -156,7 +139,10 @@ func (d *daemon) accept(sr *sessionRunner, msg queuedMsg, attachments []attachme
 	for _, a := range attachments {
 		readers = append(readers, sessfiles.NamedReader{Name: a.filename, R: bytes.NewReader(a.data)})
 	}
-	turnSeq, _, files, duplicate, acceptedAt, err := sr.store.EnqueueOrigin(msg.chatID, msg.msgID, nonce, msg.text, msg.originalText, readers, msg.origin, admission != nil && admission.read)
+	turnSeq, files, duplicate, acceptedAt, err := sr.store.Enqueue(sessfiles.Incoming{
+		ChatID: msg.chatID, MsgID: msg.msgID, Nonce: nonce, Text: msg.text, OriginalText: msg.originalText,
+		Files: readers, Origin: msg.origin, Read: admission != nil && admission.read,
+	})
 	if err != nil {
 		log.Printf("durable enqueue (%s/%s): %v", msg.sessKey, msg.klaxID, err)
 		return false, apiFailure("enqueue-failed")

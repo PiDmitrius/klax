@@ -21,6 +21,7 @@ import (
 	"github.com/PiDmitrius/klax/internal/history"
 	"github.com/PiDmitrius/klax/internal/ids"
 	"github.com/PiDmitrius/klax/internal/promptcanon"
+	"github.com/PiDmitrius/klax/internal/sessfiles"
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
@@ -308,7 +309,7 @@ func TestSyncReplayEqualsReload(t *testing.T) {
 		step(fmt.Sprint("block ", i))
 	}
 	sr := f.d.getRunner("user:alice", f.klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "nq", "queued", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "nq", Text: "queued"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +544,7 @@ func TestSyncActivityMatchesReload(t *testing.T) {
 			f.write("s1", fmt.Sprintf(`{"type":%q,"message":{"content":%s},"timestamp":%q}`, role, content, time.Unix(0, at).Format(time.RFC3339Nano)))
 		}
 
-		seq, _, _, _, err := st.Enqueue("ui:alice", "", "", "queued", nil)
+		seq, _, _, _, err := st.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Text: "queued"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -744,7 +745,7 @@ func TestSyncWindowStartsAtTranscriptPosition(t *testing.T) {
 	f.write("s1", "u:first", "one")
 	sr := f.d.getRunner("user:alice", f.klaxID)
 	for i := range 4 {
-		if _, _, _, _, err := sr.store.Enqueue("ui:alice", "", fmt.Sprint("n", i), fmt.Sprint("queued ", i), nil); err != nil {
+		if _, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: fmt.Sprint("n", i), Text: fmt.Sprint("queued ", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -804,14 +805,14 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 	}
 	big := f.d.store.New("user:test", "big", f.dir, session.ScopeDefaults{Backend: "codex"}).KlaxID
 	store := f.d.getRunner("user:test", big).store
-	seq, marker, _, _, err := store.Enqueue("ui:test", "", "n", "question", nil)
+	seq, _, _, _, err := store.Enqueue(sessfiles.Incoming{ChatID: "ui:test", Nonce: "n", Text: "question"})
 	if err == nil {
-		err = errors.Join(store.MarkRun(seq), store.MarkDone(seq, 0))
+		err = errors.Join(store.MarkRunMeta(seq, "", "", "", 0), store.MarkDone(seq, 0))
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	attach(big, "big", "question <!-- klax-turn:"+marker+" -->", 16<<30)
+	attach(big, "big", "question", 16<<30)
 	attach(f.klaxID, "small", "question", 0)
 
 	indexed := make(chan error, 1)

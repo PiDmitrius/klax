@@ -188,9 +188,8 @@ func TestRewriteOutboundResolvesAfterRestart(t *testing.T) {
 
 	newDaemon := func(klaxID string) *daemon {
 		d := newTestDeliveryDaemon(&fakeTransport{})
-		d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
-		d.store.Add("tg:1", &session.Session{Name: "one", CWD: cwd})
-		d.store.UpdateActive("tg:1", func(s *session.Session) { s.KlaxID = klaxID })
+		one := &session.Session{KlaxID: klaxID, Name: "one", CWD: cwd, Active: true}
+		d.store = &session.Store{Chats: map[string]*session.ChatSessions{"tg:1": {Sessions: []*session.Session{one}}}, Scope: map[string]*session.ScopeDefaults{}}
 		d.runners = make(map[runnerKey]*sessionRunner)
 		d.uiHub = newUIHub()
 		return d

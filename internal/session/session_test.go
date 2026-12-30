@@ -8,6 +8,17 @@ import (
 	"testing"
 )
 
+// openStore is a store with a file of its own.
+func openStore(t *testing.T) *Store {
+	t.Helper()
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	store, err := LoadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
 func TestLoadStorePinsLegacyUsedSessionsToClaude(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("KLAX_DATA_DIR", tmp)
@@ -260,16 +271,16 @@ func TestKeyMigrationRefusesConflictingDirectories(t *testing.T) {
 	}
 }
 
-func TestAddInsertsFullyFormedSessionActivating(t *testing.T) {
-	store := &Store{
-		Chats: make(map[string]*ChatSessions),
-		Scope: make(map[string]*ScopeDefaults),
-	}
+func TestAddPersistedInsertsFullyFormedSessionActivating(t *testing.T) {
+	store := openStore(t)
 	first := store.New("user:alice", "one", "/tmp", ScopeDefaults{Backend: "claude"})
-	// Add a fully-formed session in one atomic op; it must become active and deactivate the previous.
-	added := store.Add("user:alice", &Session{Name: "two", Backend: "codex", ModelRequested: "m", CWD: "/w"})
+	// The fully-formed session must become active and deactivate the previous one.
+	added, err := store.AddPersisted("user:alice", &Session{Name: "two", Backend: "codex", ModelRequested: "m", CWD: "/w"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if added.KlaxID == "" || added.KlaxID == first.KlaxID {
-		t.Fatalf("Add must assign a unique klax_id: %s vs %s", added.KlaxID, first.KlaxID)
+		t.Fatalf("a new session must get a unique klax_id: %s vs %s", added.KlaxID, first.KlaxID)
 	}
 	if !added.Active {
 		t.Fatal("added session must be active")
@@ -288,19 +299,19 @@ func TestAddInsertsFullyFormedSessionActivating(t *testing.T) {
 		}
 	}
 	if active != 1 {
-		t.Fatalf("exactly one session must be active after Add, got %d", active)
+		t.Fatalf("exactly one session must be active, got %d", active)
 	}
 	if store.Active("user:alice").KlaxID != added.KlaxID {
 		t.Fatal("the added session must be the active one")
 	}
 }
 
-func TestAddWithDefaultsCommitsSessionAndTemplateTogether(t *testing.T) {
-	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
+func TestAddPersistedCommitsSessionAndTemplateTogether(t *testing.T) {
+	store := openStore(t)
 	def := &ScopeDefaults{Backend: "codex", ModelRequested: "m", Think: "high"}
-	added := store.AddWithDefaults("user:alice", &Session{Name: "new", CWD: "/tmp", Backend: "codex"}, def)
-	if added == nil || added.KlaxID == "" {
-		t.Fatalf("session was not added: %+v", added)
+	added, err := store.AddPersisted("user:alice", &Session{Name: "new", CWD: "/tmp", Backend: "codex"}, def)
+	if err != nil || added.KlaxID == "" {
+		t.Fatalf("session was not added: %+v, %v", added, err)
 	}
 	got := store.ScopeDefaults("user:alice")
 	if got == nil || *got != *def {
@@ -331,9 +342,14 @@ func TestScopeDefaultsReturnsIndependentGroupState(t *testing.T) {
 }
 
 func TestReorderRearrangesAndToleratesPartialOrder(t *testing.T) {
-	store := &Store{
-		Chats: make(map[string]*ChatSessions),
-		Scope: make(map[string]*ScopeDefaults),
+	store := openStore(t)
+	reorder := func(order ...string) bool {
+		t.Helper()
+		changed, err := store.ReorderPersisted("user:alice", order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
 	}
 	var ids []string
 	for i := 0; i < 4; i++ {
@@ -341,7 +357,7 @@ func TestReorderRearrangesAndToleratesPartialOrder(t *testing.T) {
 	}
 	// ids is [a,b,c,d] in creation order. A filtered (group) strip showing only c and d drags them
 	// into the order [d,c]: the SLOTS they occupied (2 and 3) are refilled, and a/b never move.
-	if !store.Reorder("user:alice", []string{ids[3], ids[2]}) {
+	if !reorder(ids[3], ids[2]) {
 		t.Fatal("Reorder returned false for a real change")
 	}
 	got := store.SessionsFor("user:alice")
@@ -352,7 +368,7 @@ func TestReorderRearrangesAndToleratesPartialOrder(t *testing.T) {
 		}
 	}
 	// An unknown id is ignored and a no-op order changes nothing.
-	if store.Reorder("user:alice", []string{"unknown"}) {
+	if reorder("unknown") {
 		t.Fatal("Reorder must be a no-op (false) when nothing moves")
 	}
 	if got2 := store.SessionsFor("user:alice"); klaxIDs(got2)[0] != ids[0] {
@@ -360,7 +376,7 @@ func TestReorderRearrangesAndToleratesPartialOrder(t *testing.T) {
 	}
 	// A FULL list is the same operation with every slot occupied: the result is exactly the request,
 	// so the unfiltered root strip keeps behaving as it always did.
-	if !store.Reorder("user:alice", []string{ids[2], ids[0], ids[3], ids[1]}) {
+	if !reorder(ids[2], ids[0], ids[3], ids[1]) {
 		t.Fatal("Reorder returned false for a real full-list change")
 	}
 	if got3 := klaxIDs(store.SessionsFor("user:alice")); got3[0] != ids[2] || got3[1] != ids[0] || got3[2] != ids[3] || got3[3] != ids[1] {
@@ -371,16 +387,21 @@ func TestReorderRearrangesAndToleratesPartialOrder(t *testing.T) {
 // A group drag must not disturb a DIFFERENT group whose members it does not share — the guarantee
 // that lets one global order serve every filtered view.
 func TestReorderWithinOneGroupLeavesDisjointGroupUntouched(t *testing.T) {
-	store := &Store{
-		Chats: make(map[string]*ChatSessions),
-		Scope: make(map[string]*ScopeDefaults),
+	store := openStore(t)
+	reorder := func(order ...string) bool {
+		t.Helper()
+		changed, err := store.ReorderPersisted("user:alice", order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
 	}
 	var ids []string
 	for i := 0; i < 4; i++ {
 		ids = append(ids, store.New("user:alice", "s", "/tmp", ScopeDefaults{Backend: "claude"}).KlaxID)
 	}
 	// Interleaved membership: x = {a, c}, y = {b, d}.
-	store.Reorder("user:alice", []string{ids[2], ids[0]}) // drag inside x: c before a
+	reorder(ids[2], ids[0]) // drag inside x: c before a
 	got := klaxIDs(store.SessionsFor("user:alice"))
 	want := []string{ids[2], ids[1], ids[0], ids[3]}
 	for i := range want {
@@ -532,7 +553,7 @@ func TestLoadStoreKeepsEmptyScopeDefaultsAsExplicitDefault(t *testing.T) {
 func TestSetCWDIfMessages0RejectsWhenMessagesAlreadyStarted(t *testing.T) {
 	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
 	sess := store.New("tg:1", "one", "/original", ScopeDefaults{})
-	store.UpdateActive("tg:1", func(s *Session) { s.Messages = 1 })
+	store.UpdateSession("tg:1", sess.KlaxID, func(s *Session) { s.Messages = 1 })
 
 	got, ok := store.SetCWDIfMessages0("tg:1", sess.KlaxID, "/new")
 
@@ -561,47 +582,23 @@ func TestSetCWDIfMessages0SetsSessionAndScopeDefaultsTogether(t *testing.T) {
 	}
 }
 
-func TestUpdateSessionCheckedSkipsMutationWhenCheckFails(t *testing.T) {
-	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
+func TestUpdateSessionPersistedChecksBeforeItWrites(t *testing.T) {
+	store := openStore(t)
 	sess := store.New("tg:1", "one", "/original", ScopeDefaults{})
 	refuse := errors.New("refused")
+	edit := func(s *Session) { s.CWD = "/new" }
 
-	got, err := store.UpdateSessionChecked(
-		"tg:1", sess.KlaxID,
-		func(*Session) error { return refuse },
-		func(s *Session) { s.CWD = "/new" },
-	)
-
-	if err != refuse {
-		t.Fatalf("err = %v, want the check's error", err)
+	if got, err := store.UpdateSessionPersisted("tg:1", sess.KlaxID, func(*Session) error { return refuse }, edit); err != refuse || got != nil {
+		t.Fatalf("refused change = %+v, %v; want the check's error", got, err)
 	}
-	if got == nil || got.CWD != "/original" {
-		t.Fatalf("session = %+v, want unchanged /original (mutation must not run when check fails)", got)
+	if got := store.Get("tg:1", sess.KlaxID); got.CWD != "/original" {
+		t.Fatalf("session = %+v, want unchanged /original", got)
 	}
-}
-
-func TestUpdateSessionCheckedAppliesMutationWhenCheckPasses(t *testing.T) {
-	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
-	sess := store.New("tg:1", "one", "/original", ScopeDefaults{})
-
-	got, err := store.UpdateSessionChecked(
-		"tg:1", sess.KlaxID,
-		func(*Session) error { return nil },
-		func(s *Session) { s.CWD = "/new" },
-	)
-
-	if err != nil || got == nil || got.CWD != "/new" {
-		t.Fatalf("got = %+v, err = %v, want CWD=/new, nil err", got, err)
+	got, err := store.UpdateSessionPersisted("tg:1", sess.KlaxID, func(*Session) error { return nil }, edit)
+	if err != nil || got.CWD != "/new" {
+		t.Fatalf("got = %+v, err = %v, want CWD=/new", got, err)
 	}
-}
-
-func TestUpdateSessionCheckedReturnsErrSessionNotFoundForMissingKlaxID(t *testing.T) {
-	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
-	store.New("tg:1", "one", "/tmp", ScopeDefaults{})
-
-	_, err := store.UpdateSessionChecked("tg:1", "unknown", nil, func(*Session) {})
-
-	if err != ErrSessionNotFound {
+	if _, err := store.UpdateSessionPersisted("tg:1", "unknown", nil, edit); err != ErrSessionNotFound {
 		t.Fatalf("err = %v, want ErrSessionNotFound", err)
 	}
 }

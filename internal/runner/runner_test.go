@@ -968,7 +968,7 @@ func TestLookAheadEmitsAtParagraphBoundary(t *testing.T) {
 		t.Fatalf("final text must hold the second paragraph, got %q", res.Text)
 	}
 	// The "\n\n" between log narration and final text is supplied by
-	// syncFinalMessageChain. Verifying here that body reassembles exactly
+	// the final delivery. Verifying here that body reassembles exactly
 	// guards the contract the paragraph-only cut depends on.
 	if narr[0]+"\n\n"+res.Text != body {
 		t.Fatalf("narration + \"\\n\\n\" + final must reconstruct original body")

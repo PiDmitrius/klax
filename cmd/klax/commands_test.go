@@ -193,7 +193,7 @@ func TestEnsureSessionUsesUserDefaultOnlyForNewSession(t *testing.T) {
 		t.Fatalf("new session = %+v, want user cwd", sess)
 	}
 
-	st.UpdateActive("user:alice", func(sess *session.Session) {
+	st.UpdateSession("user:alice", st.Active("user:alice").KlaxID, func(sess *session.Session) {
 		sess.CWD = "/tmp/custom-session"
 	})
 	d.ensureSessionWithCWD("user:alice", "")
@@ -350,7 +350,7 @@ func TestGroupsOnUsesScopeDefaultsCWDNotStaleRegistry(t *testing.T) {
 	// Simulate /cwd <newdir> before the first message: Session.CWD and ScopeDefaults.CWD change,
 	// the groupChats registry (only ever seeded once) is left holding the stale original.
 	newCWD := t.TempDir()
-	d.store.UpdateActive(sk, func(sess *session.Session) { sess.CWD = newCWD })
+	d.store.UpdateSession(sk, d.store.Active(sk).KlaxID, func(sess *session.Session) { sess.CWD = newCWD })
 	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) { def.CWD = newCWD })
 
 	d.handleCommand(chatID, "m1", "/groups on")
@@ -398,7 +398,7 @@ func TestCWDCommandLocksAfterFirstMessage(t *testing.T) {
 	sk := d.sessionKey(chatID)
 	originalCWD := t.TempDir()
 	d.store.Ensure(sk, "default", originalCWD, d.fallbackScopeDefaults())
-	d.store.UpdateActive(sk, func(sess *session.Session) { sess.Messages = 1 })
+	d.store.UpdateSession(sk, d.store.Active(sk).KlaxID, func(sess *session.Session) { sess.Messages = 1 })
 
 	d.handleCommand(chatID, "m1", "/cwd "+t.TempDir())
 

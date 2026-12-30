@@ -37,17 +37,15 @@ func TestAddPersistedFailureRestoresSessionAndDefaults(t *testing.T) {
 	}
 }
 
-func TestDeleteByIDUsesIdentityAfterOrderChanges(t *testing.T) {
-	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	s, err := LoadStore()
-	if err != nil {
+func TestClosePersistedUsesIdentityAfterOrderChanges(t *testing.T) {
+	s := openStore(t)
+	first := s.New("user:test", "first", "/work", ScopeDefaults{})
+	second := s.New("user:test", "second", "/work", ScopeDefaults{})
+	if _, err := s.ReorderPersisted("user:test", []string{second.KlaxID, first.KlaxID}); err != nil {
 		t.Fatal(err)
 	}
-	first := s.New("user:test", "first", "/work", ScopeDefaults{})
-	second := s.Add("user:test", &Session{Name: "second"})
-	s.Reorder("user:test", []string{second.KlaxID, first.KlaxID})
-	if !s.DeleteByID("user:test", first.KlaxID) {
-		t.Fatal("target not deleted")
+	if err := s.ClosePersisted("user:test", first.KlaxID); err != nil {
+		t.Fatal(err)
 	}
 	if s.Get("user:test", second.KlaxID) == nil || s.Get("user:test", first.KlaxID) != nil {
 		t.Fatal("wrong identity deleted")
