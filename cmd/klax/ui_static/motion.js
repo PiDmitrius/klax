@@ -77,6 +77,8 @@ export function move(el, list, at){
 // one in a column has other margins and may stop being the last on the way.
 export function flow(els, leave, gone){
   const now = els.map(el => {
+    // One that comes may have been the last for a moment, while the others were not there yet. CSS plays its margins from that.
+    if(!leave && !el.inert) for(const a of el.getAnimations({subtree: true})) if(/^(margin|padding)/.test(a.transitionProperty)) a.cancel();
     const {paddingBlock, marginBlock} = getComputedStyle(el);
     return [el, {height: el.getBoundingClientRect().height + "px", paddingBlock, marginBlock, overflow: "hidden"},
       el.offsetHeight - el.clientHeight, ...running(el, "flow")];

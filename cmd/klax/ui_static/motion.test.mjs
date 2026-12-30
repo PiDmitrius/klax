@@ -37,6 +37,17 @@ test("a row caught on its way turns back and is let go only when it has left", t
   assert.deepEqual(el.played[1].frames[1], { height: "40px", paddingBlock: "0px 10px", marginBlock: "0px -11px", overflow: "hidden" });
 });
 
+test("a row that comes opens to its final margins, not to those CSS still plays", t => {
+  globalThis.getComputedStyle = el => el.style();
+  t.after(() => { delete globalThis.getComputedStyle; });
+  const el = row(), plays = new Set(["margin-bottom", "color"]);
+  el.getAnimations = () => Array.from(plays, transitionProperty => ({ transitionProperty, cancel: () => plays.delete(transitionProperty) }));
+  el.style = () => ({ paddingBlock: "0px", marginBlock: plays.has("margin-bottom") ? "0px 6px" : "0px -11px" });
+  flow([el], false);
+  assert.equal(el.played[0].frames[1].marginBlock, "0px -11px");
+  assert.deepEqual([...plays], ["color"]);
+});
+
 test("a section caught on its way turns back, and one at rest starts from its look", () => {
   const el = row(), body = row(), parts = [[el, "closed", "open"], [body, "closed", "open"]];
   turn(el, false, parts);
