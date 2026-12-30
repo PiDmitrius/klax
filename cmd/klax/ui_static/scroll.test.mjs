@@ -786,7 +786,7 @@ function lifting(from, content = 2000){
     window.addEventListener = showNotice = () => {};
     bindButtonActivation = (button, press) => { button.press = press; };
     chat.status = {querySelector:() => ({addEventListener(){}})};
-    ResizeObserver = class { observe(){} disconnect(){} };
+    ResizeObserver = class { constructor(fn){ this.fn = fn; } observe(el){ if(el === chat.log) globalThis.follow ??= this.fn; } disconnect(){} };
     chat.mount(composer);
     const app = {querySelector:() => null, classList:{add(){}, remove(){}}, style:{set marginBlock(value){
       chat.log.clientHeight = value ? 264 : 600;
@@ -1214,27 +1214,93 @@ test("the closing drawer shows the selected session immediately", () => {
   assert.equal(h.log.scrollTop, h.col.offsetHeight - h.log.clientHeight);
 });
 
-test("the chat stays at its end while the composer grows", () => {
-  const h = harness();
-  h.log.scrollTop = 1400;
-  h.run(`
-    initCompose = () => chat.editor;
-    showNotice = bindButtonActivation = window.addEventListener = () => {};
-    chat.status = {querySelector: () => ({addEventListener(){}})};
-    chat.stick = true;
-    let follow;
-    const composer = {offsetHeight:60};
-    ResizeObserver = class { constructor(fn){ this.fn = fn; } observe(el){ if(el === composer) follow = this.fn; } };
-    chat.mount(composer);
-    const size = height => { composer.offsetHeight = height; chat.log.clientHeight = 660 - height; };
-  `);
-  h.run("size(64)"); h.logEvents.scroll(); // of the frame before
+test("the chat stays at its end in a log of another height", () => {
+  const h = lifting(1400), size = height => { h.log.clientHeight = height; };
+  size(596); h.logEvents.scroll(); // of the frame before
   h.run("follow()");
   assert.deepEqual([h.log.scrollTop, h.run("chat.stick")], [1404, true]);
-  h.log.scrollTop = 1300; h.logEvents.scroll();
+  h.pull(-104);
   assert.equal(h.run("chat.stick"), false);
-  h.run("size(60)"); h.log.scrollTop = 1400; h.logEvents.scroll(); // a shorter one brings the end into sight
+  size(600); h.log.scrollTop = 1400; h.logEvents.scroll(); // a higher one brings the end into sight
   assert.equal(h.run("chat.stick"), true);
+  size(500); h.run("chat.active = 2; follow()"); // the other session has not been drawn yet
+  assert.equal(h.log.scrollTop, 1400);
+});
+
+test("the chat goes back to the line at which the reader has stopped when its text wraps anew", () => {
+  const h = lifting(900), state = () => [h.log.scrollTop, h.run("chat.stick")];
+  h.run(`
+    let line = 880, noted = 0; // where it is in the chat
+    chat.firstLine = () => { noted++; return {}; };
+    chat.lineTop = () => line - chat.log.scrollTop;
+    globalThis.wrap = (width, height, place, content) => {
+      chat.log.clientWidth = width; chat.log.clientHeight = height; line = place; chat.col.offsetHeight = content;
+      chat.log.scrollTop = scrolled; // not beyond the end
+    };
+  `);
+  const wrap = (...to) => { h.run(`wrap(${to})`); h.logEvents.scroll(); h.run("follow()"); h.logEvents.scroll(); return state(); };
+  h.logEvents.scroll(); h.tick(159);
+  assert.equal(h.run("noted"), 0);
+  h.tick(1);
+  assert.deepEqual(wrap(300, 200, 2000, 5000), [2020, false]);
+  assert.deepEqual(wrap(500, 900, 600, 1200), [300, true]); // here that is the end
+  h.tick(1000);
+  assert.deepEqual([wrap(400, 600, 880, 2000), h.run("noted")], [[900, false], 1]); // still the same line
+  h.run("chat.whileSliding({finished:new Promise(() => {})}, () => {})"); // a panel on its way holds the place itself
+  assert.deepEqual(wrap(300, 200, 2000, 5000), [900, false]);
+  h.run("chat.slide.stop()");
+  h.pull(1125); h.tick(160); // the reader stops 5 px further
+  assert.deepEqual([wrap(400, 600, 880, 2000), h.run("noted")], [[905, false], 2]);
+  h.lift(true); h.land(); h.logEvents.scroll(); h.tick(160);
+  h.run("wrap(300, 200, 2000, 5000); chat.lift(app, 'room', 0, 0, true)"); // the keyboard has turned with the phone
+  assert.deepEqual([...state(), h.run("ways.size")], [2025 + 336, false, 0]);
+});
+
+test("a noted line belongs to its session, and only until the chat is taken to its end", () => {
+  const drawn = (from, content) => {
+    const h = lifting(from, content);
+    h.run(`
+      globalThis.saveSelection = restoreSelection = () => null;
+      globalThis.renderSession = () => {};
+      chat.col.querySelector = () => null;
+      chat.firstLine = () => ({});
+      chat.lineTop = () => 80 - chat.log.scrollTop;
+      globalThis.wrap = (width, height, content) => { chat.log.clientWidth = width; chat.log.clientHeight = height; chat.col.offsetHeight = content; chat.log.scrollTop = scrolled; follow(); };
+    `);
+    h.logEvents.scroll(); h.tick(160);
+    return h;
+  };
+  const other = drawn(900); // the next session is at its end and has a higher draft, so its scroll event counts for nothing
+  other.run("chat.active = 2; chat.stick = true; chat.log.clientHeight = 560; chat.draw(2)");
+  other.logEvents.scroll(); other.run("follow(); wrap(300, 560, 3000)");
+  assert.deepEqual([other.log.scrollTop, other.run("chat.stick")], [2440, true]);
+  const fits = drawn(100, 1000); // as a whole for a while, and an answer comes in then
+  fits.run("wrap(500, 1200, 500)");
+  assert.deepEqual([fits.log.scrollTop, fits.run("chat.stick")], [0, true]);
+  fits.run("chat.draw(1); wrap(300, 600, 1400)");
+  assert.deepEqual([fits.log.scrollTop, fits.run("chat.stick")], [800, true]);
+});
+
+test("a session drawn anew stands where it was left, by the line if its text wraps in another way", () => {
+  for(const [from, width, place, content, want] of [
+    [900, 400, 880, 2000, [900, false]],
+    [900, 300, 2000, 5000, [2020, false]],
+    [1400, 400, 1380, 3000, [1400, false]], // more has come below the former end
+    [1400, 300, 2000, 5000, [4400, true]], // left at its end
+  ]){
+    const h = lifting(from);
+    h.run(`
+      let line = ${from - 20};
+      chat.log.clientWidth = 400;
+      chat.firstLine = () => ({});
+      chat.lineTop = () => line - chat.log.scrollTop;
+      chat.rememberScroll(1);
+      chat.log.clientWidth = ${width}; line = ${place}; chat.col.offsetHeight = chat.log.scrollHeight = ${content};
+      chat.stick = true; chat.stickToBottom(); // as it is drawn
+      chat.restoreScroll(1);
+    `);
+    assert.deepEqual([h.log.scrollTop, h.run("chat.stick")], want);
+  }
 });
 
 test("a chat at its end stops at the beginning of a long answer", () => {
