@@ -310,3 +310,16 @@ test("user messages are unread unless the writer typed them in the web UI", () =
 test("decodePos round-trips a user-message position", () => {
   for(const [turn, block] of [[0, 0], [5, -1], [5, 0], [5, 7]]) assert.deepEqual(decodePos(pos(turn, block)), { turn, block });
 });
+
+test("a tool group is split by the divider at its unread part and keeps its position when whole", () => {
+  const tools = ["one", "two", "three"].map(text => ({ role: "tool", text }));
+  const groups = after => renderModel([{ turn_seq: 2, role: "user", state: "done", blocks: tools }], after)[0].groups.filter(g => !g.divider).map(g => g.startPos);
+  assert.deepEqual(groups(pos(2, 1)), [pos(2, 0), pos(2, 2)]);
+  assert.deepEqual(groups(pos(2, 3)), [pos(2, 0)]);
+});
+
+test("a tool row outside of a turn is a bubble of its own, a system notice is not shown", () => {
+  const [row] = renderModel([{ role: "tool", text: "Compaction" }]);
+  assert.deepEqual([row.kind, row.cls, row.md], ["bubble", "tool", false]);
+  assert.deepEqual(renderModel([{ role: "notice", text: "restart" }]), []);
+});

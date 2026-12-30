@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import { bindButtonActivation } from "./base.js";
+import { composerEnterSends } from "./compose.js";
 import * as still from "./still.mjs";
 
 let pageCounter=0;
@@ -779,6 +780,25 @@ test("numeric-session outbox keeps exact entries and notifies only their owner",
   assert.equal(h.ctx.recoverOutbox({isLive:()=>false,notice:s=>h.notices.push(s)}),0);
   assert.deepEqual([...h.store],before);
   assert.deepEqual(h.notices,["Сохранено сообщений без доступной сессии: 1"]);
+});
+
+test("recovery keeps two unconfirmed messages apart, drops an empty one and does not touch those of another token",()=>{
+  const h=composer();
+  h.ctx.getToken=()=>"another-token";
+  h.ctx.outboxPut({klax_id:42,nonce:"other",text:"private",sent:true});
+  const [other]=h.store.keys();
+  h.ctx.getToken=()=>"";
+  for(const [nonce,text] of [["one","first"],["two","second"],["none",""]]) h.ctx.outboxPut({klax_id:42,nonce,text,sent:true});
+  assert.equal(h.ctx.recoverOutbox({isLive:()=>true,notice:()=>{}},h.ctx.outboxList()),2);
+  assert.deepEqual(Array.from(h.ctx.outboxList(),e=>[e.nonce,e.text]).sort(),[["one","first"],["two","second"]]);
+  assert.equal(h.store.has(other),true);
+});
+
+test("Enter sends with a keyboard, and with Ctrl or Cmd on a phone",()=>{
+  for(const [sends,coarse,event] of [
+    [true,false,{key:"Enter"}],[false,false,{key:"Enter",shiftKey:true}],[false,true,{key:"Enter"}],[true,true,{key:"Enter",ctrlKey:true}],
+    [true,true,{key:"Enter",metaKey:true}],[false,false,{key:"Enter",isComposing:true}],[false,false,{key:"a"}],
+  ]) assert.equal(composerEnterSends(event,coarse),sends,JSON.stringify({coarse,...event}));
 });
 
 test("closed unsent drafts cannot permanently exhaust outbox capacity",async()=>{
