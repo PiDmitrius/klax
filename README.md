@@ -158,7 +158,9 @@ Open **k → Интерфейс** to choose **Классика** (tabs), **Гр�
 groups), **Каталоги** (working directories) or **Группы + Каталоги**
 (directories nested within each group). In the sidebar layouts, **k** and
 search are at the top of the list. The theme switch sits next to the filters
-at the bottom. On a phone, tap the sidebar button to open the list.
+at the bottom. Drag the border of the sidebar to change its width. This browser
+keeps one width for every sidebar layout. On a phone, tap the sidebar button to
+open the list.
 
 Once a session has a group, three bars appear beside **k** in every layout. They
 limit the window to one group and bring all sessions back.

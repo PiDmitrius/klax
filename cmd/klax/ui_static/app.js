@@ -15,7 +15,7 @@ import { parseHash, setScope, currentScope, sameScope, inScope, filterScope, sto
 import { neighborIn } from "./selection.js";
 import { MOTION_MS, crossfade, dissolve, places, slide } from "./motion.js";
 import { initDebug } from "./debug.js";
-import { classic, mountLayout, viewPreference } from "./layout.js";
+import { classic, dragEdge, mountLayout, viewPreference } from "./layout.js";
 
 const model = new TurnModel();
 const SERVER_EPOCH_KEY = "klax_server_epoch";
@@ -170,10 +170,12 @@ class Chat {
     this.liveDirty = false;
     this.liveGateTimer = 0;
     this.scrollTopFor = {};
+    this.leftFor = {};
+    this.rest = null;
+    this.restTimer = 0;
     this.room = 0;
     this.watchedImages = new WeakSet();
     this.unreadJump = {};
-    this.rebaselineComposerResize = () => {};
   }
 
   mount(composerRoot){
@@ -221,12 +223,13 @@ class Chat {
     window.addEventListener("pageshow", () => this.resetMobileComposerFocus());
     this.bindNavigation(log);
     this.initReadTouch(log);
-    let lastH = composerRoot ? composerRoot.offsetHeight : 0;
-    if(log) log.addEventListener("scroll", () => {
+    ({clientWidth: this.width, clientHeight: this.height} = log);
+    log.addEventListener("scroll", () => {
+      // The observer below has not followed yet. A shorter log hides the end of the chat until then.
+      if(log.clientWidth !== this.width || this.stick && !this.gestureItems && log.clientHeight < this.height) return;
+      if(log.scrollTop !== this.rest?.top) this.seekRest();
       if(!loaded[this.active]) return;
       if(this.bottomJumpFrame) return;
-      // A growing composer covers the end of the chat until the observer below has followed.
-      if(this.stick && !this.gestureItems && composerRoot?.offsetHeight > lastH) return;
       const {hung, stick} = this;
       if(!this.slide && !hung || this.gestureItems) this.stick = this.atBottom(); // on the way it can be there for a moment
       if(hung && this.gestureItems){
@@ -246,19 +249,6 @@ class Chat {
       this.scheduleReadProgress();
       this.toggleToBottom();
     });
-    // Composer is a normal-flow flex sibling, so layout itself reserves its exact height in the same
-    // frame. The observer only enforces the canonical `stick` decision; it must never turn sticking on
-    // itself, because unread navigation and history restoration deliberately turn it off.
-    if(composerRoot && log && typeof ResizeObserver !== "undefined"){
-      this.rebaselineComposerResize = () => { lastH = composerRoot.offsetHeight; };
-      new ResizeObserver(() => {
-        const h = composerRoot.offsetHeight;
-        if(h === lastH) return;
-        lastH = h;
-        if(this.stick) this.stickToBottom();
-        else this.toggleToBottom();
-      }).observe(composerRoot, { box: "border-box" });
-    }
     this.status.querySelector("button").addEventListener("click", () => { if(this.active) this.selectLater(this.active); });
     bindButtonActivation(this.down, () => this.jumpToBottom());
     bindButtonActivation(this.up, () => {
@@ -268,7 +258,7 @@ class Chat {
       this.unreadTarget()?.scrollIntoView({ block: "start", behavior: "smooth" });
     });
     const resized = () => { this.sampleRead(); this.scheduleReadProgress(); };
-    new ResizeObserver(resized).observe(log);
+    new ResizeObserver(() => { this.follow(); resized(); }).observe(log);
     window.visualViewport?.addEventListener("resize", resized);
     window.visualViewport?.addEventListener("scroll", resized);
   }
@@ -335,6 +325,7 @@ class Chat {
   stickToBottom(){
     const sc = this.log;
     const col = this.col;
+    this.rest = null;
     // pin to the settled bottom, not the animation-inflated scrollHeight — pinning to the
     // inflated max overshoots, then snaps back when the slide finishes.
     if(sc && !this.hung){ // a hanging text comes there itself
@@ -384,11 +375,18 @@ class Chat {
   rememberScroll(klaxId){
     const log = this.log;
     this.drop();
-    if(klaxId && klaxId === this.shownSession && loaded[klaxId] && log) this.scrollTopFor[klaxId] = log.scrollTop - this.room;
+    if(!klaxId || klaxId !== this.shownSession || !loaded[klaxId]) return;
+    this.scrollTopFor[klaxId] = log.scrollTop - this.room;
+    this.leftFor[klaxId] = {width: log.clientWidth, rest: this.stick ? null : {hold: this.holdPlace("top")}};
   }
+  // restoreScroll takes a session drawn at its end to where it was left.
   restoreScroll(klaxId){
-    const log = this.log;
-    if(!klaxId || !log || this.scrollTopFor[klaxId] === undefined) return;
+    const log = this.log, left = this.leftFor[klaxId];
+    if(!klaxId || this.scrollTopFor[klaxId] === undefined) return;
+    if(left && left.width !== log.clientWidth){
+      ({width: this.width, rest: this.rest} = left);
+      return this.follow();
+    }
     log.scrollTop = Math.min(this.scrollTopFor[klaxId], Math.max(0, log.scrollHeight - log.clientHeight));
     this.stick = this.atBottom();
     this.toggleToBottom();
@@ -444,7 +442,10 @@ class Chat {
     if(!previousDivider || dismissing) this.dividerAfter = readThrough[klaxId];
     else previousDivider.classList.remove("leaving");
     const tab = sessionList.find(s => s.klax_id === this.active);
-    if(this.shownSession !== this.active) col.replaceChildren(); // a turn of another session can have the same key
+    if(this.shownSession !== this.active){
+      col.replaceChildren(); // a turn of another session can have the same key
+      this.seekRest();
+    }
     this.shownSession = this.active;
     const selection = saveSelection(col);
     renderSession(col, model.turns(this.active), this.dividerAfter, isReadOnly() ? null : (state, seq) => this.stopTurn(klaxId, state, seq), tab && tab.ctx_window, isReadOnly());
@@ -670,26 +671,54 @@ class Chat {
     this.toggleToBottom();
   }
 
+  // seekRest notes the place of reading as soon as the chat has come to rest. It holds until the chat scrolls away.
+  seekRest(){
+    this.rest = null;
+    clearTimeout(this.restTimer);
+    this.restTimer = setTimeout(() => {
+      if(this.slide || this.lifting) this.seekRest(); // still on the way
+      else if(!this.stick) this.rest = {hold: this.holdPlace("top"), top: this.log.scrollTop};
+    }, SCROLL_IDLE_MS);
+  }
+
+  // follow keeps the chat at its end or at its line when the log has got another size. In another width the text has
+  // already wrapped anew, and only `rest` knows the line. If the end is in sight now, the chat stays there, and `rest`
+  // still leads back from it.
+  follow(){
+    const {log, rest} = this, rewrapped = log.clientWidth !== this.width;
+    ({clientWidth: this.width, clientHeight: this.height} = log);
+    if(this.slide || this.shownSession !== this.active) return;
+    if(rewrapped && rest){
+      this.stick = false;
+      this.still(rest.hold);
+      rest.top = log.scrollTop;
+      this.stick = this.atBottom();
+    } else if(this.stick) this.stickToBottom();
+    else this.toggleToBottom();
+  }
+
   // heldPlace is what the slide under way holds, unless it has to yield, or else the present place.
   heldPlace(edge){
     this.slide?.step();
     return this.slide?.hold || this.holdPlace(edge);
   }
 
-  preserveReadingPosition(change, panel){
+  // preserveReadingPosition makes a `change` to the size of the chat. `way` then finds what goes on changing it until
+  // `finished`: the slide of a docked panel and a drag of its border rewrap messages all along.
+  preserveReadingPosition(change, way){
     if(this.hung) this.lifting.ride();
     const selection = saveSelection(this.col);
     let hold;
     this.still(() => {
-      hold = this.heldPlace(panel ? "bottom" : "top");
+      hold = this.heldPlace(way ? "bottom" : "top");
       this.resetReadScroll();
       change();
       hold();
     });
     restoreSelection(this.col, selection);
-    // A docked panel rewraps messages throughout the slide.
-    const way = panel?.getAnimations().find(a => a.transitionProperty === "margin-left");
-    if(way) this.whileSliding(way, hold);
+    this.seekRest();
+    const sliding = way?.();
+    if(sliding) this.whileSliding(sliding, hold);
   }
 
   // place is where the chat is scrolled to, or will be once a hanging text has come down.
@@ -715,7 +744,8 @@ class Chat {
   // composer waits for `lead` ms.
   // When the keyboard leaves, the eyes are on the text, and they would lose it on the way. So it hangs where it is, with
   // room below, until the keyboard has gone, and then comes down.
-  lift(app, margins, start, lead = 0){
+  // The keyboard of a phone that has been `turned` is in place already, and so is all the rest at once.
+  lift(app, margins, start, lead = 0, turned){
     const {viewport, composer, col, log, shownSession: shown, editor: {input}} = this;
     const filters = app.querySelector('[data-module="filters"]'); // in a docked panel they are over the keyboard as well
     const seen = () => [col.getBoundingClientRect().top, composer.getBoundingClientRect().bottom, filters?.getBoundingClientRect().bottom];
@@ -733,9 +763,16 @@ class Chat {
       app.classList.remove("lowering");
       this.lifting = null;
     };
+    const arrive = place => {
+      if(lay(margins, place) > 0) this.showCaret();
+      this.resumeRead();
+      if(this.liveDirty) this.scheduleLiveRerender(this.active);
+      if(this.tapped) this.showActions(...this.tapped);
+    };
     this.resetReadScroll();
     const from = seen();
     stop();
+    if(turned) return arrive(() => this.follow());
     const hold = this.heldPlace("bottom");
     lay(margins, hold);
     const to = seen(), scrolled = log.scrollTop;
@@ -745,10 +782,7 @@ class Chat {
     const land = () => {
       if(this.lifting?.moves !== moves) return; // WebKit reports the end twice when `still` comes in between
       stop();
-      if(lay(margins, () => this.settle(shown, () => more)) > 0) this.showCaret();
-      this.resumeRead();
-      if(this.liveDirty) this.scheduleLiveRerender(this.active);
-      if(this.tapped) this.showActions(...this.tapped);
+      arrive(() => this.settle(shown, () => more));
     };
     // The browser scrolls the text down itself: at the full rate of the screen and by its whole pixels. A finger and a
     // coasting text go first. If the news of the end does not come, the text goes to its place at once.
@@ -1044,17 +1078,15 @@ class Chat {
       this.resetReadScroll();
       this.pauseRead();
       this.readItems.clear();
+      this.slide?.stop(); // it holds the place in the previous session
     }
     this.active = klaxId;
     if(switching && selectionInLog(this.col)) window.getSelection().removeAllRanges();
-    // The composer travels with the tab. Its draft swap is programmatic session state, not a reason to
-    // alter this session's scroll intent, so exclude that height change from composer resize anchoring.
-    if(switching){
+    if(switching){ // the composer travels with the tab
       this.still(() => {
         const jumps = places([this.down, this.up]);
         this.editor.loadDraft(klaxId);
         slide(jumps);
-        this.rebaselineComposerResize();
       });
       const look = this.lifting && this.composer.nextElementSibling;
       if(look?.classList.contains("ghost")) this.lifting.move(look); // the former draft dissolves in the moving field
@@ -1669,7 +1701,7 @@ function initKeyboard(app){
   if(!view) return;
   const zoomed = () => view.scale > 1.01;
   // The page hears of the keyboard when that is half-way up. So the height comes from the last time, by the width of the page.
-  let heights = {}, margins = "", coming = 0, touched = 0;
+  let heights = {}, margins = "", width = body.clientWidth, coming = 0, touched = 0;
   try { heights = JSON.parse(localStorage.getItem("klax_keyboard")) || {}; } catch(e){}
   const know = height => {
     if((heights[body.clientWidth] || 0) === height) return;
@@ -1681,11 +1713,12 @@ function initKeyboard(app){
     let keys = covered();
     if(keys > 1){ know(keys); expect(false); }
     else if(coming) keys = heights[body.clientWidth];
-    const shift = Math.max(0, view.pageTop);
+    const shift = Math.max(0, view.pageTop), turned = body.clientWidth !== width;
     const next = keys > 1 ? `${shift}px max(0px, ${keys - shift}px - env(safe-area-inset-bottom, 0px))` : "";
+    width = body.clientWidth;
     if(next === margins) return;
     margins = next;
-    chat.lift(app, margins, start, lead);
+    chat.lift(app, margins, start, lead, turned);
   };
   const expect = on => {
     clearTimeout(coming);
@@ -1716,7 +1749,11 @@ function start(user){
   const preference = viewPreference(user, isReadOnly());
   initDialogs(syncCover);
   initShortScroll();
-  window.addEventListener("resize", syncCover);
+  window.addEventListener("resize", () => {
+    // The panel slides for its buttons only. When a phone is turned, it is in place at once, or not there at all.
+    for(const a of modules.sessions.parentElement.getAnimations()) a.finish();
+    syncCover();
+  });
   let current = classic;
   initSystem(modules.system, { notice: showNotice, current: () => current, onView });
   strip.loadPins = () => preference.pins(current);
@@ -1735,6 +1772,9 @@ function start(user){
     strip.closed = preference.closed(preset);
     strip.setFolders(preset.sections ? modules : null);
     if(preset.sections){
+      const panel = modules.sessions.parentElement, width = preference.width();
+      if(width) panel.style.setProperty("--panel-width", width + "px");
+      dragEdge(modules.edge, finished => chat.preserveReadingPosition(() => {}, () => ({finished})), preference.saveWidth);
       modules.filters.appendChild(modules.theme);
       modules.toggle.onclick = () => {
         const focused = document.activeElement === modules.toggle;
@@ -1742,7 +1782,7 @@ function start(user){
           if(modules.dismiss.getClientRects().length) app.classList.toggle("panel-open");
           else preference.saveHidden(preset, app.classList.toggle("panel-hidden"));
           syncCover();
-        }, modules.sessions.parentElement);
+        }, () => panel.getAnimations().find(a => a.transitionProperty === "margin-left"));
         if(focused && modules.toggle.closest("[inert]")) modules.system.focus({preventScroll:true});
       };
       modules.dismiss.onclick = closeDrawer;

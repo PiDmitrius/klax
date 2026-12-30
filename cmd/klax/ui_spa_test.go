@@ -139,12 +139,6 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if strings.Contains(string(css), "--composer-h") || strings.Contains(string(app), "setComposerH") || strings.Contains(string(app), "syncComposerH") {
 		t.Fatal("composer height reservation must be normal-flow layout, not a JS mirror")
 	}
-	if !strings.Contains(string(app), `box: "border-box"`) {
-		t.Fatal("composer scroll observer must see padding changes")
-	}
-	if !strings.Contains(string(app), "rebaselineComposerResize()") || !strings.Contains(string(app), "if(this.stick) this.stickToBottom();") {
-		t.Fatal("composer resize must obey canonical scroll intent and ignore programmatic draft swaps")
-	}
 	if strings.Contains(string(app), "settledDistance(log) - d < 80") {
 		t.Fatal("composer observer must not independently infer and enable bottom sticking")
 	}

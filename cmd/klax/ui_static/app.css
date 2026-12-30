@@ -71,8 +71,9 @@
     button.cross:hover { background: var(--tool-bg); color: var(--fg); }
     button.cross:is(.sgroupx, .rm):hover { color: var(--error-fg); }
   }
-  #app { display: none; flex: 1; min-height: 0; }
-  .layout-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1; }
+  #app { display: none; flex: 1; min-height: 0;
+         --left: max(0px, env(safe-area-inset-left, 0px) + 100% - 100vw); /* for paddings: what a docked panel leaves of the notch */ }
+  .layout-column { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1; }
   #app.active { display: flex; }
   /* The top and bottom edges of the chat cast a light shadow on it. The sidebar has none. */
   .layout-column:not(.layout-panel) > .layout-row,
@@ -262,12 +263,13 @@
   .qnote { margin-left: 10px; font-size: 12px; color: var(--muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tab .tname { flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; max-width: 22ch; }
   /* The folder panel shares the tab indicators and keeps the conversation in its own column. */
-  .layout-split { display: flex; flex: 1; min-width: 0; --sidebar: min(320px, 85vw); --bar-height: 52px; --bar-edge: 0px; --bar-gap: 8px;
+  .layout-split { display: flex; flex: 1; min-width: 0; --bar-height: 52px; --bar-edge: 0px; --bar-gap: 8px;
                   --panel-motion: 450ms cubic-bezier(.22, .61, .36, 1); }
   .layout-split .layout-row { padding-left: calc(14px + env(safe-area-inset-left)); }
-  .layout-panel { flex: 0 0 var(--sidebar); background: var(--panel); border-right: 1px solid var(--border); }
+  .layout-panel { --sidebar: min(320px, 85vw); --quiet: color-mix(in srgb, var(--muted) 55%, var(--panel));
+                  flex: 0 0 var(--sidebar); background: var(--panel); border-right: 1px solid var(--border); }
   /* The search is level with the name of the session that floats over the chat. */
-  .layout-split .layout-panel .layout-row { border: 0; padding-right: calc(10px + env(safe-area-inset-right));
+  .layout-split .layout-panel .layout-row { border: 0; padding-right: 10px;
                                            padding-block: calc(env(safe-area-inset-top) + var(--bar-edge) + var(--bar-gap)) 4px; }
   /* A line cuts off what has gone under the header. It is as far from the search as the one below from its buttons. */
   .layout-panel .layout-row::after { content: ""; position: absolute; inset: 100% 0 auto; height: 6px; background: var(--panel);
@@ -287,9 +289,10 @@
   .layout-panel #tabswrap { min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; scroll-padding-top: 8px;
                             overscroll-behavior: contain; touch-action: pan-y pinch-zoom; scrollbar-gutter: stable; margin-right: -1px; }
   .layout-panel #tabswrap::before, .layout-panel #tabswrap::after { display: none; }
-  .layout-panel #tabs { --rest: max(0px, 100% - var(--sidebar) + 11px); /* what the scrollbar leaves of the margin */
-                        position: relative; display: flow-root; min-height: 80px; padding: 8px var(--rest) 12px 10px; }
-  .layout-panel #tabs::after { content: "Нет сессий"; position: absolute; inset: 28px var(--rest) auto 10px; text-align: center; color: var(--muted);
+  .layout-panel #tabs { position: relative; display: flow-root; min-height: 80px;
+                        padding: 8px max(0px, 100% - var(--sidebar) + 11px) 12px calc(10px + env(safe-area-inset-left)); } /* at the right what the scrollbar leaves of the margin */
+  .layout-panel #tabs > * { --sidebar: initial; --panel-width: initial; } /* or every step of a drag would restyle the whole list */
+  .layout-panel #tabs::after { content: "Нет сессий"; position: absolute; inset: 28px 0 auto; padding-inline: inherit; text-align: center; color: var(--muted);
                                transition: opacity .25s, visibility .25s; }
   .layout-panel #tabs:not(.vacant)::after { opacity: 0; visibility: hidden; }
   /* A track on its way to 0fr leaves room below. The heading stays in place and the rows show there. */
@@ -318,8 +321,7 @@
   .layout-panel :is(section.lifted, .lifted > .frame) { box-shadow: 0 3px 14px rgba(0,0,0,.25); }
   .layout-panel .tab.lifted:not(.active) > .frame { background: var(--tool-bg); }
   /* It fades by colour. With `opacity` the rows below would flicker (see --fade). */
-  .pin { --quiet: color-mix(in srgb, var(--muted) 55%, var(--panel));
-         position: relative; display: flex; align-items: center; justify-content: center; flex: none; width: 18px; padding: 0; outline-offset: -2px;
+  .pin { position: relative; display: flex; align-items: center; justify-content: center; flex: none; width: 18px; padding: 0; outline-offset: -2px;
          border: 0; background: none; color: var(--quiet); transition: color .25s, visibility .25s; }
   /* The margin puts the needle on whole pixels, a little further from the border than from the frame. */
   .pin svg { margin-right: 1px; fill: currentColor; fill-opacity: 0; transition: fill-opacity .25s; }
@@ -368,7 +370,7 @@
                 background: color-mix(in srgb, var(--accent) 28%, transparent); transition: left .25s, width .25s; }
   .layout-panel .badge.read { background: none; box-shadow: none; font-weight: 400; color: var(--muted); }
   [data-module="filters"] {
-    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; padding-inline: 12px;
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; padding-inline: calc(12px + env(safe-area-inset-left)) 12px;
     grid-template-rows: max(var(--compact-block-h), var(--input-line) + 2 * (var(--input-pad) + 1px));
     background: var(--panel); box-shadow: 0 50px var(--panel); /* over the list on its way with the keyboard */
   }
@@ -384,15 +386,26 @@
                           border: 0; background: none; padding: 6px; text-align: left; }
   [data-module="title"] > * { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
   [data-module="title"] span { font-size: 12px; color: var(--muted); }
-  .drawer-dismiss { display: none; }
+  .drawer-dismiss, [data-module="edge"] { display: none; }
   @media (width > 760px) {
-    .layout-panel { transition: margin-left var(--panel-motion), visibility var(--panel-motion); }
+    /* The notch of a phone on its side adds to the panel. The chat keeps at least what a panel of the usual width leaves
+       it in the narrowest of these windows. */
+    .layout-panel { --sidebar: clamp(272px + env(safe-area-inset-left), var(--panel-width, 320px + env(safe-area-inset-left)), 100vw - 440px);
+                    transition: margin-left var(--panel-motion), visibility var(--panel-motion), border-color .25s; }
     .panel-hidden .layout-panel { margin-left: calc(-1 * var(--sidebar)); visibility: hidden; pointer-events: none; }
+    /* The border can be dragged. Its strip leaves the scrollbar of the list alone, and once held it covers the window, so
+       that the cursor stays. A finger that goes up or down is not after it. */
+    [data-module="edge"] { display: block; position: absolute; z-index: 61; inset: 0 -8px 0 auto; width: 10px;
+                           cursor: col-resize; touch-action: pan-y; }
+    [data-module="edge"].held { position: fixed; inset: 0; width: auto; }
+    .layout-panel:has(> .held) { border-color: var(--quiet); }
   }
+  @media (pointer: coarse) { [data-module="edge"]:not(.held) { right: -13px; width: 20px; } }
   @media (hover: hover) {
     .folder-head button:first-child:hover, .layout-panel .tab:not(.active):hover > .frame { background: var(--tool-bg); color: var(--fg); }
     .tab:not(.pinned):hover .pin { color: var(--quiet); visibility: visible; }
     .folder-head > .pin:hover, .tab:hover .pin:hover { color: var(--muted); }
+    .layout-panel:has(> [data-module="edge"]:hover) { border-color: var(--quiet); }
   }
   @media (any-pointer: coarse) {
     .layout-panel .tab { min-height: 44px; }
@@ -426,7 +439,7 @@
     align-items: flex-start; border: 0;
     box-shadow: inset 0 -1px var(--border);
     height: calc(env(safe-area-inset-top) + var(--bar-edge));
-    padding: env(safe-area-inset-top) calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left));
+    padding: env(safe-area-inset-top) calc(10px + env(safe-area-inset-right)) 0 calc(10px + var(--left));
     margin-bottom: var(--bar-space);
   }
   /* The edge has little or no height to cast a shadow. The box behind it is a full bar. */
@@ -445,12 +458,13 @@
   @media (width > 760px) {
     [data-module="title"] { flex-wrap: wrap; }
     /* On wide screens the controls move into the gutters, as soon as a usual session name fits there. */
-    .layout-split > .layout-column:not(.layout-panel) { container: conversation / inline-size; }
     .layout-split > .layout-column:not(.layout-panel) > * {
       --bar-overlap: clamp(0px, 100cqw - var(--log-width) - 340px, var(--bar-height));
       --bar-space: calc(var(--bar-height) - var(--bar-overlap));
     }
   }
+  /* Safari restyles the whole chat at every step of its width when it is a container. A window without such gutters needs none. */
+  @media (width > 1160px) { .layout-split > .layout-column:not(.layout-panel) { container: conversation / inline-size; } }
   /* Scroll to the top edge but keep jump targets and read tracking clear of the controls. */
   .layout-split #logwrap { --under-bar: calc(var(--bar-edge) + var(--bar-space)); }
   .layout-split #log { margin-top: calc(-1 * var(--under-bar)); scroll-padding-top: var(--under-bar); }
@@ -481,7 +495,7 @@
   #log { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; overflow-anchor: none; scrollbar-gutter: stable both-edges;
          display: flex; flex-direction: column; align-items: center; background: var(--chat); }
   #logcol { position: relative; z-index: 0; width: 100%; max-width: var(--log-width);
-            padding: calc(16px + var(--under-bar, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 16px calc(16px + env(safe-area-inset-left, 0px));
+            padding: calc(16px + var(--under-bar, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 16px calc(16px + var(--left));
             display: flex; flex-direction: column; gap: 10px; }
   /* One container per user turn: a flex column so .msg.user right-aligns and the answer
      bubbles + the state indicator stack under their own message (per-turn DOM, §B2). */
@@ -602,7 +616,7 @@
   button#tounread { bottom: 56px; color: var(--accent); } /* above the one that leads to the end */
   /* Where the chat is short, as over a keyboard in landscape, the field gives way first, then the files. Both scroll. */
   #composer { flex: 0 1 auto; min-height: 0; display: flex; justify-content: center; background: var(--panel);
-              padding-inline: calc(16px + env(safe-area-inset-left, 0px)) calc(16px + env(safe-area-inset-right, 0px)); }
+              padding-inline: calc(16px + var(--left)) calc(16px + env(safe-area-inset-right, 0px)); }
   #cbar { position: relative; isolation: isolate; width: 100%; max-width: 788px; display: grid; grid-template-columns: 1fr;
           grid-template-rows: minmax(0, auto) minmax(var(--compact-block-h), 1fr); align-content: end; }
   #cbar label { position: absolute; clip-path: inset(50%); }

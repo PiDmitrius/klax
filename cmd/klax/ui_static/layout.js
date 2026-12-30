@@ -11,7 +11,7 @@ export const classic = {
 const panelLayout = (...actions) => ({ row: [
   { panel: "list", column: [
     { row: ["system", "groups", "search", ...actions] },
-    "sessions", "filters"
+    "sessions", "filters", "edge"
   ] },
   { column: [
     { row: [{ row: ["toggle", "title"] }] },
@@ -52,6 +52,9 @@ export function viewPreference(user, readOnly){
     // The docked sidebar is put away.
     hidden: preset => read(own(preset, "hidden")) === "true",
     saveHidden(preset, hidden){ write(own(preset, "hidden"), String(hidden)); },
+    // The width the docked sidebar has been dragged to, one for all presets.
+    width: () => parseInt(read(key + ":width"), 10) || 0,
+    saveWidth(px){ write(key + ":width", String(px)); },
     invalid: name !== null && !selected,
     save(preset){
       if(query.has("ui")){
@@ -61,6 +64,40 @@ export function viewPreference(user, readOnly){
       }
       localStorage.setItem(key, preset.name);
     }
+  };
+}
+
+// The border of the docked sidebar follows the pointer, within the limits of --sidebar. `begin` gets the promise of its
+// release, `save` the width it is left at.
+export function dragEdge(edge, begin, save){
+  edge.onmousedown = e => e.preventDefault(); // the message field keeps the focus
+  edge.onpointerdown = e => {
+    if(e.button || !e.isPrimary || edge.onpointermove) return;
+    const panel = edge.parentElement, {style} = panel, start = panel.offsetWidth - e.clientX;
+    const was = style.getPropertyValue("--panel-width"), set = width => style.setProperty("--panel-width", width);
+    const own = handle => event => { if(event.pointerId === e.pointerId) handle(event); }; // held, the edge gets the other fingers as well
+    let release, kept = true;
+    edge.setPointerCapture(e.pointerId);
+    edge.onpointermove = own(({buttons, clientX}) => {
+      if(!buttons) return edge.releasePointerCapture(e.pointerId); // released over a browser menu
+      if(!release){
+        if(clientX === e.clientX) return;
+        begin(new Promise(done => { release = done; }));
+        edge.classList.add("held");
+      }
+      set(Math.round(start + clientX) + "px");
+    });
+    edge.onpointercancel = own(() => { kept = false; set(was); }); // the finger scrolls
+    edge.onlostpointercapture = own(() => {
+      edge.onpointermove = edge.onpointercancel = edge.onlostpointercapture = null;
+      if(!release) return;
+      edge.classList.remove("held");
+      release();
+      if(!kept) return;
+      const {offsetWidth} = panel; // the pointer may have gone beyond the limits
+      set(offsetWidth + "px");
+      save(offsetWidth);
+    });
   };
 }
 
