@@ -53,7 +53,7 @@ info "installed: $(tilde "${INSTALL_DIR}/klax")"
 
 # --- Ensure ~/.local/bin is in PATH ---
 
-if ! echo "$PATH" | tr ':' '\n' | grep -qx "$INSTALL_DIR"; then
+if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
     warn "$(tilde "$INSTALL_DIR") is not in your PATH"
 
     SHELL_NAME=$(basename "$SHELL")
