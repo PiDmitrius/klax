@@ -1,6 +1,6 @@
 // Package sessfiles owns a session's working directory under the klax data dir
 // (<data>/sessions/<keydir>/<klax_id>/): durable inbound/outbound files named by
-// turn, and — wired later — the durable queue log.
+// turn, and the durable queue log.
 //
 // Files are named "<turn_seq>-<NN>-name.ext": the turn id (allocated by the
 // durable-queue layer, passed in here) and a 1-based per-turn file index, so
@@ -13,7 +13,6 @@
 package sessfiles
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -25,7 +24,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
@@ -83,33 +84,21 @@ func (s *Store) WriteFile(turnSeq int64, idx int, name string, r io.Reader) (str
 // every time content is already stored, which for the multi-gigabyte outputs this handles is far
 // worse than reading it twice once.
 //
+// The caller opens src, so it stays the file it was then, whatever takes its path meanwhile.
 // Returns the blob and the stat to record for it, nil when the identity index already answered.
 // Adopt never writes links.json; the caller commits the whole link in one write.
-func (s *Store) Adopt(name, srcPath string) (string, os.FileInfo, error) {
-	s.mu.Lock()
-	removed := s.removed
-	s.mu.Unlock()
-	if removed {
+func (s *Store) Adopt(src *os.File) (string, os.FileInfo, error) {
+	if s.isRemoved() {
 		return "", nil, ErrRemoved
 	}
-	dir := s.filesDir()
-
-	if fi, err := os.Stat(srcPath); err == nil {
-		if blob, ok := s.SeenBlob(srcPath, fi); ok {
-			return blob, nil, nil
-		}
-	}
-
-	src, err := os.Open(srcPath)
+	dir, name := s.filesDir(), filepath.Base(src.Name())
+	fi, err := src.Stat() // before the read, so the recorded identity describes the bytes read
 	if err != nil {
 		return "", nil, err
 	}
-	defer src.Close()
-	fi, statErr := src.Stat() // before the read, so the recorded identity describes the bytes read
-	if statErr != nil {
-		fi = nil
+	if blob, ok := s.SeenBlob(src.Name(), fi); ok {
+		return blob, nil, nil
 	}
-
 	if stored, ok, err := s.adoptProbe(name, src); err != nil {
 		return "", nil, err
 	} else if ok {
@@ -118,7 +107,10 @@ func (s *Store) Adopt(name, srcPath string) (string, os.FileInfo, error) {
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return "", nil, err
 	}
-	if err := mkdirAllSync(dir); err != nil {
+	if s.isRemoved() { // the probe may have taken long, and a removed directory must not come back
+		return "", nil, ErrRemoved
+	}
+	if err := durable.MkdirAll(dir); err != nil {
 		return "", nil, err
 	}
 	tmp, err := os.CreateTemp(dir, ".adopt-*")
@@ -167,7 +159,7 @@ func (s *Store) publish(dir, tmpName, stored string) error {
 		}
 		return err
 	}
-	return fsyncDir(dir)
+	return durable.SyncDir(dir)
 }
 
 // sourceProbes counts probe passes over an agent-produced source, so a test can assert that an
@@ -175,9 +167,7 @@ func (s *Store) publish(dir, tmpName, stored string) error {
 var sourceProbes atomic.Int64
 
 // adoptProbe reports whether this content is already published, by hashing it read-only. Equal blob
-// names mean equal content, since a blob's name comes from the bytes stored in it. It hashes the
-// caller's OPEN descriptor — reopening the path would let the probe and the copy see two different
-// files, and the blob returned here is the one the caller then renders.
+// names mean equal content, since a blob's name comes from the bytes stored in it.
 func (s *Store) adoptProbe(name string, src io.Reader) (string, bool, error) {
 	sourceProbes.Add(1)
 	h := sha256.New()
@@ -197,7 +187,7 @@ func (s *Store) adoptProbe(name string, src io.Reader) (string, bool, error) {
 // Enqueue's lock; Adopt holds s.mu itself.
 func (s *Store) putDurable(stored string, r io.Reader) (string, error) {
 	dir := s.filesDir()
-	if err := mkdirAllSync(dir); err != nil {
+	if err := durable.MkdirAll(dir); err != nil {
 		return "", err
 	}
 	final := filepath.Join(dir, stored)
@@ -229,27 +219,7 @@ func (s *Store) putDurable(stored string, r io.Reader) (string, error) {
 		}
 		return "", err
 	}
-	return stored, fsyncDir(dir)
-}
-
-// Blob is one in-memory file for WriteTurn.
-type Blob struct {
-	Name string
-	Data []byte
-}
-
-// WriteTurn writes all of a turn's files (1-based index) and returns the stored
-// names in order. Convenience over WriteFile for in-memory blobs.
-func (s *Store) WriteTurn(turnSeq int64, blobs []Blob) ([]string, error) {
-	out := make([]string, 0, len(blobs))
-	for i, b := range blobs {
-		stored, err := s.WriteFile(turnSeq, i+1, b.Name, bytes.NewReader(b.Data))
-		if err != nil {
-			return out, err
-		}
-		out = append(out, stored)
-	}
-	return out, nil
+	return stored, durable.SyncDir(dir)
 }
 
 var storedPrefix = regexp.MustCompile(`^(?:\d+-\d+-|out-[0-9a-f]{32}-)`)
@@ -303,13 +273,23 @@ func (s *Store) Remove() error {
 	return os.RemoveAll(s.dir)
 }
 
-func fsyncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+func (s *Store) isRemoved() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removed
+}
+
+// RemoveTemps deletes what a killed process was still writing: every temp file has a dotted name.
+// It must run before the store is used.
+func (s *Store) RemoveTemps() {
+	for _, dir := range []string{s.dir, s.filesDir()} {
+		entries, _ := os.ReadDir(dir) // a session without files has no directory
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
 	}
-	defer d.Close()
-	return d.Sync()
 }
 
 // dedup returns a name not yet in used, inserting "-N" before the extension on a
@@ -329,36 +309,6 @@ func dedup(name string, used map[string]bool) string {
 	}
 }
 
-// mkdirAllSync creates dir like os.MkdirAll and fsyncs the parent of every level it
-// newly creates, so the new directory entries survive a crash (a per-file fsync is
-// not enough if the directory entry itself was never flushed).
-func mkdirAllSync(dir string) error {
-	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
-		return nil
-	}
-	var missing []string
-	for d := dir; ; {
-		if _, err := os.Stat(d); err == nil {
-			break
-		}
-		missing = append(missing, d)
-		if parent := filepath.Dir(d); parent != d {
-			d = parent
-		} else {
-			break
-		}
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	for _, d := range missing {
-		if err := fsyncDir(filepath.Dir(d)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -376,10 +326,12 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
-// Sanitize reduces a user/agent-supplied filename to a safe base name. Mirrors
-// cmd/klax.sanitizeAttachmentFilename, plus strips control characters (the name
-// becomes a run-view directory entry and appears in prompt text). The two will be
-// unified onto this when the intake path is wired.
+// maxNameBytes is what a file system's limit leaves after the longest prefix of a stored name.
+const maxNameBytes = 255 - len("out-") - 32 - len("-")
+
+// Sanitize reduces a user/agent-supplied filename to a safe base name without control
+// characters: the name becomes a run-view directory entry and appears in prompt text. A name too
+// long to be stored loses the end before its extension.
 func Sanitize(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = filepath.Base(name)
@@ -392,6 +344,17 @@ func Sanitize(name string) string {
 	}, name)
 	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
 		return "attachment"
+	}
+	if len(name) > maxNameBytes {
+		ext := filepath.Ext(name)
+		if len(ext) > maxNameBytes/2 {
+			ext = "" // a dot in the text
+		}
+		end := maxNameBytes - len(ext)
+		for !utf8.RuneStart(name[end]) {
+			end--
+		}
+		name = name[:end] + ext
 	}
 	return name
 }

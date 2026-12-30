@@ -3,11 +3,28 @@
 export const MOTION_MS = 250;
 const timing = {duration: MOTION_MS, easing: "ease-in-out"};
 
-// Where an element is seen within its list.
-const place = el => {
-  const own = el.getBoundingClientRect(), list = el.parentNode.getBoundingClientRect();
-  return {x: own.left - list.left, y: own.top - list.top, width: own.width};
-};
+// sight tells of an element in a list, or of its way to another place, whether any of it is on the screen.
+// In a changing list its place is the one `seen` before. What is out of sight changes at once.
+export function sight(list, seen = []){
+  const {left, top, right, bottom} = list.getBoundingClientRect(), places = new Map(seen.map(({el, box}) => [el, box]));
+  const x = [Math.max(left, 0), Math.min(right, innerWidth)], y = [Math.max(top, 0), Math.min(bottom, innerHeight)];
+  return (el, to) => {
+    const from = places.get(el) || el.getBoundingClientRect(), {left, top, right, bottom} = to || from;
+    return Math.max(from.right, right) > x[0] && Math.min(from.left, left) < x[1]
+      && Math.max(from.bottom, bottom) > y[0] && Math.min(from.top, top) < y[1];
+  };
+}
+
+// Where an element is on the screen and within its list. A list is measured once.
+function placing(){
+  const lists = new Map();
+  return el => {
+    const box = el.getBoundingClientRect(), list = el.parentNode;
+    if(!lists.has(list)) lists.set(list, list.getBoundingClientRect());
+    const {left, top} = lists.get(list);
+    return {box, x: box.left - left, y: box.top - top, width: box.width};
+  };
+}
 const running = (el, id) => el.getAnimations().filter(a => a.id === id);
 // At its very start an animation would turn back from the other end.
 const reverse = a => { a.currentTime ||= 1; a.reverse(); };
@@ -15,15 +32,16 @@ const reverse = a => { a.currentTime ||= 1; a.reverse(); };
 // places remembers where elements are and stops their slides. Once the lists have changed, slide moves
 // the elements from there to where they have got. One caught on its way keeps its place in the pile.
 export function places(els){
-  const ways = els.map(el => running(el, "slide"));
-  const seen = els.map((el, i) => ({el, ...place(el),
-    zIndex: ways[i].length ? Number(getComputedStyle(el).zIndex) || i + 1 : "auto"}));
-  for(const a of ways.flat()) a.cancel();
+  const own = new Set(els), place = placing();
+  const ways = document.getAnimations().filter(a => a.id === "slide" && own.has(a.effect.target));
+  const caught = new Set(ways.map(a => a.effect.target));
+  const seen = els.map((el, i) => ({el, ...place(el), zIndex: caught.has(el) ? Number(getComputedStyle(el).zIndex) || i + 1 : "auto"}));
+  for(const a of ways) a.cancel();
   return seen;
 }
-export function slide(seen){
-  const play = {duration: MOTION_MS, easing: "ease-out", id: "slide"};
-  const moves = seen.filter(was => was.el.isConnected).map(was => [was, place(was.el)]);
+export function slide(seen, inSight = () => true){
+  const play = {duration: MOTION_MS, easing: "ease-out", id: "slide"}, place = placing();
+  const moves = seen.filter(was => was.el.isConnected).map(was => [was, place(was.el)]).filter(([was, now]) => inSight(was.el, now.box));
   for(const [{el, x, y, width, zIndex}, now] of moves){
     if(Math.hypot(x - now.x, y - now.y) > .1)
       el.animate([{transform: `translate(${x - now.x}px, ${y - now.y}px)`, zIndex}, {transform: "none", zIndex}], play);
@@ -59,6 +77,8 @@ export function move(el, list, at){
 // one in a column has other margins and may stop being the last on the way.
 export function flow(els, leave, gone){
   const now = els.map(el => {
+    // One that comes may have been the last for a moment, while the others were not there yet. CSS plays its margins from that.
+    if(!leave && !el.inert) for(const a of el.getAnimations({subtree: true})) if(/^(margin|padding)/.test(a.transitionProperty)) a.cancel();
     const {paddingBlock, marginBlock} = getComputedStyle(el);
     return [el, {height: el.getBoundingClientRect().height + "px", paddingBlock, marginBlock, overflow: "hidden"},
       el.offsetHeight - el.clientHeight, ...running(el, "flow")];

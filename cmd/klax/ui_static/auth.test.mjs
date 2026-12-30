@@ -112,7 +112,7 @@ test("a delayed unauthorized response cannot invalidate a replacement credential
 });
 
 test("read access rejects draft creation and tab dragging before touching the UI",()=>{
-  const source=readFileSync(new URL("tabs.js",import.meta.url),"utf8").replace(/^import .*;\n/gm,"").replace(/export /g,"");
+  const source=["settings.js","tabs.js"].map(name=>readFileSync(new URL(name,import.meta.url),"utf8").replace(/^import .*;\n/gm,"").replace(/export /g,"")).join("\n");
   const ctx={isReadOnly:()=>true,document:{title:"test",getElementById(){throw Error("unexpected UI mutation");},querySelector(){throw Error("unexpected UI mutation");}}};
   runInNewContext(source+"\nthis.open=openDraft; this.drag=TabStrip.prototype.startDrag;",ctx);
   ctx.open();ctx.drag({},{});

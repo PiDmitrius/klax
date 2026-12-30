@@ -3,6 +3,8 @@ package sessfiles
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -10,6 +12,16 @@ import (
 func adoptTestStore(t *testing.T) *Store {
 	t.Helper()
 	return &Store{dir: t.TempDir()}
+}
+
+func adopt(t *testing.T, s *Store, path string) (string, os.FileInfo, error) {
+	t.Helper()
+	src, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	return s.Adopt(src)
 }
 
 // The same bytes always land on the same blob name.
@@ -20,11 +32,11 @@ func TestAdoptIsContentAddressedAndIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first, _, err := s.Adopt("out.bin", src)
+	first, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, _, err := s.Adopt("out.bin", src)
+	second, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +55,7 @@ func TestAdoptFollowsContentNotMetadata(t *testing.T) {
 	if err := os.WriteFile(src, []byte("before"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	first, _, err := s.Adopt("out.bin", src)
+	first, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +69,7 @@ func TestAdoptFollowsContentNotMetadata(t *testing.T) {
 	if err := os.Chtimes(src, fi.ModTime(), fi.ModTime()); err != nil { // and the same mtime
 		t.Fatal(err)
 	}
-	second, _, err := s.Adopt("out.bin", src)
+	second, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +86,7 @@ func TestAdoptFollowsContentNotMetadata(t *testing.T) {
 // adoptAndCommit is the production sequence: adopt, then commit the link in one write.
 func adoptAndCommit(t *testing.T, s *Store, name, src string) string {
 	t.Helper()
-	blob, fi, err := s.Adopt(name, src)
+	blob, fi, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +112,7 @@ func TestAdoptRepeatStoresOneBlobAndWritesNothingTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first, _, err := s.Adopt("report.csv", src)
+	first, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +124,7 @@ func TestAdoptRepeatStoresOneBlobAndWritesNothingTwice(t *testing.T) {
 	}
 	defer os.Chmod(s.filesDir(), 0o700)
 
-	second, _, err := s.Adopt("report.csv", src)
+	second, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatalf("the repeat tried to write: %v", err)
 	}
@@ -138,7 +150,7 @@ func TestAdoptSkipsRereadingAnUnchangedFile(t *testing.T) {
 	first := adoptAndCommit(t, s, "report.csv", src)
 
 	before := sourceProbes.Load()
-	second, _, err := s.Adopt("report.csv", src)
+	second, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +206,7 @@ func TestAdoptIdentityIndexNoticesRealChanges(t *testing.T) {
 			first := adoptAndCommit(t, s, "out.bin", src)
 
 			mutate(t, src)
-			second, _, err := s.Adopt("out.bin", src)
+			second, _, err := adopt(t, s, src)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -216,7 +228,7 @@ func TestAdoptDoesNotTrustAFreshlyWrittenFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob, _, err := s.Adopt("fresh.bin", src)
+	blob, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,13 +246,13 @@ func TestAdoptAfterRemoveStillFails(t *testing.T) {
 	if err := os.WriteFile(src, []byte("payload"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Adopt("out.bin", src); err != nil {
+	if _, _, err := adopt(t, s, src); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Remove(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Adopt("out.bin", src); err != ErrRemoved {
+	if _, _, err := adopt(t, s, src); err != ErrRemoved {
 		t.Fatalf("adopt on a removed store: err=%v, want ErrRemoved", err)
 	}
 }
@@ -254,7 +266,7 @@ func TestSourceMappingIsDurable(t *testing.T) {
 	}
 
 	s := &Store{dir: dir}
-	stored, _, err := s.Adopt("report.csv", src)
+	stored, _, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +323,7 @@ func TestCommitWritesLinksJSONOnce(t *testing.T) {
 	if err := os.Chtimes(src, old, old); err != nil {
 		t.Fatal(err)
 	}
-	blob, fi, err := s.Adopt("report.csv", src)
+	blob, fi, err := adopt(t, s, src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,5 +399,36 @@ func TestCommitWritesLinksJSONOnce(t *testing.T) {
 	}
 	if inode() == first {
 		t.Fatal("a changed record did not publish a new file")
+	}
+}
+
+func TestRemoveTempsKeepsStoredFiles(t *testing.T) {
+	s := &Store{dir: t.TempDir()}
+	s.RemoveTemps() // no files directory yet
+	stored, err := s.WriteFile(1, 1, ".hidden", strings.NewReader("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(LinkRecord{Blob: stored, Name: ".hidden"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(s.dir, ".links.json-1"), s.Path(".adopt-1"), s.Path(".tmp-1")} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.RemoveTemps()
+	for dir, want := range map[string][]string{s.dir: {"files", "links.json"}, s.filesDir(): {stored}} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s holds %q, want %q", dir, got, want)
+		}
 	}
 }

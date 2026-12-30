@@ -91,6 +91,11 @@ export async function api(path, opts = {}, stream = false){
   }
 }
 
+// post sends `body` as JSON.
+export function post(path, body, opts, stream){
+  return api(path, { ...opts, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, stream);
+}
+
 async function readRenewing(stream, renew){
   const reader = stream.getReader(), parts = [];
   for(;;){

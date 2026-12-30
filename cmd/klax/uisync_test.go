@@ -21,6 +21,7 @@ import (
 	"github.com/PiDmitrius/klax/internal/history"
 	"github.com/PiDmitrius/klax/internal/ids"
 	"github.com/PiDmitrius/klax/internal/promptcanon"
+	"github.com/PiDmitrius/klax/internal/sessfiles"
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
@@ -76,8 +77,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 	}
 	store.Chats, store.Scope = d.store.Chats, d.store.Scope
 	d.store = store
-	const cwd = "/tmp/proj"
-	dir := filepath.Join(home, ".claude", "projects", strings.NewReplacer("/", "-", ".", "-", "_", "-").Replace(cwd))
+	dir := filepath.Join(home, ".claude", "projects", "-tmp-proj")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +309,7 @@ func TestSyncReplayEqualsReload(t *testing.T) {
 		step(fmt.Sprint("block ", i))
 	}
 	sr := f.d.getRunner("user:alice", f.klaxID)
-	seq, _, _, _, err := sr.store.Enqueue("ui:alice", "", "nq", "queued", nil)
+	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: "nq", Text: "queued"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +544,7 @@ func TestSyncActivityMatchesReload(t *testing.T) {
 			f.write("s1", fmt.Sprintf(`{"type":%q,"message":{"content":%s},"timestamp":%q}`, role, content, time.Unix(0, at).Format(time.RFC3339Nano)))
 		}
 
-		seq, _, _, _, err := st.Enqueue("ui:alice", "", "", "queued", nil)
+		seq, _, _, _, err := st.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Text: "queued"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -554,7 +554,7 @@ func TestSyncActivityMatchesReload(t *testing.T) {
 			t.Fatal(err)
 		}
 		record("user", `"queued"`, later())
-		if !f.d.reconcileBindings("user:alice", f.klaxID, "claude", "s1", "/tmp/proj") {
+		if !f.d.reconcileBindings("user:alice", f.klaxID, "claude", "s1") {
 			t.Fatal("the turn is not bound to its record")
 		}
 		check("started", accepted)
@@ -583,7 +583,7 @@ func TestSyncActivityMatchesReload(t *testing.T) {
 func TestSyncRenameSendsOnlyTheName(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
-	f.d.renameSession("user:alice", f.klaxID, "renamed")
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")}, false)
 	c := f.changes(at)
 	if want := `{"name":"renamed"}`; len(c.Events) != 1 || c.Events[0].KlaxID != f.klaxID || string(c.Events[0].Tab) != want {
 		t.Fatalf("rename events = %+v, want %s", c.Events, want)
@@ -600,8 +600,8 @@ func TestSyncTabsReplayEqualsState(t *testing.T) {
 		tabs[s.KlaxID], _ = json.Marshal(s)
 		order = append(order, s.KlaxID)
 	}
-	added := f.d.store.New("user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
-	f.d.renameSession("user:alice", f.klaxID, "renamed")
+	added := addSession(f.d.store, "user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")}, false)
 	f.d.store.UpdateSession("user:alice", f.klaxID, func(s *session.Session) { s.Groups = []string{"g"} })
 	f.d.uiPoke("alice")
 	c := f.changes(at)
@@ -647,7 +647,7 @@ func TestSyncSessionLifecycleEvents(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
 	f.write("s2", "u:old", "a", "u:older", "b")
-	added := f.d.store.New("user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
+	added := addSession(f.d.store, "user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
 	f.attach(added.KlaxID, "s2")
 	c := f.changes(at)
 	for _, ev := range c.Events {
@@ -745,7 +745,7 @@ func TestSyncWindowStartsAtTranscriptPosition(t *testing.T) {
 	f.write("s1", "u:first", "one")
 	sr := f.d.getRunner("user:alice", f.klaxID)
 	for i := range 4 {
-		if _, _, _, _, err := sr.store.Enqueue("ui:alice", "", fmt.Sprint("n", i), fmt.Sprint("queued ", i), nil); err != nil {
+		if _, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Nonce: fmt.Sprint("n", i), Text: fmt.Sprint("queued ", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -761,7 +761,7 @@ func TestSyncWindowStartsAtTranscriptPosition(t *testing.T) {
 func TestSyncReadOnlyStripPublishedOnDemand(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
-	f.d.renameSession("user:alice", f.klaxID, "renamed")
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")}, false)
 	f.changes(at)
 	u := f.d.uiHub.userSync("alice")
 	if u.tabs[roleRO] != nil {
@@ -803,21 +803,21 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 		}
 		f.d.store.UpdateSession("user:test", klaxID, func(s *session.Session) { s.BackendID = id })
 	}
-	big := f.d.store.New("user:test", "big", f.dir, session.ScopeDefaults{Backend: "codex"}).KlaxID
+	big := addSession(f.d.store, "user:test", "big", f.dir, session.ScopeDefaults{RunSettings: session.RunSettings{Backend: "codex"}}).KlaxID
 	store := f.d.getRunner("user:test", big).store
-	seq, marker, _, _, err := store.Enqueue("ui:test", "", "n", "question", nil)
+	seq, _, _, _, err := store.Enqueue(sessfiles.Incoming{ChatID: "ui:test", Nonce: "n", Text: "question"})
 	if err == nil {
-		err = errors.Join(store.MarkRun(seq), store.MarkDone(seq, 0))
+		err = errors.Join(store.MarkRunMeta(seq, "", "", "", 0), store.MarkDone(seq, 0))
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	attach(big, "big", "question <!-- klax-turn:"+marker+" -->", 16<<30)
+	attach(big, "big", "question", 16<<30)
 	attach(f.klaxID, "small", "question", 0)
 
 	indexed := make(chan error, 1)
 	go func() {
-		_, err := history.Load("codex", "big", f.dir)
+		_, err := history.Load("codex", "big")
 		indexed <- err
 	}()
 	notIndexed := func(step string) {

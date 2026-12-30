@@ -16,7 +16,16 @@ type tgInboundTransport func(*http.Request) (*http.Response, error)
 
 func (f tgInboundTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestPollTGAcceptsRichMessage(t *testing.T) {
+// swapNetwork answers every request with the body made for its path, until the returned function is called.
+func swapNetwork(answer func(path string) string) (restore func()) {
+	old := http.DefaultTransport
+	http.DefaultTransport = tgInboundTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(answer(r.URL.Path)))}, nil
+	})
+	return func() { http.DefaultTransport = old }
+}
+
+func TestTelegramRichMessageIsAccepted(t *testing.T) {
 	for _, failDownload := range []bool{false, true} {
 		name := "download"
 		if failDownload {
@@ -63,14 +72,15 @@ func TestPollTGAcceptsRichMessage(t *testing.T) {
 			old := http.DefaultTransport
 			http.DefaultTransport = transport
 			defer func() { http.DefaultTransport = old }()
-			d := newTestDeliveryDaemon(tg.New("test-token"))
+			d := newTestDeliveryDaemon(nil)
+			d.channels["tg"] = d.openTG("test-token")
 			d.cfg.AllowedUsers = []int64{1}
 			d.store = newStoreWithChat("tg:1", "one")
 			d.runners = make(map[runnerKey]*sessionRunner)
 			klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
 			sr := d.getRunner("tg:1", klaxID)
 			sr.processing = true
-			d.pollTG(ctx)
+			d.channels["tg"].run(ctx)
 			log, err := sr.store.InboundLog()
 			if err != nil || len(log) != 1 {
 				t.Fatalf("inbound log: %+v, %v", log, err)

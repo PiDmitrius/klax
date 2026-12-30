@@ -15,13 +15,11 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/PiDmitrius/klax/internal/claudetty/transcript"
 	"github.com/PiDmitrius/klax/internal/promptcanon"
 	"github.com/PiDmitrius/klax/internal/runner"
 )
@@ -85,19 +83,19 @@ func StripTurnMarker(text string) (clean, marker string) {
 // Load locates and reads the transcript for a session. A missing file or empty
 // session id yields (nil, nil) so callers degrade to "live only" rather than
 // erroring.
-func Load(backend, sessionID, cwd string) ([]Item, error) {
-	items, _, err := LoadGeneration(backend, sessionID, cwd)
+func Load(backend, sessionID string) ([]Item, error) {
+	items, _, err := LoadGeneration(backend, sessionID)
 	return items, err
 }
 
 // LoadGeneration is Load plus the transcript's index generation, which changes
 // only when the file is re-indexed from zero, never on an append: a cache of
 // rows derived from earlier items stays valid while it is unchanged.
-func LoadGeneration(backend, sessionID, cwd string) ([]Item, uint64, error) {
+func LoadGeneration(backend, sessionID string) ([]Item, uint64, error) {
 	if sessionID == "" {
 		return nil, 0, nil
 	}
-	snap, err := sessionTranscript(backend, sessionID, cwd)
+	snap, err := sessionTranscript(backend, sessionID)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, nil
 	}
@@ -105,18 +103,18 @@ func LoadGeneration(backend, sessionID, cwd string) ([]Item, uint64, error) {
 }
 
 // Snapshot returns rendered items and the next complete physical event number.
-func Snapshot(backend, sessionID, cwd string) ([]Item, int64, error) {
+func Snapshot(backend, sessionID string) ([]Item, int64, error) {
 	if sessionID == "" {
 		return nil, 0, nil
 	}
-	snap, err := sessionTranscript(backend, sessionID, cwd)
+	snap, err := sessionTranscript(backend, sessionID)
 	return snap.items, int64(len(snap.ends)), err
 }
 
 // Indexed reports whether reading the session costs only what was appended since the last
 // read. It is true when there is no transcript to read.
-func Indexed(backend, sessionID, cwd string) bool {
-	path := locate(backend, sessionID, cwd)
+func Indexed(backend, sessionID string) bool {
+	path := runner.SessionFile(backend, sessionID)
 	if path == "" {
 		return true
 	}
@@ -124,18 +122,8 @@ func Indexed(backend, sessionID, cwd string) bool {
 	return ok && x.(*transcriptIndex).indexed.Load()
 }
 
-func locate(backend, sessionID, cwd string) string {
-	switch {
-	case sessionID == "":
-		return ""
-	case backend == "codex":
-		return runner.LocateCodexRollout(sessionID)
-	}
-	return locateClaude(sessionID, cwd)
-}
-
-func sessionTranscript(backend, sessionID, cwd string) (transcriptSnapshot, error) {
-	path := locate(backend, sessionID, cwd)
+func sessionTranscript(backend, sessionID string) (transcriptSnapshot, error) {
+	path := runner.SessionFile(backend, sessionID)
 	if path == "" {
 		return transcriptSnapshot{}, fmt.Errorf("%s transcript %s: %w", backend, sessionID, os.ErrNotExist)
 	}
@@ -155,14 +143,6 @@ type AuditSnapshot struct {
 	ContextWindow int
 }
 
-func TurnAuditSnapshot(backend, sessionID, cwd string, fromEvent int64) (AuditSnapshot, error) {
-	session, err := ReadAuditSession(backend, sessionID, cwd)
-	if err != nil {
-		return AuditSnapshot{}, err
-	}
-	return session.Turn(fromEvent)
-}
-
 // AuditSession is one immutable transcript snapshot used for binding, context,
 // and turn-trace construction.
 type AuditSession struct {
@@ -176,11 +156,11 @@ type AuditSession struct {
 	file os.FileInfo
 }
 
-func ReadAuditSession(backend, sessionID, cwd string) (*AuditSession, error) {
+func ReadAuditSession(backend, sessionID string) (*AuditSession, error) {
 	if sessionID == "" {
 		return nil, errors.New("backend session id is empty")
 	}
-	snap, err := sessionTranscript(backend, sessionID, cwd)
+	snap, err := sessionTranscript(backend, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -237,8 +217,8 @@ func (s *AuditSession) Turn(fromEvent int64) (AuditSnapshot, error) {
 // settings modal, and the messenger all take their context from here (via the stored
 // snapshot), so the number is identical on every surface. window is 0 for Claude (its
 // transcript carries none); the caller falls back to the stream-reported window.
-func LatestContext(backend, sessionID, cwd string) (used, window int) {
-	items, _ := Load(backend, sessionID, cwd)
+func LatestContext(backend, sessionID string) (used, window int) {
+	items, _ := Load(backend, sessionID)
 	return latestContext(items)
 }
 
@@ -254,8 +234,8 @@ func latestContext(items []Item) (used, window int) {
 // Stat returns the transcript file's mod time and size (zero values + ok=false when the session
 // has no file yet). It is a cheap change-detector: a caller that caches something derived from the
 // transcript (e.g. the UI unread-block count) can stat first and skip re-reading an unchanged file.
-func Stat(backend, sessionID, cwd string) (modTime time.Time, size int64, ok bool) {
-	path := locate(backend, sessionID, cwd)
+func Stat(backend, sessionID string) (modTime time.Time, size int64, ok bool) {
+	path := runner.SessionFile(backend, sessionID)
 	if path == "" {
 		return time.Time{}, 0, false
 	}
@@ -267,30 +247,6 @@ func Stat(backend, sessionID, cwd string) (modTime time.Time, size int64, ok boo
 }
 
 // ---- Claude transcript ----
-
-func locateClaude(sessionID, cwd string) string {
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		return ""
-	}
-	// Fast path: Claude Code stores each session under a project dir whose name
-	// is the cwd with path punctuation flattened to '-'.
-	p := filepath.Join(home, ".claude", "projects", encodeProjectDir(cwd), sessionID+".jsonl")
-	if _, err := os.Stat(p); err == nil {
-		return p
-	}
-	// Robust fallback: the session id is globally unique, so find it in any
-	// project dir even if the cwd encoding does not match exactly.
-	matches, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
-	if len(matches) > 0 {
-		return matches[0]
-	}
-	return ""
-}
-
-func encodeProjectDir(cwd string) string {
-	return strings.NewReplacer("/", "-", ".", "-", "_", "-").Replace(cwd)
-}
 
 type claudeParser struct {
 	items            []Item
@@ -306,21 +262,38 @@ func (p *claudeParser) publish() []Item { return p.items[:len(p.items):len(p.ite
 
 func (p *claudeParser) enough([]byte) bool { return false }
 
+// claudeLine is what tells the kinds of Claude's records apart. The transcript also holds records
+// that are no part of the conversation (summary, file-history-snapshot, progress and others).
+type claudeLine struct {
+	Type      string `json:"type"`
+	Subtype   string `json:"subtype"`
+	Time      string `json:"timestamp"`
+	Sidechain bool   `json:"isSidechain"` // written by a subagent
+	Meta      bool   `json:"isMeta"`      // a user row that Claude Code adds itself, e.g. an annotation of a viewed image
+	Origin    struct {
+		Kind string `json:"kind"` // "task-notification" for a background task or Monitor report, empty for typed input
+	} `json:"origin"`
+	APIError bool   `json:"isApiErrorMessage"`
+	Error    string `json:"error"`
+	Compact  *struct {
+		Trigger    string `json:"trigger"`
+		PreTokens  int    `json:"preTokens"`
+		PostTokens int    `json:"postTokens"`
+	} `json:"compactMetadata"`
+}
+
 func (p *claudeParser) add(rec rawRecord) {
-	raw := rec.Raw
-	line, ok := transcript.Parse(raw) // skips blanks and sidechains
-	if !ok {
+	raw := json.RawMessage(rec.Raw)
+	var line claudeLine
+	if json.Unmarshal(raw, &line) != nil || line.Sidechain || line.Meta {
 		return
 	}
-	if line.IsMeta {
-		return // SDK-injected internal row (e.g. image-view annotation), never a real message
-	}
-	ts := timeOrEmpty(line.Time)
-	if line.Compact != nil {
+	ts := claudeTime(line.Time)
+	if line.Subtype == "compact_boundary" && line.Compact != nil {
 		p.append(Item{Role: "tool", Text: compactToolText(line.Compact.Trigger, line.Compact.PreTokens, line.Compact.PostTokens), Time: ts})
 		return
 	}
-	if line.IsAPIError {
+	if line.APIError {
 		// The `error` field carries a machine code; a refusal puts the
 		// sentence that names the cause, and the request id support asks
 		// for, in the message text beside it. Show that when it exists.
@@ -333,11 +306,11 @@ func (p *claudeParser) add(rec rawRecord) {
 	}
 	switch line.Type {
 	case "user":
-		if text, ok := claudeTaskNotificationText(line); ok {
+		if text, ok := claudeTaskNotificationText(raw, line.Origin.Kind); ok {
 			p.append(Item{Role: "tool", Text: text, Time: ts})
 			return
 		}
-		if text, marker := claudeUserText(line.Raw); text != "" {
+		if text, marker := claudeUserText(raw); text != "" {
 			if marker == "" {
 				if compactText, ok := claudeCompactContinuationToolText(text); ok {
 					p.append(Item{Role: "tool", Text: compactText, Time: ts})
@@ -347,10 +320,10 @@ func (p *claudeParser) add(rec rawRecord) {
 					return
 				}
 			}
-			p.append(Item{Role: "user", Text: text, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: claudeUserDigest(line.Raw)})
+			p.append(Item{Role: "user", Text: text, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: claudeUserDigest(raw)})
 		}
 	case "assistant":
-		it := claudeAssistant(line.Raw)
+		it := claudeAssistant(raw)
 		if it.Text != "" || len(it.Tools) > 0 {
 			it.Time = ts
 			p.append(it)
@@ -412,10 +385,10 @@ func claudeUserText(raw json.RawMessage) (clean, marker string) {
 
 // Claude reports background task and Monitor events as role=user rows. They belong to the
 // running turn, so they render as a tool-style line instead of a user message.
-func claudeTaskNotificationText(line transcript.Line) (string, bool) {
-	s, ok := claudeUserPayload(line.Raw)
+func claudeTaskNotificationText(raw json.RawMessage, origin string) (string, bool) {
+	s, ok := claudeUserPayload(raw)
 	s = strings.TrimSpace(s)
-	if !ok || line.OriginKind != "task-notification" && !strings.HasPrefix(s, "<task-notification>") {
+	if !ok || origin != "task-notification" && !strings.HasPrefix(s, "<task-notification>") {
 		return "", false
 	}
 	summary, event, status := xmlTag(s, "summary"), xmlTag(s, "event"), xmlTag(s, "status")
@@ -673,15 +646,14 @@ func (c *codexParser) add(rec rawRecord) {
 		return
 	}
 	var entry struct {
-		Type      string            `json:"type"`
-		Timestamp string            `json:"timestamp"`
-		Payload   json.RawMessage   `json:"payload"`
-		Item      *codexHistoryItem `json:"item"`
+		Type      string          `json:"type"`
+		Timestamp string          `json:"timestamp"`
+		Payload   json.RawMessage `json:"payload"`
 	}
 	if json.Unmarshal(raw, &entry) != nil {
 		return
 	}
-	if entry.Type != "event_msg" && entry.Type != "turn_context" && entry.Type != "response_item" && entry.Type != "compacted" && !strings.HasPrefix(entry.Type, "item.") {
+	if entry.Type != "event_msg" && entry.Type != "turn_context" && entry.Type != "response_item" && entry.Type != "compacted" {
 		return
 	}
 	var p struct {
@@ -754,12 +726,6 @@ func (c *codexParser) add(rec rawRecord) {
 			it := c.at(c.lastAssistant)
 			it.CtxUsed, it.CtxWindow = p.Info.LastTokenUsage.InputTokens, p.Info.ModelContextWindow
 		}
-	case entry.Type == "item.started":
-		if tool, ok := codexHistoryItemTool(entry.Item); ok {
-			c.appendAssistant(Item{Role: "assistant", Tools: []ToolCall{tool}, Time: ts})
-		}
-	case entry.Type == "item.completed" && entry.Item != nil && entry.Item.Type == "web_search" && entry.Item.Query != "":
-		c.appendAssistant(Item{Role: "assistant", Tools: []ToolCall{toolCall("WebSearch", jsonObject("query", entry.Item.Query))}, Time: ts})
 	case entry.Type == "response_item" && p.Type == "custom_tool_call" && p.Name == "exec":
 		c.appendExec(p.CallID, rawJSONArgument(p.Input), ts)
 	case entry.Type == "response_item" && p.Type == "custom_tool_call_output":
@@ -894,57 +860,6 @@ func (it *codexEventItem) text() string {
 		b.WriteString(part.Text)
 	}
 	return b.String()
-}
-
-type codexHistoryItem struct {
-	Type     string                 `json:"type"`
-	Command  string                 `json:"command,omitempty"`
-	Query    string                 `json:"query,omitempty"`
-	FilePath string                 `json:"file_path,omitempty"`
-	Changes  []codexHistoryChange   `json:"changes,omitempty"`
-	Server   string                 `json:"server,omitempty"`
-	Tool     string                 `json:"tool,omitempty"`
-	Items    []codexHistoryPlanItem `json:"items,omitempty"`
-}
-
-type codexHistoryChange struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"`
-}
-
-type codexHistoryPlanItem struct {
-	Text      string `json:"text"`
-	Completed bool   `json:"completed"`
-}
-
-func codexHistoryItemTool(item *codexHistoryItem) (ToolCall, bool) {
-	if item == nil {
-		return ToolCall{}, false
-	}
-	switch item.Type {
-	case "command_execution":
-		return toolCall("Exec", jsonObject("command", item.Command)), true
-	case "web_search":
-		if item.Query != "" {
-			return toolCall("WebSearch", jsonObject("query", item.Query)), true
-		}
-		return toolCall("WebSearch", ""), true
-	case "file_read":
-		return toolCall("Read", jsonObject("file_path", item.FilePath)), true
-	case "file_edit":
-		return toolCall("Edit", jsonObject("file_path", item.FilePath)), true
-	case "file_change":
-		name := "Edit"
-		if len(item.Changes) == 1 && item.Changes[0].Kind == "add" {
-			name = "Write"
-		}
-		return toolCall(name, jsonObject("file_path", codexHistoryChangePaths(item.Changes))), true
-	case "todo_list":
-		return toolCall("Plan", codexHistoryPlanInput(item.Items)), true
-	case "mcp_tool_call":
-		return toolCall("MCP", mcpInput(item.Server, item.Tool)), true
-	}
-	return ToolCall{}, false
 }
 
 // codexWriteStdinTool maps a Codex write_stdin call (structured or decoded from an exec wrapper) to a
@@ -1117,33 +1032,6 @@ func codexPlanFromFunctionArgs(input string) string {
 	return runner.MarshalPlanProgress(done, len(inp.Plan), current)
 }
 
-func codexHistoryPlanInput(items []codexHistoryPlanItem) string {
-	if len(items) == 0 {
-		return ""
-	}
-	done := 0
-	current := ""
-	for _, item := range items {
-		if item.Completed {
-			done++
-		} else if current == "" {
-			current = item.Text
-		}
-	}
-	return runner.MarshalPlanProgress(done, len(items), current)
-}
-
-func codexHistoryChangePaths(changes []codexHistoryChange) string {
-	if len(changes) == 1 {
-		return changes[0].Path
-	}
-	var paths []string
-	for _, change := range changes {
-		paths = append(paths, change.Path)
-	}
-	return strings.Join(paths, ", ")
-}
-
 func codexWebSearchTool(raw json.RawMessage) (ToolCall, bool) {
 	var action struct {
 		Type    string   `json:"type"`
@@ -1186,8 +1074,10 @@ func codexWebSearchTool(raw json.RawMessage) (ToolCall, bool) {
 	return ToolCall{}, false
 }
 
-func timeOrEmpty(t time.Time) string {
-	if t.IsZero() {
+// claudeTime returns a record's own time, "" when it has none.
+func claudeTime(s string) string {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
 		return ""
 	}
 	return t.Format(time.RFC3339Nano)

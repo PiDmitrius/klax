@@ -173,6 +173,7 @@ type fakeTransport struct {
 	sendCalls int
 	editCalls int
 	editErr   error
+	onEdit    func(call fakeEditCall)
 	sendErrFn func(call fakeSendCall) error
 	sendLog   []fakeSendCall
 	editLog   []fakeEditCall
@@ -213,8 +214,12 @@ func (f *fakeTransport) SendMessageReturnID(chatID, text, replyTo, format string
 }
 
 func (f *fakeTransport) EditMessage(chatID, messageID, text, replyTo, format string) error {
+	call := fakeEditCall{chatID: chatID, message: messageID, text: text, replyTo: replyTo, format: format}
 	f.editCalls++
-	f.editLog = append(f.editLog, fakeEditCall{chatID: chatID, message: messageID, text: text, replyTo: replyTo, format: format})
+	f.editLog = append(f.editLog, call)
+	if f.onEdit != nil {
+		f.onEdit(call)
+	}
 	f.lastEdit.chatID = chatID
 	f.lastEdit.message = messageID
 	f.lastEdit.text = text
@@ -229,8 +234,7 @@ func (f *fakeTransport) EditMessage(chatID, messageID, text, replyTo, format str
 func newTestDeliveryDaemon(tp transport.Transport) *daemon {
 	return &daemon{
 		cfg:        &config.Config{},
-		transports: map[string]transport.Transport{"tg": tp},
-		formats:    map[string]string{"tg": "html"},
+		channels:   map[string]channel{"tg": {Transport: tp, format: "html"}},
 		sendPause:  make(map[string]time.Time),
 		sendFails:  make(map[string]int),
 		chatEvents: make(map[string]uint64),

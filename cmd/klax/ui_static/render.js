@@ -23,14 +23,14 @@ function contextText(used, window, model){
 }
 
 // The unread axis is the DURABLE (turn_seq, block index) position, encoded as one comparable
-// number so a read watermark stays a scalar (`readThrough`). A block index never approaches
+// number so a read watermark stays a scalar (`Held.read` in sessions.js). A block index never approaches
 // POS_MULT, so pos() is monotonic and collision-free; parse/decode bridge the "<turn>.<block>"
 // wire form the server persists. Legacy markerless turns have a negative seq ⇒ their positions sort
 // before any real watermark ⇒ always "read", exactly as the server's unreadAfter treats them.
 // Block -1 is the turn's user message: unread unless the writer typed it in the web UI (`read`) and
 // the viewer is that writer. A message waiting in the queue, or taken off it, does not count: it stands
 // past the output the running turn is still to give.
-export const POS_MULT = 1e6;
+const POS_MULT = 1e6;
 export function pos(turn, block){ return turn * POS_MULT + block; }
 function userReadable(t, readOnly){ return (readOnly || !t.read) && t.state !== "enq" && (t.blocks || []).every(answerBlock); }
 // readPositions is the ONE list of a row's unread-bearing positions, in order: the user message
@@ -64,7 +64,7 @@ export function renderModel(turns, watermark, ctxWindowHint, readOnly){
       // System notices belong exclusively to the notification stack, never the timeline.
       if(t.role === "notice") continue;
       // A standalone carries no data-pos, so it never drives read-advance and is not counted as unread.
-      items.push({ kind: "bubble", key: t.key, cls: blockCls(t), text: t.text || "", md: t.role !== "tool", time: t.time });
+      items.push({ kind: "bubble", key: rowKey(t), cls: blockCls(t), text: t.text || "", md: t.role !== "tool", time: t.time });
       continue;
     }
     const blocks_ = t.blocks || [];
@@ -105,7 +105,7 @@ export function renderModel(turns, watermark, ctxWindowHint, readOnly){
       : "";
     const note = t.state === "enq" ? "в очереди · " + queuePos
       : t.state === "unknown" ? "статус неизвестен" : undefined;
-    items.push({ kind: "turn", seq: t.turn_seq, text: t.text || "", time: t.time, userPos, dividerBefore, groups, state: t.state, note, ctxLine, ctxTime: lastGroupTime });
+    items.push({ kind: "turn", key: rowKey(t), seq: t.turn_seq, text: t.text || "", time: t.time, userPos, dividerBefore, groups, state: t.state, storing: t.storing, note, ctxLine, ctxTime: lastGroupTime });
   }
   return items;
 }
@@ -135,7 +135,7 @@ function metaHTML(time){
   return tm ? '<span class="meta">'+tm+'</span>' : "";
 }
 // bubble carries the PRIMARY text on the node (`_raw`): the whole-message copy button
-// puts the model text on the clipboard, never the rendered HTML (app.js delegate).
+// puts the model text on the clipboard, never the rendered HTML (chat.js delegate).
 function bubble(cls, html, time, dataPos, raw){
   const d = document.createElement("div");
   updateBubble(d, cls, html, time, dataPos, raw);
@@ -157,7 +157,7 @@ function updateBubble(d, cls, html, time, dataPos, raw){
 // indicator is the per-turn tail dots: null for a settled turn (done/err — err shows its
 // error block); animated + ✕ for run (aborts the whole session); dim note + ✕ for enq (drops
 // only this message); dim note for unknown. onStop(state, seq) resolves false when it failed,
-// re-enabling the button.
+// re-enabling the button. Without onStop there is nothing to stop, or no right to.
 function indicator(state, seq, note, onStop){
   if(state === "done" || state === "err" || state === undefined) return null;
   const animated = state === "run";
@@ -178,23 +178,24 @@ function indicator(state, seq, note, onStop){
   return d;
 }
 
-// reuseImages swaps a freshly-built node's img.att elements with same-src already-loaded ones from a
-// map of discarded nodes' images, so a rebuilt bubble that shows the same image doesn't reload it.
-function reuseImages(root, bySrc){
-  root.querySelectorAll("img.att[src]").forEach(img => {
-    const src = img.getAttribute("src");
-    const list = src && bySrc.get(src);
-    const old = list && list.shift();
-    if(old) img.replaceWith(old);
-  });
+const imagesOf = node => Array.from(node.querySelectorAll("img.att[src]"));
+
+// reuseImages puts already-loaded images that no kept node shows into the freshly-built nodes, by src: a bubble that
+// has been split, merged or has grown doesn't reload its images, and they keep their size meanwhile.
+function reuseImages(fresh, loaded){
+  for(const node of loaded.length ? fresh : []) for(const img of imagesOf(node)){
+    const at = loaded.findIndex(old => old.getAttribute("src") === img.getAttribute("src"));
+    if(at >= 0) img.replaceWith(...loaded.splice(at, 1));
+  }
 }
 
-function renderKey(it){ return it.kind === "turn" ? "turn:" + it.seq : "bubble:" + it.key; }
+// rowKey names a row of the model in the log.
+export function rowKey(t){ return t.role === "user" ? "turn:" + t.turn_seq : "bubble:" + t.key; }
 
 function renderSig(it){
   if(it.kind === "turn"){
     return JSON.stringify({
-      text: it.text, time: it.time, userPos: it.userPos, dividerBefore: !!it.dividerBefore, state: it.state, note: it.note, ctxLine: it.ctxLine,
+      text: it.text, time: it.time, userPos: it.userPos, dividerBefore: !!it.dividerBefore, state: it.state, storing: it.storing, note: it.note, ctxLine: it.ctxLine,
       groups: it.groups.map(g => ({
         divider: g.divider,
         cls: g.cls, tool: g.tool, time: g.time, startPos: g.startPos, maxPos: g.maxPos,
@@ -254,13 +255,14 @@ function buildTurn(it, onStop, old){
   Array.from(turn.children).forEach(ch => {
     if(ch.dataset && ch.dataset.flip && ch.dataset.csig !== undefined) reuse.set(ch.dataset.flip, ch);
   });
+  const images = imagesOf(turn), kept = new Set();
   const desired = []; // ordered child nodes; reconciled into `turn` in place at the end
   // put queues a child, reusing the old node verbatim when its signature is unchanged. When a
   // bubble's content changed but its FLIP key is the same, patch the existing .msg in place instead
   // of replacing it: wrapped monospace tool text otherwise visibly blinks during tail re-syncs.
   const put = (key, sig, make) => {
     const o = reuse.get(key);
-    if(o && o.dataset.csig === sig){ reuse.delete(key); desired.push(o); return o; }
+    if(o && o.dataset.csig === sig){ reuse.delete(key); kept.add(o); desired.push(o); return o; }
     const el = make(o);
     reuse.delete(key);
     el.dataset.flip = key; el.dataset.csig = sig; desired.push(el);
@@ -292,7 +294,7 @@ function buildTurn(it, onStop, old){
     }));
   }
   if(it.state === "run" || it.state === "enq" || it.state === "unknown"){
-    put("dots", childSig("dots", [it.state, it.note]), () => indicator(it.state, it.seq, it.note, onStop));
+    put("dots", childSig("dots", [it.state, it.storing, it.note]), () => indicator(it.state, it.seq, it.note, it.storing ? null : onStop));
   }
   // The context "cut line" is the turn's final element — below the dots while running, and the last
   // line once the dots are gone (it slides up to close the gap).
@@ -301,6 +303,7 @@ function buildTurn(it, onStop, old){
       html: CONTEXT_ICON + '<span>'+esc(it.ctxLine)+'</span>', raw: it.ctxLine,
     }));
   }
+  reuseImages(desired.filter(node => !kept.has(node)), images.filter(img => !kept.has(img.closest("[data-flip]"))));
   reconcileChildren(turn, desired); // apply the child order IN PLACE — reused nodes stay attached
   return turn;
 }
@@ -308,9 +311,9 @@ function buildTurn(it, onStop, old){
 export function paint(col, items, onStop){
   const nodes = reusableNodes(col);
   const desired = []; // ordered final nodes, reconciled into `col` in place (no fragment detach)
-  const fresh = [];   // freshly-built nodes that may hold NEW <img> elements to reconnect
+  const fresh = [];   // freshly-built nodes that may hold NEW <img> elements
   items.forEach(it => {
-    const key = renderKey(it);
+    const {key} = it;
     const sig = renderSig(it);
     const old = key && nodes.get(key);
     if(old && old.dataset.renderSig === sig){
@@ -324,29 +327,14 @@ export function paint(col, items, onStop){
     if(it.kind === "turn"){
       const oc = old && old.classList && old.classList.contains("turn") ? old : null;
       built = buildTurn(it, onStop, oc);
-      reusedContainer = !!oc; // its children (incl. images) were reused in place — no new imgs to swap
+      reusedContainer = !!oc; // its children (incl. images) were reused in place
     } else built = bubble(it.cls, it.md ? mdSafe(it.text) : esc(it.text), it.time, undefined, it.text);
     if(old) nodes.delete(key);
     const stamped = stamp(built, key, sig);
     desired.push(stamped);
     if(!reusedContainer) fresh.push(stamped);
   });
-  // Preserve already-loaded images: swap a NEW img.att in a freshly-built node with the same-src node
-  // from a DISCARDED old node (the un-consumed `nodes` — about to be removed), never from a still-
-  // present reused node. In-place node reuse already keeps most images attached; this covers a node
-  // that was genuinely rebuilt (e.g. a bubble split/merge) but shows the same image.
-  if(fresh.length && nodes.size){
-    const bySrc = new Map();
-    nodes.forEach(node => {
-      if(!node.querySelectorAll) return;
-      node.querySelectorAll("img.att[src]").forEach(img => {
-        const src = img.getAttribute("src"); if(!src) return;
-        let list = bySrc.get(src); if(!list){ list = []; bySrc.set(src, list); }
-        list.push(img);
-      });
-    });
-    if(bySrc.size) fresh.forEach(node => reuseImages(node, bySrc));
-  }
+  reuseImages(fresh, Array.from(nodes.values(), imagesOf).flat()); // the un-consumed `nodes` are about to be removed
   reconcileChildren(col, desired);
 }
 
@@ -355,10 +343,6 @@ export function renderSession(col, turns, unreadAfter, onStop, ctxWindowHint, re
 }
 // textOf is where the text of an element with data-pos lies: it is a bubble or a line of a merged one.
 export const textOf = el => el.querySelector(".body") || el;
-export function textAt(root, p){
-  const el = root.querySelector('[data-pos="' + p + '"]');
-  return el && textOf(el);
-}
 
 // --- smooth live updates (FLIP) ---
 // beginShift snapshots visual positions before a LIVE re-render; playShift then slides every
@@ -404,9 +388,9 @@ export function beginShift(col){
     }
   });
   col.querySelectorAll(".enter").forEach(n => n.classList.remove("enter"));
-  // The leaving unread line may stand between two parts of a bubble.
+  // The leaving unread line may stand between two parts of a bubble, before the position `p`.
   const line = col.querySelector(".readline.leaving"), upper = line?.previousElementSibling, lower = line?.nextElementSibling;
-  const split = upper && lower && { upper, lower, p: dividerPos(line), gap: line.getBoundingClientRect(),
+  const split = upper && lower && { upper, lower, p: line.dataset.flip.split(":")[1], gap: line.getBoundingClientRect(),
     height: upper.getBoundingClientRect().height, box: lower.getBoundingClientRect(), text: textOf(lower).getBoundingClientRect().top };
   return { units, keys, split, looks, lines, hadAny: col.children.length > 0 };
 }
@@ -432,7 +416,8 @@ export function playShift(col, snap){
   const vh = viewHeight();
   const inView = r => r.top < vh * 1.5 && r.bottom > -100;
   const shifts = [], fresh = [];
-  const { split } = snap, joint = split && !split.lower.isConnected && textAt(split.upper, split.p);
+  const { split } = snap, part = split && !split.lower.isConnected && split.upper.querySelector('[data-pos="' + split.p + '"]');
+  const joint = part && textOf(part);
   nodes.forEach(([el, uk]) => { // one layout pass: everything at its final position
     const r = el.getBoundingClientRect();
     if(!snap.units.has(uk)){
@@ -460,9 +445,6 @@ export function playShift(col, snap){
     el.addEventListener("animationend", () => el.classList.remove("enter"), { once: true });
   });
 }
-
-// dividerPos is the position the unread line stands before.
-export const dividerPos = line => line.dataset.flip.split(":")[1];
 
 // fadeOutDivider dismisses the unread line as its FIRST phase: the real in-flow .readline node fades
 // in place (opacity → 0) exactly where it sits, so it scrolls with the messages and needs no ghost or

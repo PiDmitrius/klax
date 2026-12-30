@@ -48,8 +48,20 @@ test("a unit that left or whose text changed fades out, a new line of a bubble a
   assert.deepEqual([seen.entering, added.entering], [false, true]);
 });
 
+class Picture {
+  constructor(src, bubble) { this.src = src; this.bubble = bubble; }
+  getAttribute() { return this.src; }
+  closest() { return this.bubble.images.includes(this) ? this.bubble : null; }
+  replaceWith(other) {
+    if(other.closest()) other.bubble.images.splice(other.bubble.images.indexOf(other), 1);
+    this.bubble.images.splice(this.bubble.images.indexOf(this), 1, other);
+    other.bubble = this.bubble;
+  }
+}
+
 class Element {
   children = [];
+  images = [];
   dataset = {};
   className = "";
   writes = 0;
@@ -62,7 +74,10 @@ class Element {
     },
   };
   setAttribute(name, value) { this[name] = value; }
-  set innerHTML(value) { this.html = value; this.writes++; }
+  set innerHTML(value) {
+    this.html = value; this.writes++;
+    this.images = Array.from(value.matchAll(/<img src="(.*?)">/g), ([, src]) => new Picture(src, this));
+  }
   get firstChild() { return this.children[0] || null; }
   get nextSibling() { return this.parent.children[this.parent.children.indexOf(this) + 1] || null; }
   insertBefore(node, ref) {
@@ -71,7 +86,7 @@ class Element {
     node.parent = this;
   }
   removeChild(node) { this.children.splice(this.children.indexOf(node), 1); node.parent = null; }
-  querySelectorAll() { return []; }
+  querySelectorAll(sel) { return sel === "img.att[src]" ? [this, ...this.children].flatMap(node => node.images) : []; }
   querySelector(sel) {
     if(sel !== ".stop" || !this.html.includes('class="stop"')) return null;
     return this.stop ||= { disabled: false, addEventListener(type, fn) { this.click = fn; } };
@@ -101,6 +116,16 @@ test("unknown outcome shows its note without a stop button", () => {
   assert.equal(tail.querySelector(".stop"), null);
   h.render(h.col, [{ ...turn, state: "done" }]);
   assert.equal(h.col.children[0].children.length, 1);
+});
+
+test("a turn that waits only for its file has nothing to stop", () => {
+  const h = harness();
+  const turn = { turn_seq: 1, role: "user", text: "request", state: "run", blocks: [] };
+  const stop = () => h.col.children[0].children.at(-1).querySelector(".stop");
+  h.render(h.col, [turn], undefined, () => true);
+  assert.equal(stop().disabled, false);
+  h.render(h.col, [{ ...turn, storing: true }], undefined, () => true);
+  assert.equal(stop().disabled, true);
 });
 
 test("one unread batch keeps the same divider as its answer grows", () => {
@@ -138,6 +163,25 @@ test("a bubble split by the divider is whole again in the render that removes it
   assert.deepEqual([...tools.html.matchAll(/data-pos="(\d+)"/g)].map(m => Number(m[1])), blocks.map((_, i) => h.pos(1, i)));
   assert.equal(user.writes, 1);
   assert.equal(h.calls.markdown, 1);
+});
+
+test("a loaded picture stays while its bubble grows, is split and becomes whole", () => {
+  const h = harness(), known = [];
+  const [a, b, c, again] = ["a", "b", "c", "a"].map(src => ({ role: "assistant", text: `<img src="${src}">` }));
+  for(const [read, ...blocks] of [
+    [0, a, b], // the unread line is between them
+    [1, a, b],
+    [2, a, b, c],
+    [0, a, b, c],
+    [0, a, b, c, again],
+    [3, a, b, c, again],
+  ]){
+    h.render(h.col, [{ turn_seq: 1, role: "user", text: "request", state: "run", blocks }], h.pos(1, read));
+    const shown = h.col.children[0].children.flatMap(node => node.images);
+    known.push(...shown.slice(known.length)); // what has just come
+    assert.equal(shown.length, blocks.length);
+    shown.forEach((img, i) => assert.equal(img, known[i], `picture ${i} with ${read} of ${blocks.length} blocks read`));
+  }
 });
 
 test("a content update patches only its own bubble", () => {
@@ -265,4 +309,17 @@ test("user messages are unread unless the writer typed them in the web UI", () =
 
 test("decodePos round-trips a user-message position", () => {
   for(const [turn, block] of [[0, 0], [5, -1], [5, 0], [5, 7]]) assert.deepEqual(decodePos(pos(turn, block)), { turn, block });
+});
+
+test("a tool group is split by the divider at its unread part and keeps its position when whole", () => {
+  const tools = ["one", "two", "three"].map(text => ({ role: "tool", text }));
+  const groups = after => renderModel([{ turn_seq: 2, role: "user", state: "done", blocks: tools }], after)[0].groups.filter(g => !g.divider).map(g => g.startPos);
+  assert.deepEqual(groups(pos(2, 1)), [pos(2, 0), pos(2, 2)]);
+  assert.deepEqual(groups(pos(2, 3)), [pos(2, 0)]);
+});
+
+test("a tool row outside of a turn is a bubble of its own, a system notice is not shown", () => {
+  const [row] = renderModel([{ role: "tool", text: "Compaction" }]);
+  assert.deepEqual([row.kind, row.cls, row.md], ["bubble", "tool", false]);
+  assert.deepEqual(renderModel([{ role: "notice", text: "restart" }]), []);
 });

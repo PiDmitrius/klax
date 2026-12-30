@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"sort"
@@ -14,18 +16,7 @@ import (
 	"github.com/PiDmitrius/klax/internal/config"
 	"github.com/PiDmitrius/klax/internal/pathutil"
 	"github.com/PiDmitrius/klax/internal/session"
-	"github.com/PiDmitrius/klax/internal/tg"
 )
-
-var tgMenuCommands = []tg.BotCommand{
-	{Command: "status", Description: "Статус"},
-	{Command: "sessions", Description: "Сессии"},
-	{Command: "new", Description: "Новая сессия"},
-	{Command: "settings", Description: "Настройки"},
-	{Command: "abort", Description: "Прервать"},
-}
-
-var transportOrder = []string{"tg", "mx", "vk", "ym"}
 
 // sessionBusyText is shown when a setting that feeds into RunOptions is
 // changed while the session has work in flight. The current run captured the
@@ -35,7 +26,10 @@ var transportOrder = []string{"tg", "mx", "vk", "ym"}
 const sessionBusyText = "⏳ Сессия занята: настройки нельзя менять до завершения. Дождись окончания или /abort."
 const noActiveSessionMessagesText = "Нет активных сообщений в сессии."
 const abortReplyText = "❌ Прерваны все сообщения в сессии."
+const saveFailedText = "❌ Не удалось сохранить настройки."
 
+// normalizeCommand turns a menu shortcut into the command it stands for. One that only a shortcut
+// can give has a space in its name, so it cannot be typed.
 func normalizeCommand(cmd string, args []string) (string, []string) {
 	switch {
 	case strings.HasPrefix(cmd, "/backend_") && len(cmd) > len("/backend_"):
@@ -51,17 +45,15 @@ func normalizeCommand(cmd string, args []string) (string, []string) {
 	case cmd == "/m_update" || cmd == "/t_update":
 		return "/m_update", args
 	case strings.HasPrefix(cmd, "/m_") && len(cmd) > len("/m_"):
-		return "/__set_model", []string{cmd[len("/m_"):]}
+		return "model alias", []string{cmd[len("/m_"):]}
 	case strings.HasPrefix(cmd, "/t_") && len(cmd) > len("/t_"):
-		return "/__set_think", []string{cmd[len("/t_"):]}
-	case strings.HasPrefix(cmd, "/tty_") && len(cmd) > len("/tty_"):
-		return "/tty", append([]string{cmd[len("/tty_"):]}, args...)
+		return "think level", []string{cmd[len("/t_"):]}
 	case strings.HasPrefix(cmd, "/v_") && len(cmd) > len("/v_"):
-		return "/__install_version", []string{cmd[len("/v_"):]}
+		return "install version", []string{cmd[len("/v_"):]}
 	case hasNumericSuffixCommand(cmd, "/s"):
-		return "/__switch_session", []string{cmd[len("/s"):]}
+		return "switch session", []string{cmd[len("/s"):]}
 	case hasNumericSuffixCommand(cmd, "/d"):
-		return "/__delete_session", []string{cmd[len("/d"):]}
+		return "delete session", []string{cmd[len("/d"):]}
 	default:
 		return cmd, args
 	}
@@ -86,110 +78,85 @@ func sessionModeLabel(chatID string) string {
 	return "личная"
 }
 
-func effectiveBackendName(cfg *config.Config, def *session.ScopeDefaults, sess *session.Session) string {
-	return resolveSessionBackend(sess, def, cfg.GetDefaultBackend())
-}
-
-func sessionCreatedText(cfg *config.Config, chatID string, def *session.ScopeDefaults, sess *session.Session) string {
-	backend := effectiveBackendName(cfg, def, sess)
-	model := sess.ModelRequested
-	if model == "" {
-		model = "по умолчанию"
+// sessionCard describes a session a command has just created or switched to.
+func (d *daemon) sessionCard(title, chatID, sk string, sess *session.Session, footer string) string {
+	orDefault := func(value string) string {
+		if value == "" {
+			return "по умолчанию"
+		}
+		return html.EscapeString(value)
 	}
-	think := sess.Think
-	if think == "" {
-		think = "по умолчанию"
-	}
-	tty := claudeTTYLabel(sess)
 	return fmt.Sprintf(
-		"✅ Новая сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\nНастроить: /settings",
+		"%s: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n\n%s",
+		title,
 		html.EscapeString(sess.Name),
 		sessionModeLabel(chatID),
-		backend,
-		model,
-		think,
-		tty,
+		d.backendName(sk, sess),
+		orDefault(sess.ModelRequested),
+		orDefault(sess.Think),
+		footer,
 	)
 }
 
-func sessionSwitchedText(cfg *config.Config, chatID string, def *session.ScopeDefaults, sess *session.Session, sessionsText string) string {
-	backend := effectiveBackendName(cfg, def, sess)
-	model := sess.ModelRequested
-	if model == "" {
-		model = "по умолчанию"
-	}
-	think := sess.Think
-	if think == "" {
-		think = "по умолчанию"
-	}
-	tty := claudeTTYLabel(sess)
-	return fmt.Sprintf(
-		"📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\n%s",
-		html.EscapeString(sess.Name),
-		sessionModeLabel(chatID),
-		backend,
-		model,
-		think,
-		tty,
-		sessionsText,
-	)
-}
-
-func (d *daemon) handleBackendSet(chatID, msgID, sk, name string) {
+// activeSession returns the chat's active session; a chat without one is told so.
+func (d *daemon) activeSession(chatID, msgID, sk string) *session.Session {
 	sess := d.store.Active(sk)
 	if sess == nil {
 		d.sendMessage(chatID, msgID, "Нет активной сессии")
-		return
 	}
-	if name == "" {
-		d.sendMessage(chatID, msgID, d.backendText(sk, sess))
-		return
-	}
-	if sess.Messages > 0 {
-		d.sendMessage(chatID, msgID, "Backend нельзя изменить после первого сообщения.")
-		return
-	}
-	if d.isSessionBusy(sk, sess.KlaxID) {
-		d.sendMessage(chatID, msgID, sessionBusyText)
-		return
-	}
-	if name != "claude" && name != "codex" {
-		d.sendMessage(chatID, msgID, "Доступные backend: claude, codex")
-		return
-	}
-	current := effectiveBackendName(d.cfg, d.scopeDefaults(sk), sess)
-	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-		def.Backend = name
-		if current != name {
-			def.ModelRequested = ""
-			def.Think = ""
-		}
-	})
-	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-		sess.Backend = name
-		if current != name {
-			sess.ModelRequested = ""
-			sess.Think = ""
-		}
-	})
+	return sess
+}
+
+// configure applies a command's settings to the active session and to the chat's next one. nil means
+// nothing changed and the chat has been told why.
+func (d *daemon) configure(chatID, msgID, sk string, p settingsPatch) *session.Session {
+	sess := d.activeSession(chatID, msgID, sk)
 	if sess == nil {
-		return
+		return nil
 	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
+	sess, err := d.changeSettings(sk, sess.KlaxID, p, true)
+	if err != nil {
+		d.sendMessage(chatID, msgID, refusalText(err, p))
+	}
+	return sess
+}
+
+// refusalText is the page's reason, or the command that helps where a chat has one.
+func refusalText(err error, p settingsPatch) string {
+	var refused *uiErr
+	switch {
+	case errors.Is(err, session.ErrSessionNotFound):
+		return "Нет активной сессии"
+	case !errors.As(err, &refused):
+		log.Printf("save settings: %v", err)
+		return saveFailedText
+	case refused.code == "session-busy":
+		return sessionBusyText
+	case refused.status == http.StatusBadRequest && p.Think != nil:
+		return "Уровень мышления недоступен для выбранной модели. Открой /think для актуального списка."
+	case refused.status == http.StatusBadRequest:
+		return "❌ " + html.EscapeString(refused.msg)
+	}
+	return html.EscapeString(refused.msg)
+}
+
+// handleRunSetting changes what the active session runs with and shows all its settings.
+func (d *daemon) handleRunSetting(chatID, msgID, sk string, p settingsPatch) {
+	if sess := d.configure(chatID, msgID, sk, p); sess != nil {
+		d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
+	}
 }
 
 func (d *daemon) handleModelsUpdate(chatID, msgID, sk string) {
-	sess := d.store.Active(sk)
+	sess := d.activeSession(chatID, msgID, sk)
 	if sess == nil {
-		d.sendMessage(chatID, msgID, "Нет активной сессии")
 		return
 	}
 	if d.models == nil {
 		d.sendMessage(chatID, msgID, "Каталог моделей недоступен")
 		return
 	}
-	backend := effectiveBackendName(d.cfg, d.scopeDefaults(sk), sess)
+	backend := d.backendName(sk, sess)
 	d.mu.Lock()
 	if d.draining {
 		d.mu.Unlock()
@@ -206,121 +173,75 @@ func (d *daemon) handleModelsUpdate(chatID, msgID, sk string) {
 		}
 		text := "Модели " + backend + " обновлены."
 		current := d.store.Active(sk)
-		if current != nil && current.KlaxID == sess.KlaxID && effectiveBackendName(d.cfg, d.scopeDefaults(sk), current) == backend {
+		if current != nil && current.KlaxID == sess.KlaxID && d.backendName(sk, current) == backend {
 			text += "\n\n🤖 Модель:\n" + d.modelText(sk, current) + "\n🧠 Мышление:\n" + d.thinkText(sk, current)
 		}
 		d.sendMessage(chatID, msgID, text)
 	}()
 }
 
-func (d *daemon) handleModelSet(chatID, msgID, sk, model string) {
-	sess := d.store.Active(sk)
-	if sess == nil {
-		d.sendMessage(chatID, msgID, "Нет активной сессии")
+// handleModel shows the models, or requests one: "default" is the backend's own choice, any other
+// name is taken as it is.
+func (d *daemon) handleModel(chatID, msgID, sk string, args []string) {
+	if len(args) == 0 {
+		if sess := d.activeSession(chatID, msgID, sk); sess != nil {
+			d.sendMessage(chatID, msgID, d.modelText(sk, sess))
+		}
 		return
 	}
-	if d.isSessionBusy(sk, sess.KlaxID) {
-		d.sendMessage(chatID, msgID, sessionBusyText)
-		return
-	}
+	model := args[0]
 	if model == "default" {
 		model = ""
 	}
-
-	backend := effectiveBackendName(d.cfg, d.scopeDefaults(sk), sess)
-	resetThink := model != sess.ModelRequested && !validOption(d.effortsForModel(backend, model), sess.Think)
-	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-		def.ModelRequested = model
-		if resetThink {
-			def.Think = ""
-		}
-	})
-	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-		sess.ModelRequested = model
-		if resetThink {
-			sess.Think = ""
-		}
-	})
-	if sess == nil {
-		return
-	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
+	d.handleRunSetting(chatID, msgID, sk, settingsPatch{ModelRequested: &model, unlistedModel: true})
 }
 
-func (d *daemon) handleThinkSet(chatID, msgID, sk, alias string) {
-	sess := d.store.Active(sk)
-	if sess == nil {
-		d.sendMessage(chatID, msgID, "Нет активной сессии")
-		return
-	}
-	if d.isSessionBusy(sk, sess.KlaxID) {
-		d.sendMessage(chatID, msgID, sessionBusyText)
-		return
-	}
-	if alias == "default" {
-		d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-			def.Think = ""
-		})
-		sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-			sess.Think = ""
-		})
-		if sess == nil {
+// handleModelAlias requests a model by its menu shortcut (/m_<alias>).
+func (d *daemon) handleModelAlias(chatID, msgID, sk, alias string) {
+	model := alias
+	if alias != "default" {
+		var ok bool
+		if model, ok = resolveModelCommand(d.modelsForBackend(d.backendName(sk, d.store.Active(sk))), alias); !ok {
+			d.sendMessage(chatID, msgID, "Модель не найдена или команда неоднозначна. Открой /model для актуального списка.")
 			return
 		}
-		d.saveStore()
-		d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
-		return
 	}
-	def := d.scopeDefaults(sk)
-	backend := effectiveBackendName(d.cfg, def, sess)
-	if !validOption(d.effortsForModel(backend, sess.ModelRequested), alias) {
-		d.sendMessage(chatID, msgID, "Уровень мышления недоступен для выбранной модели. Открой /think для актуального списка.")
-		return
-	}
-	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-		def.Think = alias
-	})
-	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-		sess.Think = alias
-	})
-	if sess == nil {
-		return
-	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
+	d.handleModel(chatID, msgID, sk, []string{model})
 }
 
-func (d *daemon) handleTTYSet(chatID, msgID, sk, mode string) {
-	sess := d.store.Active(sk)
-	if sess == nil {
-		d.sendMessage(chatID, msgID, "Нет активной сессии")
+func (d *daemon) handleBackend(chatID, msgID, sk string, args []string) {
+	if len(args) == 0 {
+		if sess := d.activeSession(chatID, msgID, sk); sess != nil {
+			d.sendMessage(chatID, msgID, d.backendText(sk, sess))
+		}
 		return
 	}
-	if mode != "on" && mode != "off" {
-		d.sendMessage(chatID, msgID, d.ttyText(sk, sess))
+	name := strings.ToLower(args[0])
+	d.handleRunSetting(chatID, msgID, sk, settingsPatch{Backend: &name})
+}
+
+func (d *daemon) handleCWD(chatID, msgID, sk string, args []string) {
+	var sess *session.Session
+	if len(args) == 0 {
+		sess = d.activeSession(chatID, msgID, sk)
+	} else {
+		cwd := strings.Join(args, " ")
+		sess = d.configure(chatID, msgID, sk, settingsPatch{CWD: &cwd})
+	}
+	if sess != nil {
+		d.sendMessage(chatID, msgID, fmt.Sprintf("📂 <code>%s</code>", html.EscapeString(pathutil.TildePathsInText(sess.CWD))))
+	}
+}
+
+func (d *daemon) handleName(chatID, msgID, sk string, args []string) {
+	if len(args) == 0 {
+		d.sendMessage(chatID, msgID, "Использование: /name <имя>")
 		return
 	}
-	if resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend()) != "claude" {
-		d.sendMessage(chatID, msgID, "TTY (только claude)")
-		return
+	name := strings.Join(args, " ")
+	if d.configure(chatID, msgID, sk, settingsPatch{Name: &name}) != nil {
+		d.sendMessage(chatID, msgID, d.sessionsText(sk))
 	}
-	if d.isSessionBusy(sk, sess.KlaxID) {
-		d.sendMessage(chatID, msgID, sessionBusyText)
-		return
-	}
-	on := mode == "on"
-	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-		def.TTY = on
-	})
-	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-		sess.TTY = on
-	})
-	if sess == nil {
-		return
-	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
 }
 
 func (d *daemon) handleVerboseSet(chatID, msgID, sk, mode string) {
@@ -337,7 +258,9 @@ func (d *daemon) handleVerboseSet(chatID, msgID, sk, mode string) {
 		d.sendMessage(chatID, msgID, d.verboseText(chatID))
 		return
 	}
-	d.setGroupVerbose(chatID, mode == "on")
+	if !d.changeGroup(chatID, msgID, chatID, func(g *groupMode, _ *bool) { g.verbose = mode == "on" }) {
+		return
+	}
 	if sess == nil {
 		d.sendMessage(chatID, msgID, d.verboseText(chatID))
 		return
@@ -358,7 +281,11 @@ func (d *daemon) handleAttachmentsSet(chatID, msgID, sk, mode string) {
 		d.sendMessage(chatID, msgID, d.attachmentsText(chatID))
 		return
 	}
-	d.setGroupAttachmentMode(chatID, mode)
+	if err := d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) { def.GroupAttachmentMode = mode }); err != nil {
+		log.Printf("save attachment mode (%s): %v", sk, err)
+		d.sendMessage(chatID, msgID, saveFailedText)
+		return
+	}
 	sess := d.store.Active(sk)
 	if sess == nil {
 		d.sendMessage(chatID, msgID, d.attachmentsText(chatID))
@@ -373,13 +300,16 @@ func (d *daemon) handleSessionSwitch(chatID, msgID, sk, n string) {
 		d.sendMessage(chatID, msgID, fmt.Sprintf("Нет сессии #%s", n))
 		return
 	}
-	sess := d.store.Switch(sk, idx-1)
-	if sess == nil {
+	sess, err := d.store.Switch(sk, idx-1)
+	switch {
+	case errors.Is(err, session.ErrSessionNotFound):
 		d.sendMessage(chatID, msgID, fmt.Sprintf("Нет сессии #%d", idx))
-		return
+	case err != nil:
+		log.Printf("switch session (%s): %v", sk, err)
+		d.sendMessage(chatID, msgID, "❌ Не удалось сохранить выбор сессии.")
+	default:
+		d.sendMessage(chatID, msgID, d.sessionCard("📌 Сессия", chatID, sk, sess, d.sessionsText(sk)))
 	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, sessionSwitchedText(d.cfg, chatID, d.scopeDefaults(sk), sess, d.sessionsText(sk)))
 }
 
 func (d *daemon) handleSessionDelete(chatID, msgID, sk, n string) {
@@ -411,42 +341,39 @@ func (d *daemon) handleSessionDelete(chatID, msgID, sk, n string) {
 	d.sendMessage(chatID, msgID, d.cleanupText(sk))
 }
 
-// sessionNameArg returns the session name from command args, defaulting to
-// "session" when none was given. Shared by /new and /nuke.
-func sessionNameArg(args []string) string {
+// addSession creates a session for a command and makes it active. nil means it was not saved and the
+// chat has been told.
+func (d *daemon) addSession(chatID, msgID, sk, name string) *session.Session {
+	sess, err := d.createSession(sk, chatID, settingsPatch{Name: &name})
+	if err != nil {
+		d.sendMessage(chatID, msgID, "❌ Не удалось сохранить новую сессию.")
+	}
+	return sess
+}
+
+// handleNew creates a session; /nuke then deletes every other one of the chat.
+func (d *daemon) handleNew(chatID, msgID, sk string, args []string, nuke bool) {
+	name := "session"
 	if len(args) > 0 {
-		return strings.Join(args, " ")
+		name = strings.Join(args, " ")
 	}
-	return "session"
-}
-
-// createSession resolves the chat's CWD and scope defaults and creates a new
-// active session. Shared by /new and /nuke.
-func (d *daemon) createSession(chatID, sk, name string) (*session.Session, *session.ScopeDefaults) {
-	cwd := d.defaultSessionCWD(chatID, sk)
-	def := d.scopeDefaults(sk)
-	sess := d.store.New(sk, name, cwd, *def)
-	return sess, def
-}
-
-// defaultSessionCWD resolves the working directory a fresh session would inherit
-// (explicit /cwd default → chat cwd → user default → config default → home), so
-// the "new session" draft dialog can preview the same value createSession would use.
-func (d *daemon) defaultSessionCWD(chatID, sk string) string {
-	if cwd := d.scopeDefaults(sk).CWD; cwd != "" {
-		return cwd
+	sess := d.addSession(chatID, msgID, sk, name)
+	if sess == nil {
+		return
 	}
-	cwd := d.sessionCWD(chatID)
-	if cwd == "" {
-		cwd = d.userDefaultCWD(sk)
+	text := d.sessionCard("✅ Новая сессия", chatID, sk, sess, "Настроить: /settings")
+	if nuke {
+		deleted, aborted, err := d.deleteInactiveSessions(sk)
+		text += fmt.Sprintf("\n\n💥 Снесено сессий: %d", deleted)
+		if aborted > 0 {
+			text += fmt.Sprintf("\n❌ Прервано занятых: %d", aborted)
+		}
+		if err != nil {
+			log.Printf("delete inactive sessions: %v", err)
+			text += "\n❌ Не удалось сохранить удаление остальных сессий."
+		}
 	}
-	if cwd == "" {
-		cwd = d.cfg.DefaultCWD
-	}
-	if cwd == "" {
-		cwd, _ = os.UserHomeDir()
-	}
-	return cwd
+	d.sendMessage(chatID, msgID, text)
 }
 
 // deleteInactiveSessions persists removal of each inactive session before aborting
@@ -470,318 +397,152 @@ func (d *daemon) deleteInactiveSessions(sk string) (deleted, aborted int, err er
 	return deleted, aborted, nil
 }
 
-func (d *daemon) handleCommand(chatID, msgID, text string) {
+// parseCommand splits a command into its name — lowercase, without the @botname suffix (e.g.
+// /sessions@klax_bot → /sessions) — and arguments; menu shortcuts become the command they stand for.
+func parseCommand(text string) (string, []string) {
 	parts := strings.Fields(text)
-	cmd := parts[0]
-	// Strip @botname suffix (e.g. /sessions@klax_bot → /sessions)
-	if at := strings.Index(cmd, "@"); at != -1 {
-		cmd = cmd[:at]
-	}
+	cmd, _, _ := strings.Cut(parts[0], "@")
 	lower := strings.ToLower(cmd)
 	if strings.HasPrefix(lower, "/m_") && lower != "/m_default" && lower != "/m_update" {
-		cmd = "/m_" + cmd[len("/m_"):]
+		cmd = "/m_" + cmd[len("/m_"):] // a model alias keeps its case
 	} else {
 		cmd = lower
 	}
-	args := parts[1:]
-	cmd, args = normalizeCommand(cmd, args)
-	parts = append([]string{cmd}, args...)
+	return normalizeCommand(cmd, parts[1:])
+}
+
+func (d *daemon) handleCommand(chatID, msgID, text string) {
+	cmd, args := parseCommand(text)
 	sk := d.sessionKey(chatID)
+	reply := func(text string) { d.sendMessage(chatID, msgID, text) }
+	option := "" // the word of commands that take one
+	if len(args) > 0 {
+		option = strings.ToLower(args[0])
+	}
 
 	switch cmd {
 	case "/start", "/help", "/h":
-		d.sendMessage(chatID, msgID, helpText())
-
+		reply(helpText())
 	case "/status", "/?":
-		d.sendMessage(chatID, msgID, d.statusText(sk))
-
+		reply(d.statusText(sk))
 	case "/sessions", "/session", "/s":
-		d.sendMessage(chatID, msgID, d.sessionsText(sk))
-
+		reply(d.sessionsText(sk))
 	case "/cleanup":
-		d.sendMessage(chatID, msgID, d.cleanupText(sk))
-
+		reply(d.cleanupText(sk))
 	case "/menu":
-		prefix := transportPrefix(chatID)
-		if prefix != "tg" {
-			d.sendMessage(chatID, msgID, "Команда /menu доступна только в Telegram.")
-			return
-		}
-		bot, ok := d.transports["tg"].(*tg.Bot)
-		if !ok {
-			d.sendMessage(chatID, msgID, "Telegram транспорт недоступен.")
-			return
-		}
-		_, rawID, _ := d.transportFor(chatID)
-		if err := bot.SetMyCommandsForChat(rawID, tgMenuCommands); err != nil {
-			d.sendMessage(chatID, msgID, fmt.Sprintf("Ошибка: %v", err))
-			return
-		}
-		d.sendMessage(chatID, msgID, "✅ Меню установлено.")
-
-	case "/new":
-		sess, def := d.createSession(chatID, sk, sessionNameArg(args))
-		d.saveStore()
-		d.sendMessage(chatID, msgID, sessionCreatedText(d.cfg, chatID, def, sess))
-
-	case "/nuke":
-		name := sessionNameArg(args)
-		def := d.scopeDefaults(sk)
-		sess, err := d.createUISessionAtomic(sk, chatID, uiSettingsPatch{Name: &name})
-		if err != nil {
-			log.Printf("save new session: %v", err)
-			d.sendMessage(chatID, msgID, "❌ Не удалось сохранить новую сессию.")
-			return
-		}
-		deleted, aborted, err := d.deleteInactiveSessions(sk)
-		msg := sessionCreatedText(d.cfg, chatID, def, sess)
-		msg += fmt.Sprintf("\n\n💥 Снесено сессий: %d", deleted)
-		if aborted > 0 {
-			msg += fmt.Sprintf("\n❌ Прервано занятых: %d", aborted)
-		}
-		if err != nil {
-			log.Printf("delete inactive sessions: %v", err)
-			msg += "\n❌ Не удалось сохранить удаление остальных сессий."
-		}
-		d.sendMessage(chatID, msgID, msg)
-
+		d.handleMenu(chatID, msgID)
+	case "/new", "/nuke":
+		d.handleNew(chatID, msgID, sk, args, cmd == "/nuke")
 	case "/name":
-		if len(args) == 0 {
-			d.sendMessage(chatID, msgID, "Использование: /name <имя>")
-			return
-		}
-		sess := d.store.Active(sk)
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
-		}
-		sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-			sess.Name = strings.Join(args, " ")
-		})
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
-		}
-		d.saveStore()
-		d.sendMessage(chatID, msgID, d.sessionsText(sk))
-
+		d.handleName(chatID, msgID, sk, args)
 	case "/cwd":
-		if len(args) == 0 {
-			sess := d.store.Active(sk)
-			if sess != nil {
-				d.sendMessage(chatID, msgID, fmt.Sprintf("📂 <code>%s</code>", html.EscapeString(pathutil.TildePathsInText(sess.CWD))))
-			}
-			return
-		}
-		active := d.store.Active(sk)
-		if active == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
-		}
-		if active.Messages > 0 {
-			d.sendMessage(chatID, msgID, "Рабочую директорию нельзя изменить после первого сообщения.")
-			return
-		}
-		if d.isSessionBusy(sk, active.KlaxID) {
-			d.sendMessage(chatID, msgID, sessionBusyText)
-			return
-		}
-		cwd, err := resolveWorkingDir(strings.Join(args, " "))
-		if err != nil {
-			d.sendMessage(chatID, msgID, fmt.Sprintf("❌ %s", html.EscapeString(err.Error())))
-			return
-		}
-		// Re-check Messages==0 atomically with the write: a message could have started
-		// and finished running between the snapshot check above and this call.
-		sess, ok := d.store.SetCWDIfMessages0(sk, active.KlaxID, cwd)
-		if !ok {
-			d.sendMessage(chatID, msgID, "Рабочую директорию нельзя изменить после первого сообщения.")
-			return
-		}
-		d.saveStore()
-		d.sendMessage(chatID, msgID, fmt.Sprintf("📂 <code>%s</code>", html.EscapeString(pathutil.TildePathsInText(sess.CWD))))
-
+		d.handleCWD(chatID, msgID, sk, args)
 	case "/model", "/models", "/m":
-		sess := d.store.Active(sk)
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
-		}
-		if len(args) > 0 {
-			d.handleModelSet(chatID, msgID, sk, args[0])
-			return
-		}
-		d.sendMessage(chatID, msgID, d.modelText(sk, sess))
-
+		d.handleModel(chatID, msgID, sk, args)
 	case "/think", "/thinking", "/t":
-		sess := d.store.Active(sk)
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
+		if sess := d.activeSession(chatID, msgID, sk); sess != nil {
+			reply(d.thinkText(sk, sess))
 		}
-		d.sendMessage(chatID, msgID, d.thinkText(sk, sess))
-
-	case "/tty":
-		mode := ""
-		if len(args) > 0 {
-			mode = strings.ToLower(args[0])
-		}
-		d.handleTTYSet(chatID, msgID, sk, mode)
-
 	case "/verbose":
-		mode := ""
-		if len(args) > 0 {
-			mode = strings.ToLower(args[0])
-		}
-		d.handleVerboseSet(chatID, msgID, sk, mode)
-
+		d.handleVerboseSet(chatID, msgID, sk, option)
 	case "/attachments":
-		mode := ""
-		if len(args) > 0 {
-			mode = strings.ToLower(args[0])
-		}
-		d.handleAttachmentsSet(chatID, msgID, sk, mode)
-
+		d.handleAttachmentsSet(chatID, msgID, sk, option)
 	case "/settings", "/setting":
-		sess := d.store.Active(sk)
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
+		if sess := d.activeSession(chatID, msgID, sk); sess != nil {
+			reply(d.settingsText(chatID, sk, sess))
 		}
-		d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
-
 	case "/groups", "/group", "/g":
-		d.handleGroups(chatID, msgID, parts)
-
+		d.handleGroups(chatID, msgID, args)
 	case "/transports":
-		d.handleTransports(chatID, msgID, parts)
-
+		d.handleTransports(chatID, msgID, args)
 	case "/rich":
-		d.handleRich(chatID, msgID, parts)
-
+		d.handleRich(chatID, msgID, option)
 	case "/backend":
-		name := ""
-		if len(args) > 0 {
-			name = strings.ToLower(args[0])
-		}
-		d.handleBackendSet(chatID, msgID, sk, name)
-
+		d.handleBackend(chatID, msgID, sk, args)
 	case "/update":
 		go func() {
 			text, err := updateText()
 			if err != nil {
-				d.sendMessage(chatID, msgID, fmt.Sprintf("❌ %v", err))
-				return
+				text = fmt.Sprintf("❌ %v", err)
 			}
-			d.sendMessage(chatID, msgID, text)
+			reply(text)
 		}()
-
 	case "/usage":
 		d.handleUsage(chatID, msgID, sk)
-
 	case "/abort":
-		// /abort targets the currently active session — that is the one the
-		// user is interacting with. Background runs in other sessions of the
+		// The session the user is interacting with. Background runs in other sessions of the
 		// same chat keep going; switch to them and /abort there if needed.
-		active := d.store.Active(sk)
-		if active == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
+		active := d.activeSession(chatID, msgID, sk)
+		switch {
+		case active == nil:
+		case d.abortSession(sk, active.KlaxID, false):
+			reply(abortReplyText)
+		default:
+			reply(noActiveSessionMessagesText)
 		}
-		if !d.abortSession(sk, active.KlaxID, false) {
-			d.sendMessage(chatID, msgID, noActiveSessionMessagesText)
-			return
-		}
-		d.sendMessage(chatID, msgID, abortReplyText)
-
 	case "/m_update":
 		d.handleModelsUpdate(chatID, msgID, sk)
-
-	case "/__set_model":
-		if len(args) != 1 {
-			return
+	case "model alias":
+		d.handleModelAlias(chatID, msgID, sk, args[0])
+	case "think level":
+		think := args[0]
+		if think == "default" {
+			think = ""
 		}
-		model := args[0]
-		if model != "default" {
-			sess := d.store.Active(sk)
-			backend := effectiveBackendName(d.cfg, d.scopeDefaults(sk), sess)
-			resolved, ok := resolveModelCommand(d.modelsForBackend(backend), model)
-			if !ok {
-				d.sendMessage(chatID, msgID, "Модель не найдена или команда неоднозначна. Открой /model для актуального списка.")
-				return
-			}
-			model = resolved
-		}
-		d.handleModelSet(chatID, msgID, sk, model)
-
-	case "/__set_think":
-		d.handleThinkSet(chatID, msgID, sk, args[0])
-
-	case "/__switch_session":
+		d.handleRunSetting(chatID, msgID, sk, settingsPatch{Think: &think})
+	case "switch session":
 		d.handleSessionSwitch(chatID, msgID, sk, args[0])
-
-	case "/__delete_session":
+	case "delete session":
 		d.handleSessionDelete(chatID, msgID, sk, args[0])
-
-	case "/__install_version":
-		tag := tagFromAlias(args[0])
-		go d.runChatOp(chatID, msgID, "fallback "+tag, fmt.Sprintf("⏳ Устанавливаю %s...", tag))
-
+	case "install version":
+		go d.installVersion(chatID, msgID, tagFromAlias(args[0]))
 	default:
-		d.sendMessage(chatID, msgID, fmt.Sprintf("Неизвестная команда: %s\nНапиши /help", cmd))
+		reply(fmt.Sprintf("Неизвестная команда: %s\nНапиши /help", cmd))
 	}
 }
 
-func (d *daemon) handleGroups(chatID, msgID string, parts []string) {
+func (d *daemon) handleGroups(chatID, msgID string, args []string) {
 	// /groups — list all enabled group chats
-	if len(parts) < 2 {
+	if len(args) == 0 {
 		d.sendMessage(chatID, msgID, d.groupsText())
 		return
 	}
-	switch strings.ToLower(parts[1]) {
+	sk := d.sessionKey(chatID)
+	switch strings.ToLower(args[0]) {
 	case "on":
 		if !isGroupChatID(chatID) {
 			d.sendMessage(chatID, msgID, "❌ Команда /groups on работает только в групповых чатах.")
 			return
 		}
-		sk := d.sessionKey(chatID)
 		cwd := d.defaultSessionCWD(chatID, sk)
 		if cwd == "" {
 			d.sendMessage(chatID, msgID, "❌ Не удалось определить директорию группы.")
 			return
 		}
-		d.enableGroupChat(chatID, cwd)
-		// Create a fresh session for group mode with the correct CWD, unless the
-		// CURRENTLY ACTIVE session already has it — checking any historical (now
-		// inactive) session here would leave an unrelated active session in place
-		// while the group registry points elsewhere, a divergence nothing would
-		// ever reconcile afterward (Store no longer re-derives an active session's
-		// CWD on its own).
-		active := d.store.Active(sk)
-		if active == nil || active.CWD != cwd {
-			d.store.New(sk, "group", cwd, *d.scopeDefaults(sk))
-		}
-		d.saveStore()
+		// The group gets a fresh session with the correct CWD, unless the CURRENTLY ACTIVE one
+		// already has it: any other session would show the group an unrelated conversation. So the
+		// session comes first, and the mode goes on when it is there.
 		sess := d.store.Active(sk)
-		if sess == nil {
-			d.sendMessage(chatID, msgID, "Нет активной сессии")
-			return
-		}
-		d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
-	case "off":
-		target := chatID
-		if len(parts) >= 3 {
-			target = parts[2]
-		}
-		d.disableGroupChat(target)
-		if target == chatID && isGroupChatID(chatID) {
-			sk := d.sessionKey(chatID)
-			sess := d.store.Active(sk)
-			if sess == nil {
-				d.sendMessage(chatID, msgID, "Нет активной сессии")
+		if sess == nil || sess.CWD != cwd {
+			if sess = d.addSession(chatID, msgID, sk, "group"); sess == nil {
 				return
 			}
+		}
+		if d.changeGroup(chatID, msgID, chatID, func(g *groupMode, on *bool) { g.cwd, *on = cwd, true }) {
 			d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
+		}
+	case "off":
+		target := chatID
+		if len(args) > 1 {
+			target = args[1]
+		}
+		if !d.changeGroup(chatID, msgID, target, func(_ *groupMode, on *bool) { *on = false }) {
+			return
+		}
+		if target == chatID && isGroupChatID(chatID) {
+			if sess := d.activeSession(chatID, msgID, sk); sess != nil {
+				d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
+			}
 			return
 		}
 		d.sendMessage(chatID, msgID, fmt.Sprintf("❌ Режим группы выключен: <code>%s</code>", html.EscapeString(target)))
@@ -790,91 +551,55 @@ func (d *daemon) handleGroups(chatID, msgID string, parts []string) {
 	}
 }
 
-func (d *daemon) groupsText() string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.groupChats) == 0 {
-		return "Нет активных групп."
-	}
-	keys := make([]string, 0, len(d.groupChats))
-	for id := range d.groupChats {
-		keys = append(keys, id)
-	}
-	sort.Strings(keys)
-	var sb strings.Builder
-	sb.WriteString("Группы:\n")
-	for _, id := range keys {
-		verbose := "on"
-		if enabled, ok := d.groupVerb[id]; ok && !enabled {
-			verbose = "off"
-		}
-		sb.WriteString(fmt.Sprintf("- <code>%s</code>\n  📂 <code>%s</code>\n  🗣 verbose: <code>%s</code>\n", html.EscapeString(id), html.EscapeString(pathutil.TildePathsInText(d.groupChats[id])), verbose))
-	}
-	return sb.String()
-}
+const transportsUsage = "Использование: /transports [on|off <tg|max|vk|ym>]"
 
-func (d *daemon) handleTransports(chatID, msgID string, parts []string) {
-	// /transports — list
-	if len(parts) == 1 {
+// handleTransports lists the messengers or turns one on or off: /transports [on|off <name>].
+func (d *daemon) handleTransports(chatID, msgID string, args []string) {
+	if len(args) == 0 {
 		d.sendPlain(chatID, msgID, d.transportsText())
 		return
 	}
-
-	// /transports on|off <name>
-	if len(parts) == 3 {
-		action := strings.ToLower(parts[1])
-		name := strings.ToLower(parts[2])
-
-		// Normalize aliases
-		switch name {
-		case "max":
-			name = "mx"
-		case "telegram":
-			name = "tg"
-		case "yandex":
-			name = "ym"
-		}
-
-		// The web UI is a transport for reply delivery but not a pollable
-		// messenger — it is not toggleable here.
-		if name == uiPrefix {
-			d.sendMessage(chatID, msgID, "Транспорт ui не управляется через /transports.")
-			return
-		}
-
-		if _, ok := d.transports[name]; !ok {
-			d.sendMessage(chatID, msgID, fmt.Sprintf("Транспорт %q не настроен.", name))
-			return
-		}
-
-		current := transportPrefix(chatID)
-
-		switch action {
-		case "on":
-			d.mu.Lock()
-			delete(d.disabled, name)
-			d.mu.Unlock()
-			d.saveDisabled()
-			d.connect(name) // revalidate: the transport may never have passed its handshake
-			d.sendPlain(chatID, msgID, d.transportsText())
-		case "off":
-			if name == current {
-				d.sendMessage(chatID, msgID, "Нельзя отключить транспорт, через который идёт команда.")
-				return
-			}
-			d.stopPoll(name)
-			d.mu.Lock()
-			d.disabled[name] = true
-			d.mu.Unlock()
-			d.saveDisabled()
-			d.sendPlain(chatID, msgID, d.transportsText())
-		default:
-			d.sendMessage(chatID, msgID, "Использование: /transports [on|off <tg|max|vk|ym>]")
-		}
+	if len(args) != 2 {
+		d.sendMessage(chatID, msgID, transportsUsage)
 		return
 	}
-
-	d.sendMessage(chatID, msgID, "Использование: /transports [on|off <tg|max|vk>]")
+	name := strings.ToLower(args[1])
+	switch name {
+	case "max":
+		name = "mx"
+	case "telegram":
+		name = "tg"
+	case "yandex":
+		name = "ym"
+	}
+	// The web UI is a transport for reply delivery but not a pollable
+	// messenger — it is not toggleable here.
+	if name == uiPrefix {
+		d.sendMessage(chatID, msgID, "Транспорт ui не управляется через /transports.")
+		return
+	}
+	if _, ok := d.channels[name]; !ok {
+		d.sendMessage(chatID, msgID, fmt.Sprintf("Транспорт %q не настроен.", name))
+		return
+	}
+	switch strings.ToLower(args[0]) {
+	case "on":
+		d.mu.Lock()
+		delete(d.disabled, name)
+		d.mu.Unlock()
+		d.connect(name) // revalidate: the transport may never have passed its handshake
+	case "off":
+		if name == transportPrefix(chatID) {
+			d.sendMessage(chatID, msgID, "Нельзя отключить транспорт, через который идёт команда.")
+			return
+		}
+		d.disconnect(name)
+	default:
+		d.sendMessage(chatID, msgID, transportsUsage)
+		return
+	}
+	d.saveDisabled()
+	d.sendPlain(chatID, msgID, d.transportsText())
 }
 
 func (d *daemon) transportsText() string {
@@ -882,8 +607,8 @@ func (d *daemon) transportsText() string {
 	defer d.mu.Unlock()
 	var sb strings.Builder
 	sb.WriteString("Транспорты:\n")
-	for _, name := range transportOrder {
-		if _, ok := d.transports[name]; !ok {
+	for _, name := range messengers {
+		if _, ok := d.channels[name]; !ok {
 			continue
 		}
 		if d.disabled[name] {
@@ -895,49 +620,35 @@ func (d *daemon) transportsText() string {
 	return sb.String()
 }
 
-// runChatOp sends a progress message, runs the given klax subcommand,
-// and edits the progress message with the result.
-func (d *daemon) runChatOp(chatID, msgID, subcmd, progressText string) {
-	t, _, fmtStr := d.transportFor(chatID)
+// installVersion installs a release and ends its progress message with the outcome.
+func (d *daemon) installVersion(chatID, msgID, tag string) {
+	t, _, format := d.transportFor(chatID)
 	if t == nil {
 		return
 	}
-
-	ctx, cancel := withDeliveryTimeout(context.Background())
-	defer cancel()
-
-	chain, err := d.syncMessageChain(ctx, chatID, msgID, nil, progressText, fmtStr)
+	progress := fmt.Sprintf("⏳ Устанавливаю %s...", tag)
+	chain, err := d.syncFinalMessageChainChunks(chatID, msgID, nil, []string{progress}, format)
 	if err != nil {
 		return
 	}
-
 	bin, _ := os.Executable()
-	args := strings.Fields(subcmd)
-	cmd := exec.Command(bin, args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	outcome := "✅ Релизная версия установлена, перезапускаюсь..."
+	if out, err := exec.Command(bin, "fallback", tag).CombinedOutput(); err != nil {
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		detail := lines[len(lines)-1]
-		_, _ = d.syncMessageChain(ctx, chatID, msgID, chain, fmt.Sprintf("%s\n❌ %s", progressText, detail), "")
-		return
+		outcome = "❌ " + lines[len(lines)-1]
 	}
-
-	if strings.HasPrefix(subcmd, "fallback") {
-		_, _ = d.syncMessageChain(ctx, chatID, msgID, chain, progressText+"\n✅ Релизная версия установлена, перезапускаюсь...", "")
-	} else {
-		_, _ = d.syncMessageChain(ctx, chatID, msgID, chain, progressText+"\n✅ Обновлено, перезапускаюсь...", "")
-	}
+	_, _ = d.syncFinalMessageChainChunks(chatID, msgID, chain, []string{progress + "\n" + outcome}, "")
 }
 
 // saveDisabled persists the disabled transports set to config.
 func (d *daemon) saveDisabled() {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	list := make([]string, 0, len(d.disabled))
 	for name := range d.disabled {
 		list = append(list, name)
 	}
 	sort.Strings(list)
-	d.mu.Unlock()
 	d.cfg.DisabledTransports = list
 	if err := config.Save(d.cfg); err != nil {
 		log.Printf("save config: %v", err)
@@ -947,21 +658,16 @@ func (d *daemon) saveDisabled() {
 // handleRich toggles Rich Message formatting for Telegram. It is a global setting
 // (not per-session, not per-chat): all Telegram replies switch between Rich HTML
 // (sendRichMessage) and legacy parse_mode=HTML. MAX/VK are unaffected.
-func (d *daemon) handleRich(chatID, msgID string, parts []string) {
-	if len(parts) < 2 {
-		d.sendPlain(chatID, msgID, d.richStatusText())
-		return
-	}
-	switch strings.ToLower(parts[1]) {
-	case "on":
-		d.setRich(true)
-		d.sendPlain(chatID, msgID, d.richStatusText())
-	case "off":
-		d.setRich(false)
-		d.sendPlain(chatID, msgID, d.richStatusText())
+func (d *daemon) handleRich(chatID, msgID, option string) {
+	switch option {
+	case "on", "off":
+		d.setRich(option == "on")
+	case "":
 	default:
 		d.sendMessage(chatID, msgID, "Использование: /rich [on|off]")
+		return
 	}
+	d.sendPlain(chatID, msgID, d.richStatusText())
 }
 
 func (d *daemon) setRich(v bool) {

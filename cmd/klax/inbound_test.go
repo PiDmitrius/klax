@@ -1,0 +1,185 @@
+package main
+
+import (
+	"encoding/base64"
+	"strings"
+	"testing"
+
+	"github.com/PiDmitrius/klax/internal/session"
+)
+
+func newStoreWithChat(sk string, names ...string) *session.Store {
+	st := &session.Store{
+		Chats: make(map[string]*session.ChatSessions),
+		Scope: make(map[string]*session.ScopeDefaults),
+	}
+	for _, n := range names {
+		addSession(st, sk, n, "/tmp", session.ScopeDefaults{})
+	}
+	return st
+}
+
+// A UI tab can address a stale session; enqueueToSession must reject a missing
+// target with a clear error instead of silently falling back to the active one.
+func TestEnqueueToSessionRejectsMissingTarget(t *testing.T) {
+	tp := &fakeTransport{}
+	d := newTestDeliveryDaemon(tp)
+	d.store = newStoreWithChat("tg:1", "one")
+	d.runners = make(map[runnerKey]*sessionRunner)
+
+	d.enqueueToSession("tg:1", "100", "hi", nil, "s99999", "")
+
+	if len(d.runners) != 0 {
+		t.Fatalf("missing target must not create a runner, got %d", len(d.runners))
+	}
+	var delivered string
+	for _, c := range tp.sendLog {
+		delivered += c.text
+	}
+	if !strings.Contains(delivered, "не найдена") {
+		t.Fatalf("expected a 'не найдена' rejection, got %q", delivered)
+	}
+}
+
+// targetCreated > 0 binds to exactly that session even when it is not the active
+// one — the property that lets every UI tab run independently. The target runner
+// is pre-seeded as processing so the spawned queue pump returns at its guard and
+// no real backend runs.
+func TestEnqueueToSessionBindsExplicitTarget(t *testing.T) {
+	tp := &fakeTransport{}
+	d := newTestDeliveryDaemon(tp)
+	d.store = newStoreWithChat("tg:1", "active", "other")
+	d.runners = make(map[runnerKey]*sessionRunner)
+
+	var targetKlaxID, activeKlaxID string
+	for _, s := range d.store.SessionsFor("tg:1") {
+		if s.Active {
+			activeKlaxID = s.KlaxID
+		} else {
+			targetKlaxID = s.KlaxID
+		}
+	}
+	if targetKlaxID == "" || activeKlaxID == "" || targetKlaxID == activeKlaxID {
+		t.Fatalf("setup: need a distinct active/target pair, got active=%s target=%s", activeKlaxID, targetKlaxID)
+	}
+
+	sr := d.getRunner("tg:1", targetKlaxID)
+	sr.processing = true
+
+	d.enqueueToSession("tg:1", "100", "hi", nil, targetKlaxID, "")
+
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	if len(sr.queue) != 1 {
+		t.Fatalf("expected 1 queued message on the target runner, got %d", len(sr.queue))
+	}
+	if sr.queue[0].klaxID != targetKlaxID {
+		t.Fatalf("message bound to %s, want explicit target %s (not active %s)", sr.queue[0].klaxID, targetKlaxID, activeKlaxID)
+	}
+}
+
+// A mapped messenger DM lands in the durable log; the read model (the live channel's source)
+// renders it as the user's bubble with the original text.
+func TestEnqueueToSessionRendersMessengerDMInReadModel(t *testing.T) {
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	tp := &fakeTransport{}
+	d := newTestDeliveryDaemon(tp)
+	d.identities = map[string]string{"tg:1": "alice"} // tg:1 -> user:alice (a mapped DM)
+	d.store = newStoreWithChat("user:alice", "one")
+	d.runners = make(map[runnerKey]*sessionRunner)
+	d.uiHub = newUIHub()
+
+	sess := d.store.SessionsFor("user:alice")[0]
+	klaxID := sess.KlaxID
+	// Pre-seed the runner as processing so the spawned queue pump returns at its
+	// guard and no real backend runs.
+	d.getRunner("user:alice", klaxID).processing = true
+
+	d.enqueueToSession("tg:1", "100", "hi there", nil, klaxID, "") // mapped messenger DM: no nonce
+
+	found := false
+	model, _ := d.readModelBuild("user:alice", sess)
+	for _, ut := range model.rows {
+		if ut.Role == "user" && ut.Text == "hi there" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("messenger DM not rendered as the user's bubble in the read model")
+	}
+}
+
+// An inbound image the user sends lands in the durable log and the read model (the live channel's
+// source) renders it as a markdown image — never the 📎 file fallback.
+func TestEnqueueToSessionRendersInboundImageAsMarkdown(t *testing.T) {
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	tp := &fakeTransport{}
+	d := newTestDeliveryDaemon(tp)
+	d.identities = map[string]string{"tg:1": "alice"} // tg:1 -> user:alice (a mapped DM)
+	d.store = newStoreWithChat("user:alice", "one")
+	d.runners = make(map[runnerKey]*sessionRunner)
+	d.uiHub = newUIHub()
+
+	sess := d.store.SessionsFor("user:alice")[0]
+	klaxID := sess.KlaxID
+	d.getRunner("user:alice", klaxID).processing = true
+
+	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP8z8DAwMAAAAYIAQHLR3Z1AAAAAElFTkSuQmCC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.enqueueToSession("tg:1", "100", "", []attachment{{filename: "image.png", data: png}}, klaxID, "")
+
+	found := false
+	model, _ := d.readModelBuild("user:alice", sess)
+	for _, ut := range model.rows {
+		if ut.Role != "user" {
+			continue
+		}
+		if strings.Contains(ut.Text, "📎") {
+			t.Fatalf("image attachment rendered as file fallback: %q", ut.Text)
+		}
+		if strings.Contains(ut.Text, "KiB") || strings.Contains(ut.Text, " MiB") {
+			t.Fatalf("image attachment must not show a file size: %q", ut.Text)
+		}
+		if strings.Contains(ut.Text, "![image.png](/api/file?ref=") && strings.Contains(ut.Text, "&w=2&h=1)") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("inbound image was not rendered as a markdown image in the read model")
+	}
+}
+
+// Aborting a session marks every still-queued turn err in the durable log; the read model (which
+// the live channel publishes) then renders both as error turns — no live error event needed.
+func TestAbortSessionMarksQueuedTurnsErrInReadModel(t *testing.T) {
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	tp := &fakeTransport{}
+	d := newTestDeliveryDaemon(tp)
+	d.identities = map[string]string{"tg:1": "alice"} // tg:1 -> user:alice (a mapped DM)
+	d.store = newStoreWithChat("user:alice", "one")
+	d.runners = make(map[runnerKey]*sessionRunner)
+	d.uiHub = newUIHub()
+
+	sess := d.store.SessionsFor("user:alice")[0]
+	klaxID := sess.KlaxID
+	d.getRunner("user:alice", klaxID).processing = true
+	d.enqueueToSession("tg:1", "100", "one", nil, klaxID, "")
+	d.enqueueToSession("tg:1", "101", "two", nil, klaxID, "")
+
+	if !d.abortSession("user:alice", klaxID, false) {
+		t.Fatal("abortSession returned false for queued turns")
+	}
+
+	errs := 0
+	model, _ := d.readModelBuild("user:alice", sess)
+	for _, ut := range model.rows {
+		if ut.State == "err" {
+			errs++
+		}
+	}
+	if errs != 2 {
+		t.Fatalf("aborted queued turns rendered err = %d, want 2", errs)
+	}
+}

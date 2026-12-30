@@ -10,7 +10,7 @@ function harness(){
   const requests = [], painted = [], statuses = [], focused = [];
   const context = vm.createContext({
     ...still, TurnModel, ordLess, cursorEpoch, cursorSeq, console, setTimeout, clearTimeout, AbortController,
-    api: url => new Promise(resolve => requests.push({ url, resolve })),
+    api: url => new Promise(resolve => requests.push({ url, resolve })), post: url => context.api(url),
     parsePos: () => 0,
     selectionInLog: () => false, saveSelection: () => null, restoreSelection(){},
     writeHash() {}, storageKey: () => "session", setHome() {},
@@ -18,25 +18,25 @@ function harness(){
     document: { visibilityState: "visible", getElementById: () => null },
     painted, statuses, focused,
   });
-  const source = readFileSync(new URL("./app.js", import.meta.url), "utf8")
-    .replace(/^import .*;\n/gm, "")
-    .split('\nconst modules = mountLayout(')[0];
+  const source = ["sessions.js", "chat.js"].map(name => readFileSync(new URL(name, import.meta.url), "utf8")
+    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "")).join("\n");
   vm.runInContext(source + `
-    const chat = new Chat({querySelector: s => document.getElementById(s.slice(1))}, () => refreshStrip());
+    const strip = () => painted.push(["tab", chat.active]);
+    const sessions = new Sessions({onCounts: strip});
+    const chat = sessions.chat = new Chat({querySelector: s => document.getElementById(s.slice(1))}, sessions, {onSelect: strip, onCounts: strip});
     chat.editor = {input:null, saveDraft(){}, loadDraft(){}};
-    sessionList = ["1", "2", "3"].map(id => ({ klax_id: id }));
-    after = "1.0";
-    loaded[1] = true;
+    globalThis.setSessions = ids => sessions.adopt(ids.map(id => ({ klax_id: id })));
+    setSessions(["1", "2", "3"]);
+    sessions.at = "1.0";
+    sessions.of("1").loaded = true;
     chat.rememberScroll = () => {};
     chat.restoreScroll = () => {};
-    refreshStrip = () => painted.push(["tab", chat.active]);
     chat.focusComposer = () => focused.push(chat.active);
     chat.showTranscriptStatus = (message = "", retry = false) => statuses.push([chat.active, message, retry]);
-    chat.rerenderStructural = klaxId => { if(klaxId === chat.active && loaded[klaxId]) painted.push(["log", klaxId]); };
+    chat.rerenderStructural = klaxId => { if(klaxId === chat.active && sessions.of(klaxId).loaded) painted.push(["log", klaxId]); };
     globalThis.select = chat.selectSession.bind(chat);
-    globalThis.ready = klaxId => !!loaded[klaxId];
-    globalThis.read = klaxId => readThrough[klaxId];
-    globalThis.setSessions = ids => { sessionList = ids.map(id => ({ klax_id: id })); };
+    globalThis.ready = klaxId => sessions.of(klaxId).loaded;
+    globalThis.read = klaxId => sessions.of(klaxId).read;
   `, context);
   const respond = (index, { ok = true, more = false } = {}) => {
     requests[index].resolve({ ok, status: ok ? 200 : 503,
@@ -129,15 +129,15 @@ test("separate timelines keep their scroll, draft and action target across a sel
   const { context } = harness();
   const Chat = vm.runInContext("Chat", context);
   const calls = [];
-  context.api = async (path, opts) => {
-    calls.push([path, JSON.parse(opts.body)]);
+  context.post = async (path, body) => {
+    calls.push([path, { ...body }]);
     return {ok:true};
   };
   context.isReadOnly = () => false;
-  vm.runInContext("loaded[2] = loaded[3] = true", context);
+  const sessions = vm.runInContext("sessions.of('2').loaded = sessions.of('3').loaded = true; sessions", context);
   function open(){
     const log = {scrollTop:0, scrollHeight:900, clientHeight:400};
-    const view = new Chat({querySelector: s => s==="#log" ? log : null}, () => {});
+    const view = new Chat({querySelector: s => s==="#log" ? log : null}, sessions, {onSelect(){}, onCounts(){}});
     const drafts = new Map(), input = {value:""};
     view.editor = {
       input,

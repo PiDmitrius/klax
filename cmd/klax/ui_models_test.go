@@ -11,7 +11,6 @@ import (
 
 	"github.com/PiDmitrius/klax/internal/modelcatalog"
 	"github.com/PiDmitrius/klax/internal/session"
-	"github.com/PiDmitrius/klax/internal/transport"
 )
 
 func TestModelRefreshFeedsAllSelectorsAndKeepsSelection(t *testing.T) {
@@ -46,7 +45,7 @@ cat >/dev/null
 	if !ok || settings.ModelRequested != "opus" || len(settings.Models) != 1 || settings.Models[0].Value != "new-model[1m]" || settings.Models[0].Label != "new-model[1m]" {
 		t.Fatal(settings)
 	}
-	draft := f.d.uiDraftSettings("user:test", f.s.chatID("test"), "claude")
+	draft := f.d.uiDraftSettings("user:test", "ui:test", "claude")
 	if len(draft.Models) != 1 || draft.Models[0].Value != settings.Models[0].Value {
 		t.Fatal(draft)
 	}
@@ -55,13 +54,13 @@ cat >/dev/null
 	if !strings.Contains(text, "new-model[1m]") || strings.Contains(text, "New &lt;Model&gt;") {
 		t.Fatal(text)
 	}
-	if _, err = f.d.validateSettingsPatch(sess, "claude", false, uiSettingsPatch{ModelRequested: str2("opus")}); err != nil {
+	if _, err = validate(f.d, sess, "claude", false, settingsPatch{ModelRequested: str2("opus")}); err != nil {
 		t.Fatal("existing choice rejected", err)
 	}
-	if _, err = f.d.validateSettingsPatch(sess, "claude", false, uiSettingsPatch{ModelRequested: str2("new-model[1m]")}); err != nil {
+	if _, err = validate(f.d, sess, "claude", false, settingsPatch{ModelRequested: str2("new-model[1m]")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.d.validateSettingsPatch(sess, "codex", false, uiSettingsPatch{ModelRequested: str2("new-model[1m]")}); err == nil {
+	if _, err = validate(f.d, sess, "codex", false, settingsPatch{ModelRequested: str2("new-model[1m]")}); err == nil {
 		t.Fatal("backend catalogs mixed")
 	}
 	selected := f.d.modelsForBackend("claude")[0]
@@ -130,9 +129,9 @@ cat >/dev/null
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", filepath.Dir(bin)+":"+os.Getenv("PATH"))
-			chatID := f.s.chatID("test")
+			chatID := "ui:test"
 			tr := &fakeTransport{}
-			f.d.transports = map[string]transport.Transport{"ui": tr}
+			f.d.channels = map[string]channel{uiPrefix: {Transport: tr}}
 			delivery := newTestDeliveryDaemon(tr)
 			f.d.chatEvents = delivery.chatEvents
 			f.d.sendPause = delivery.sendPause
@@ -193,16 +192,16 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if len(view.Models[0].ThinkLevels) != 3 || view.Models[0].ThinkLevels[0] != "low" {
 				t.Fatal(view.Models)
 			}
-			draft := f.d.uiDraftSettings("user:test", f.s.chatID("test"), backend)
+			draft := f.d.uiDraftSettings("user:test", "ui:test", backend)
 			if len(draft.Models[0].ThinkLevels) != 3 {
 				t.Fatal(draft.Models)
 			}
-			chatID := f.s.chatID("test")
+			chatID := "ui:test"
 			f.d.handleCommand(chatID, "", "/t_ultra")
 			if got := f.d.store.Get("user:test", f.klaxID).Think; got != "ultra" {
 				t.Fatal(got)
 			}
-			if err = f.d.applyUISessionSettings("user:test", f.klaxID, uiSettingsPatch{ModelRequested: str2("small")}); err != nil {
+			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{ModelRequested: str2("small")}, false); err != nil {
 				t.Fatal(err)
 			}
 			sess := f.d.store.Get("user:test", f.klaxID)
@@ -213,7 +212,7 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if !strings.Contains(text, "/t_high") || strings.Contains(text, "/t_ultra") {
 				t.Fatal(text)
 			}
-			if err = f.d.applyUISessionSettings("user:test", f.klaxID, uiSettingsPatch{Think: str2("ultra")}); err == nil {
+			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{Think: str2("ultra")}, false); err == nil {
 				t.Fatal("unsupported effort accepted")
 			}
 			f.d.handleCommand(chatID, "", "/t_ultra")
@@ -257,7 +256,7 @@ func setTestModelCatalog(t *testing.T, d *daemon, models []modelcatalog.Model) {
 func TestModelCommandPreservesCase(t *testing.T) {
 	f := newAPIFixture(t, "", "", "")
 	setTestModelCatalog(t, f.d, []modelcatalog.Model{{Value: "Model-A", Label: "Model-A"}, {Value: "model-a", Label: "model-a"}})
-	f.d.handleCommand(f.s.chatID("test"), "", "/m_Model_A")
+	f.d.handleCommand("ui:test", "", "/m_Model_A")
 	got := f.d.store.Get("user:test", f.klaxID).ModelRequested
 	if got != "Model-A" {
 		t.Fatalf("menu command /m_Model_A selected %q instead of Model-A", got)
@@ -270,14 +269,13 @@ func TestConcurrentModelEffortSettings(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		f.d.store.UpdateSession("user:test", f.klaxID, func(s *session.Session) { s.Backend = "codex"; s.ModelRequested = "large"; s.Think = "high" })
 		start, done := make(chan struct{}), make(chan error, 2)
-		go func() {
+		change := func(p settingsPatch) {
 			<-start
-			done <- f.d.applyUISessionSettingsCore("user:test", f.klaxID, uiSettingsPatch{ModelRequested: str2("small")})
-		}()
-		go func() {
-			<-start
-			done <- f.d.applyUISessionSettingsCore("user:test", f.klaxID, uiSettingsPatch{Think: str2("ultra")})
-		}()
+			_, err := f.d.changeSettings("user:test", f.klaxID, p, false)
+			done <- err
+		}
+		go change(settingsPatch{ModelRequested: str2("small")})
+		go change(settingsPatch{Think: str2("ultra")})
 		close(start)
 		a, b := <-done, <-done
 		s := f.d.store.Get("user:test", f.klaxID)

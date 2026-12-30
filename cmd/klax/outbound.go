@@ -1,13 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"mime"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/PiDmitrius/klax/internal/sessfiles"
 )
@@ -20,31 +23,42 @@ var outLinkRe = regexp.MustCompile(`(!?)\[([^\]]*)\]\(([^)\s]+)\)`)
 // security boundary — confinement does that).
 const maxOutboundFiles = 16
 
+// maxInlineFile is the largest linked file stored while an answer is built. All sessions of the
+// user wait for that build, so a larger file is stored aside.
+const maxInlineFile = 4 << 20
+
+// linkState tells how far the local file links of a text have got; the greatest one counts.
+type linkState int
+
+const (
+	linksFinal   linkState = iota
+	linksRetry             // an outcome could not be recorded: a later build may still publish it
+	linksStoring           // a file is being stored: the text is not to be shown yet
+)
+
 // rewriteOutboundForUI rewrites an agent answer's local file links to /api/file?ref= capability
 // URLs. A link that cannot be confined or snapshotted degrades to its plain label, recorded so that
-// it stays text; published reports whether every link is final, so a caller may keep the result.
-// UI-only.
-func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md string) (out string, published bool) {
+// it stays text. UI-only.
+func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md string) (out string, links linkState) {
 	if d.uiHub == nil || md == "" || !strings.Contains(md, "](") {
-		return md, true
+		return md, linksFinal
 	}
 	// Store first, then liveness: closeSession deletes the session before dropping the runner, so a
 	// missing session here means a concurrent close won.
 	store := d.sessionStore(sk, klaxID)
 	sess := d.store.Get(sk, klaxID)
 	if sess == nil {
-		return md, false
+		return md, linksRetry
 	}
 	roots := []string{sess.CWD}
 	n := 0
-	published = true
 	degrade := func(label string) string {
-		published = false
+		links = max(links, linksRetry)
 		return label
 	}
 	unpublished := func(key, label string) string {
 		if key != "" && store.MarkUnpublished(key) != nil {
-			published = false
+			return degrade(label)
 		}
 		return label
 	}
@@ -58,6 +72,13 @@ func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md strin
 			return label
 		}
 		key, keyOK := outboundKey(turnSeq, href, sess.CWD)
+		link := uiLinkKey{sk: sk, klaxID: klaxID, link: key}
+		aside := d.uiHub.linkAside(link)
+		if aside == linksStoring { // the original may have changed or gone since
+			n++
+			links = linksStoring
+			return label
+		}
 		if keyOK {
 			if stored, ok := store.SourceStored(key); ok {
 				if stored == "" {
@@ -70,28 +91,87 @@ func (d *daemon) rewriteOutboundForUI(sk, klaxID string, turnSeq int64, md strin
 				return degrade(label)
 			}
 		}
+		if aside == linksRetry {
+			return degrade(label)
+		}
 		// Not snapshotted yet: the one point the original is read, and where confinement applies.
 		real, ok := resolveInRoot(href, sess.CWD, roots)
 		if !ok {
 			return unpublished(key, label) // missing / outside any root / malformed: text, never a dead link
 		}
-		stored, fi, err := store.Adopt(filepath.Base(real), real)
+		src, fi, err := openRegular(real)
 		if err != nil {
 			return unpublished(key, label)
 		}
-		// Token, turn mapping and content identity are one durable write, not three.
-		token, err := d.commitLink(store, sk, klaxID, sessfiles.LinkRecord{
-			Blob: stored, Name: sessfiles.DisplayName(stored),
-			ContentType: mime.TypeByExtension(filepath.Ext(stored)),
-			Source:      key, SeenPath: real, SeenInfo: fi,
-		})
+		if fi.Size() > maxInlineFile {
+			n++
+			links = linksStoring
+			d.storeAside(store, link, src)
+			return label
+		}
+		stored, token, err := d.storeLinked(store, link, src)
 		if err != nil {
 			return unpublished(key, label) // a link that cannot be re-resolved later is not published
 		}
 		n++
 		return renderHref(store, stored, token, bang, label)
 	})
-	return out, published
+	return out, links
+}
+
+// openRegular opens a linked file for reading. A pipe is refused: neither its opening nor its reading
+// would end by itself.
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = errors.New("not a regular file: " + path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, fi, nil
+}
+
+// storeLinked snapshots an open linked file, closes it and publishes the snapshot under its link.
+func (d *daemon) storeLinked(store *sessfiles.Store, link uiLinkKey, src *os.File) (stored, token string, err error) {
+	defer src.Close()
+	stored, fi, err := store.Adopt(src)
+	if err != nil {
+		return "", "", err
+	}
+	// Token, turn mapping and content identity are one durable write, not three.
+	token, err = d.commitLink(store, link.sk, link.klaxID, sessfiles.LinkRecord{
+		Blob: stored, Name: sessfiles.DisplayName(stored),
+		ContentType: mime.TypeByExtension(filepath.Ext(stored)),
+		Source:      link.link, SeenPath: src.Name(), SeenInfo: fi,
+	})
+	return stored, token, err
+}
+
+// storeAside stores a linked file in the background, one at a time, and then has the session built
+// again. When not even the outcome can be recorded, the link stays text until klax restarts.
+func (d *daemon) storeAside(store *sessfiles.Store, link uiLinkKey, src *os.File) {
+	h := d.uiHub
+	h.setLinkAside(link, linksStoring)
+	go func() {
+		h.asideMu.Lock()
+		defer h.asideMu.Unlock()
+		_, _, err := d.storeLinked(store, link, src)
+		if err != nil {
+			err = store.MarkUnpublished(link.link)
+		}
+		if err == nil {
+			h.setLinkAside(link, linksFinal)
+		} else {
+			h.setLinkAside(link, linksRetry)
+		}
+		d.broadcastSessions(link.sk)
+	}()
 }
 
 // storedHref renders an already-published blob as its markdown link.

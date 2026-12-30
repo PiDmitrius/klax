@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/PiDmitrius/klax/internal/durable"
 )
 
 // KeyDir is a filesystem-safe, injective directory name for an account key.
@@ -51,7 +53,7 @@ func moveSessionDirs(oldKey, targetKey string, sessions []*Session) error {
 			if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 				return err
 			}
-			if err := syncDir(filepath.Dir(filepath.Dir(dst))); err != nil {
+			if err := durable.SyncDir(filepath.Dir(filepath.Dir(dst))); err != nil {
 				return err
 			}
 			if err := os.Rename(src, dst); err != nil {
@@ -59,19 +61,10 @@ func moveSessionDirs(oldKey, targetKey string, sessions []*Session) error {
 			}
 		}
 		for _, parent := range []string{filepath.Dir(src), filepath.Dir(dst)} {
-			if err := syncDir(parent); err != nil {
+			if err := durable.SyncDir(parent); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
-}
-
-func syncDir(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
 }

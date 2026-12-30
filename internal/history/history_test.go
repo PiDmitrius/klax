@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestTurnAuditSnapshotUsesBoundRecordAndExactBytes(t *testing.T) {
+func TestAuditSessionTurnUsesBoundRecordAndExactBytes(t *testing.T) {
 	lines := []string{
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"previous"}]}}`,
 		`{"type":"user","message":{"content":"current"}}`,
@@ -112,8 +112,7 @@ func TestLatestContextUsesLastAssistantUsage(t *testing.T) {
 	// reported usage (input+cache_read+cache_creation). Earlier messages must not win.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	cwd := "/tmp/proj"
-	dir := filepath.Join(home, ".claude", "projects", encodeProjectDir(cwd))
+	dir := filepath.Join(home, ".claude", "projects", "-tmp-proj")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +121,7 @@ func TestLatestContextUsesLastAssistantUsage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sess-1.jsonl"), []byte(data), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	used, window := LatestContext("claude", "sess-1", cwd)
+	used, window := LatestContext("claude", "sess-1")
 	if used != 208 || window != 0 { // 20+180+8; Claude transcript carries no window
 		t.Fatalf("LatestContext = %d/%d, want 208/0", used, window)
 	}
@@ -371,16 +370,14 @@ func TestReadCodexHistoryToolLabels(t *testing.T) {
 		`{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"search","query":"Codex history tool labels"}}}`,
 		`{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"find_in_page","url":"https://example.com/docs","pattern":"needle"}}}`,
 		`{"type":"response_item","payload":{"type":"web_search_call","action":{"type":"search","queries":["fallback query"]}}}`,
-		`{"type":"item.started","item":{"type":"command_execution","command":"pwd"}}`,
-		`{"type":"item.started","item":{"type":"mcp_tool_call","server":"codex_apps","tool":"github_get_profile"}}`,
 		`{"type":"response_item","payload":{"type":"function_call","name":"wait","arguments":"{\"cell_id\":\"5\"}"}}`,
 	})
 	items, err := readCodex(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 11 {
-		t.Fatalf("want 11 items, got %d: %+v", len(items), items)
+	if len(items) != 9 {
+		t.Fatalf("want 9 items, got %d: %+v", len(items), items)
 	}
 	if tc := items[0].Tools[0]; tc.Name != "Edit" || !strings.Contains(tc.Label, "/tmp/x.txt") {
 		t.Fatalf("patch tool label = %+v", tc)
@@ -406,20 +403,8 @@ func TestReadCodexHistoryToolLabels(t *testing.T) {
 	if tc := items[7].Tools[0]; tc.Name != "WebSearch" || !strings.Contains(tc.Label, "fallback query") {
 		t.Fatalf("web search queries fallback label = %+v", tc)
 	}
-	if tc := items[8].Tools[0]; tc.Name != "Exec" || !strings.Contains(tc.Label, "pwd") {
-		t.Fatalf("item.started command label = %+v", tc)
-	}
-	if tc := items[9].Tools[0]; tc.Name != "MCP" || !strings.Contains(tc.Label, "codex_apps.github_get_profile") {
-		t.Fatalf("item.started mcp label = %+v", tc)
-	}
-	if tc := items[10].Tools[0]; tc.Name != "Wait" || tc.Label != "⏳ Wait" {
+	if tc := items[8].Tools[0]; tc.Name != "Wait" || tc.Label != "⏳ Wait" {
 		t.Fatalf("wait tool label = %+v", tc)
-	}
-}
-
-func TestEncodeProjectDir(t *testing.T) {
-	if got := encodeProjectDir("/home/alice"); got != "-home-alice" {
-		t.Fatalf("encodeProjectDir = %q, want -home-alice", got)
 	}
 }
 

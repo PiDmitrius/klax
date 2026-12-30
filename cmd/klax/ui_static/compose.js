@@ -2,13 +2,13 @@
 // attachments (paperclip / paste / drop, with chips), and send(). The composer never
 // mutates the read model: the server is authoritative, and the sent message appears only
 // when the live event / transcript reports it back. Composer state (text + staged files +
-// retry nonce) is PER SESSION: app.js stashes it on tab switch and restores it on return,
+// retry nonce) is PER SESSION: chat.js stashes it on tab switch and restores it on return,
 // so a draft typed in one tab never shows up in another. One request may be in flight per session;
 // the composer is read-only during it, and only HTTP 204 clears the submitted draft.
 // An attachment is read once, when it is added: its chip and every request show that copy, whatever
 // becomes of the original.
 
-import { api, apiError, attachLimit, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
+import { api, post, apiError, attachLimit, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
 import { MOTION_MS, flow, resize, dissolve } from "./motion.js";
 
 // Phones have no practical Shift+Enter gesture, so their primary coarse pointer changes plain Enter
@@ -335,7 +335,7 @@ export function initCompose(root, deps){
         staged.forEach(f => fd.append("files", f.file, f.name));
         r = await api("/api/send", { method: "POST", body: fd, signal: controller.signal });
       } else {
-        r = await api("/api/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ klax_id: klaxId, text, nonce, read: true }), signal: controller.signal });
+        r = await post("/api/send", { klax_id: klaxId, text, nonce, read: true }, { signal: controller.signal });
       }
       if(controller.signal.aborted) return;
       accepted = r.status === 204;

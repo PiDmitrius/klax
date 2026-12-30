@@ -35,11 +35,7 @@ type ClaudeBackend struct {
 
 func (b *ClaudeBackend) Name() string { return "claude" }
 
-// BuildClaudeArgs assembles the claude CLI flag list for a run, independent of
-// binary resolution and the klax-tty wrapping done in BuildCmd. Kept separate
-// so the tty arg parser can be coupled to the real flag set in a test without
-// the claude binary being installed.
-func BuildClaudeArgs(opts RunOptions) []string {
+func claudeArgs(opts RunOptions) []string {
 	args := []string{
 		"-p",
 		"--output-format", "stream-json",
@@ -54,7 +50,7 @@ func BuildClaudeArgs(opts RunOptions) []string {
 		// double-counting.
 		"--include-partial-messages",
 		// Agent: sub-agent spawn — klax tracks one process per session.
-		// AskUserQuestion: needs a TTY to render its TUI; in `claude -p` it
+		// AskUserQuestion: needs a terminal to render its TUI; in `claude -p` it
 		// silently fails, returns no answer, and the turn ends with an empty
 		// "🔧 AskUserQuestion ✅ Готово" stub in chat.
 		"--disallowed-tools", "Agent,AskUserQuestion",
@@ -77,19 +73,11 @@ func (b *ClaudeBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 	// Reset per-run parser state on entry so a reused backend instance
 	// doesn't carry block-tracking from a prior turn.
 	*b = ClaudeBackend{}
-	args := BuildClaudeArgs(opts)
+	args := claudeArgs(opts)
 
 	bin := FindBinary("claude")
 	if bin == "" {
 		return nil, errors.New("claude not found. Install: curl -fsSL https://claude.ai/install.sh | bash")
-	}
-	if opts.ClaudeTTY {
-		self, err := os.Executable()
-		if err != nil {
-			return nil, fmt.Errorf("locate klax executable: %w", err)
-		}
-		args = append([]string{"tty", bin}, args...)
-		bin = self
 	}
 
 	cmd := exec.Command(bin, args...)

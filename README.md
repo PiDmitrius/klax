@@ -311,7 +311,7 @@ stopping its work and deleting its files.
 ### Create a session
 
 `POST /api/new` accepts the initial session settings: `name`, `cwd`, `backend`,
-`model_requested`, `think`, `tty` and `groups`. Settings are validated before the
+`model_requested`, `think` and `groups`. Settings are validated before the
 session and its defaults are saved and published. A failed request creates no
 session. An empty body creates a session with the scope defaults.
 
@@ -605,7 +605,7 @@ Primary commands available in messenger chats:
 | `/update` | trigger daemon update |
 | `/help` | show built-in help |
 
-Anything that is not recognized as a control command is forwarded to the active backend.
+Any other text goes to the active backend; an unknown command is refused. The web UI has no commands: there every message goes to the backend.
 
 ## CLI Commands
 

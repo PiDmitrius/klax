@@ -14,8 +14,8 @@ import (
 func TestAbortedTurnDoesNotReplay(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s9")
-	a, _, _, _, _ := s.Enqueue("tg:1", "", "a", "A", nil)
-	b, _, _, _, _ := s.Enqueue("tg:1", "", "b", "B", nil)
+	a, _, _, _, _ := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "a", Text: "A"})
+	b, _, _, _, _ := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "b", Text: "B"})
 	if err := s.MarkErr(a, "aborted", 0); err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestAbortedTurnDoesNotReplay(t *testing.T) {
 func TestRemovedStoreNotResurrected(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s11")
-	seq, _, _, _, _ := s.Enqueue("tg:1", "", "n", "hi", nil)
+	seq, _, _, _, _ := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "n", Text: "hi"})
 	if err := s.Remove(); err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestRemovedStoreNotResurrected(t *testing.T) {
 	if err := s.MarkDone(seq, 0); !errors.Is(err, ErrRemoved) {
 		t.Fatalf("MarkDone after Remove = %v, want ErrRemoved", err)
 	}
-	if _, _, _, _, err := s.Enqueue("tg:1", "", "n2", "again", nil); !errors.Is(err, ErrRemoved) {
+	if _, _, _, _, err := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "n2", Text: "again"}); !errors.Is(err, ErrRemoved) {
 		t.Fatalf("Enqueue after Remove = %v, want ErrRemoved", err)
 	}
 	if _, err := os.Stat(s.dir); !os.IsNotExist(err) {
@@ -62,9 +62,9 @@ func (failedAttachment) Read([]byte) (int, error) { return 0, errors.New("attach
 func TestFailedEnqueueReservesSequenceAcrossRestart(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:test", "s1")
-	failed, _, _, _, err := s.Enqueue("ui:test", "", "first", "first", []NamedReader{
+	failed, _, _, _, err := s.Enqueue(Incoming{ChatID: "ui:test", Nonce: "first", Text: "first", Files: []NamedReader{
 		nr("report.txt", "OLD"), {Name: "second.txt", R: failedAttachment{}},
-	})
+	}})
 	if err == nil {
 		t.Fatal("accepted unreadable attachment")
 	}
@@ -72,7 +72,7 @@ func TestFailedEnqueueReservesSequenceAcrossRestart(t *testing.T) {
 	if turns, err := s.InboundLog(); err != nil || len(turns) != 0 {
 		t.Fatalf("failed acceptance became a turn: %+v, %v", turns, err)
 	}
-	seq, _, files, _, err := s.Enqueue("ui:test", "", "second", "second", []NamedReader{nr("report.txt", "NEW")})
+	seq, files, _, _, err := s.Enqueue(Incoming{ChatID: "ui:test", Nonce: "second", Text: "second", Files: []NamedReader{nr("report.txt", "NEW")}})
 	if err != nil || seq <= failed {
 		t.Fatalf("sequence reused: failed=%d accepted=%d error=%v", failed, seq, err)
 	}
@@ -90,9 +90,12 @@ func TestKeyMigrationPreservesDurableQueue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sess := store.New(oldKey, "pending", "/tmp", session.ScopeDefaults{})
+			if err := store.Ensure(oldKey, "pending", "/tmp", session.ScopeDefaults{}); err != nil {
+				t.Fatal(err)
+			}
+			sess := store.Active(oldKey)
 			s := Open(oldKey, sess.KlaxID)
-			seq, _, files, _, err := s.Enqueue("tg:1", "1", "pending", "message", []NamedReader{nr("report.txt", "DATA")})
+			seq, files, _, _, err := s.Enqueue(Incoming{ChatID: "tg:1", MsgID: "1", Nonce: "pending", Text: "message", Files: []NamedReader{nr("report.txt", "DATA")}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,11 +121,11 @@ func TestKeyMigrationPreservesDurableQueue(t *testing.T) {
 			if err != nil || string(data) != "DATA" {
 				t.Fatalf("attachment = %q, %v", data, err)
 			}
-			got, _, _, duplicate, err := s.Enqueue("tg:1", "", "pending", "retry", nil)
+			got, _, duplicate, _, err := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "pending", Text: "retry"})
 			if err != nil || !duplicate || got != seq {
 				t.Fatalf("nonce was lost: %d, %v, %v", got, duplicate, err)
 			}
-			got, _, _, _, err = s.Enqueue("tg:1", "", "next", "next", nil)
+			got, _, _, _, err = s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "next", Text: "next"})
 			if err != nil || got <= seq {
 				t.Fatalf("sequence reset: %d, %v", got, err)
 			}
@@ -130,22 +133,19 @@ func TestKeyMigrationPreservesDurableQueue(t *testing.T) {
 	}
 }
 
-// Enqueue allocates an increasing turn_seq without creating new prompt markers,
+// Enqueue allocates an increasing turn_seq without a prompt marker,
 // persists files + an enq record, and the seq survives a "restart" (fresh Store
 // reading the same log) — continuing from the log, not from 1.
 func TestEnqueueAllocatesAndSurvivesRestart(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s100")
-	seq1, m1, f1, _, err := s.Enqueue("ui:alice", "", "n1", "hi", []NamedReader{nr("a.png", "AA")})
+	seq1, f1, _, _, err := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n1", Text: "hi", Files: []NamedReader{nr("a.png", "AA")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq2, m2, _, _, _ := s.Enqueue("ui:alice", "", "n2", "yo", nil) // text-only turn is fine
+	seq2, _, _, _, _ := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n2", Text: "yo"}) // text-only turn is fine
 	if seq1 != 1 || seq2 != 2 {
 		t.Fatalf("seqs = %d,%d want 1,2", seq1, seq2)
-	}
-	if m1 != "" || m2 != "" {
-		t.Fatalf("new turns must be markerless: %q %q", m1, m2)
 	}
 	if len(f1) != 1 || f1[0] != "000001-01-a.png" {
 		t.Fatalf("stored = %v want [000001-01-a.png]", f1)
@@ -159,10 +159,10 @@ func TestEnqueueAllocatesAndSurvivesRestart(t *testing.T) {
 	if err != nil || len(log) != 2 {
 		t.Fatalf("InboundLog after restart = %d turns (err %v) want 2", len(log), err)
 	}
-	if log[0].Text != "hi" || log[0].Marker != m1 || len(log[0].Files) != 1 || log[0].ChatID != "ui:alice" {
+	if log[0].Text != "hi" || log[0].Marker != "" || len(log[0].Files) != 1 || log[0].ChatID != "ui:alice" {
 		t.Fatalf("turn1 reload mismatch: %+v", log[0])
 	}
-	seq3, _, _, _, _ := s2.Enqueue("ui:alice", "", "n3", "again", nil)
+	seq3, _, _, _, _ := s2.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n3", Text: "again"})
 	if seq3 != 3 {
 		t.Fatalf("seq after restart = %d want 3", seq3)
 	}
@@ -171,19 +171,19 @@ func TestEnqueueAllocatesAndSurvivesRestart(t *testing.T) {
 func TestEnqueueDedupeByNonce(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s101")
-	seq1, marker1, files1, dup1, err := s.Enqueue("ui:alice", "", "nonce-1", "first", []NamedReader{nr("a.png", "AA")})
+	seq1, files1, dup1, _, err := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "nonce-1", Text: "first", Files: []NamedReader{nr("a.png", "AA")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq2, marker2, files2, dup2, err := s.Enqueue("ui:alice", "", "nonce-1", "retry", []NamedReader{nr("b.png", "BB")})
+	seq2, files2, dup2, _, err := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "nonce-1", Text: "retry", Files: []NamedReader{nr("b.png", "BB")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dup1 || !dup2 {
 		t.Fatalf("duplicate flags = first %v second %v, want false/true", dup1, dup2)
 	}
-	if seq2 != seq1 || marker2 != marker1 || len(files2) != len(files1) || files2[0] != files1[0] {
-		t.Fatalf("duplicate nonce returned seq/marker/files = %d/%q/%v, want %d/%q/%v", seq2, marker2, files2, seq1, marker1, files1)
+	if seq2 != seq1 || len(files2) != len(files1) || files2[0] != files1[0] {
+		t.Fatalf("duplicate nonce returned seq/files = %d/%v, want %d/%v", seq2, files2, seq1, files1)
 	}
 	log, err := s.InboundLog()
 	if err != nil {
@@ -202,12 +202,12 @@ func TestEnqueueDedupeByNonce(t *testing.T) {
 func TestReplayClassifies(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s7")
-	sA, _, _, _, _ := s.Enqueue("tg:1", "", "a", "A", nil)
-	s.MarkRun(sA)
-	s.MarkDone(sA, 0)                    // A: complete → skipped
-	s.Enqueue("tg:1", "", "b", "B", nil) // B: enq only → reenqueue
-	sC, _, _, _, _ := s.Enqueue("tg:1", "", "c", "C", nil)
-	s.MarkRun(sC) // C: run, no terminal → recover
+	sA, _, _, _, _ := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "a", Text: "A"})
+	s.MarkRunMeta(sA, "", "", "", 0)
+	s.MarkDone(sA, 0)                                          // A: complete → skipped
+	s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "b", Text: "B"}) // B: enq only → reenqueue
+	sC, _, _, _, _ := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "c", Text: "C"})
+	s.MarkRunMeta(sC, "", "", "", 0) // C: run, no terminal → recover
 
 	reenq, recover, err := Open("user:alice", "s7").Replay()
 	if err != nil {
@@ -225,7 +225,7 @@ func TestReplayClassifies(t *testing.T) {
 func TestTornTrailingLineSkipped(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s1")
-	s.Enqueue("tg:1", "", "n", "good", nil)
+	s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "n", Text: "good"})
 	// Simulate a crash mid-append: a partial JSON line with no newline.
 	f, _ := os.OpenFile(s.queuePath(), os.O_APPEND|os.O_WRONLY, 0600)
 	f.WriteString(`{"ev":"enq","seq":2,"text":"tor`)
@@ -243,7 +243,7 @@ func TestTornTrailingLineSkipped(t *testing.T) {
 func TestAppendAfterTornTailStartsCleanRecord(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s2")
-	seq, _, _, _, _ := s.Enqueue("ui:alice", "", "n", "good", nil)
+	seq, _, _, _, _ := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n", Text: "good"})
 	f, _ := os.OpenFile(s.queuePath(), os.O_APPEND|os.O_WRONLY, 0600)
 	_, _ = f.WriteString(`{"ev":"bind","seq":1`)
 	_ = f.Close()
@@ -259,7 +259,7 @@ func TestAppendAfterTornTailStartsCleanRecord(t *testing.T) {
 func TestRunMetadataAndBindingSurviveRestart(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s5")
-	seq, _, _, _, _ := s.Enqueue("ui:alice", "", "n", "hello", nil)
+	seq, _, _, _, _ := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n", Text: "hello"})
 	if err := s.MarkRunMeta(seq, "claude", "S", "prompt", 7); err != nil {
 		t.Fatal(err)
 	}
@@ -286,16 +286,16 @@ func TestHookFailuresFoldWithoutDuplicatingTerminalState(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s12")
 
-	startSeq, _, _, _, _ := s.Enqueue("ui:alice", "", "start", "blocked", nil)
-	if err := s.MarkRun(startSeq); err != nil {
+	startSeq, _, _, _, _ := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "start", Text: "blocked"})
+	if err := s.MarkRunMeta(startSeq, "", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.MarkHookError(startSeq, "audit.turn.start", "audit-start-failed"); err != nil {
 		t.Fatal(err)
 	}
 
-	finishSeq, _, _, _, _ := s.Enqueue("ui:alice", "", "finish", "completed", nil)
-	if err := s.MarkRun(finishSeq); err != nil {
+	finishSeq, _, _, _, _ := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "finish", Text: "completed"})
+	if err := s.MarkRunMeta(finishSeq, "", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.MarkDone(finishSeq, 0); err != nil {
@@ -324,8 +324,8 @@ func TestHookFailuresFoldWithoutDuplicatingTerminalState(t *testing.T) {
 func TestBindingIsOneToOneAndIncreasing(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s6")
-	a, _, _, _, _ := s.Enqueue("ui:alice", "", "a", "same", nil)
-	b, _, _, _, _ := s.Enqueue("ui:alice", "", "b", "same", nil)
+	a, _, _, _, _ := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "a", Text: "same"})
+	b, _, _, _, _ := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "b", Text: "same"})
 	for _, seq := range []int64{a, b} {
 		if err := s.MarkRunMeta(seq, "codex", "S", "p", seq); err != nil {
 			t.Fatal(err)
@@ -350,7 +350,7 @@ func TestBindingIsOneToOneAndIncreasing(t *testing.T) {
 func TestQueueProjectionFollowsAppends(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	a, b := Open("user:alice", "s12"), Open("user:alice", "s12")
-	seq, _, _, _, err := a.Enqueue("ui:alice", "", "n1", "one", nil)
+	seq, _, _, _, err := a.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n1", Text: "one"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestQueueProjectionFollowsAppends(t *testing.T) {
 	if again, _ := b.InboundLog(); again[0].Text != "one" || again[0].HookFailures[0].Reason != "x" {
 		t.Fatalf("caller mutation reached the projection: %+v", again[0])
 	}
-	if _, _, _, _, err := b.Enqueue("ui:alice", "", "n2", "two", nil); err != nil {
+	if _, _, _, _, err := b.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n2", Text: "two"}); err != nil {
 		t.Fatal(err)
 	}
 	if turns, _ := a.InboundLog(); len(turns) != 2 || turns[1].Seq != seq+1 {
@@ -428,7 +428,7 @@ func TestQueueActivity(t *testing.T) {
 func TestQueueUnterminatedCompleteRecordCounts(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	a := Open("user:alice", "s13")
-	if _, _, _, _, err := a.Enqueue("ui:alice", "", "n1", "one", nil); err != nil {
+	if _, _, _, _, err := a.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n1", Text: "one"}); err != nil {
 		t.Fatal(err)
 	}
 	path := a.queuePath()
@@ -440,7 +440,7 @@ func TestQueueUnterminatedCompleteRecordCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := Open("user:alice", "s13")
-	seq, _, _, _, err := b.Enqueue("ui:alice", "", "n2", "two", nil)
+	seq, _, _, _, err := b.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "n2", Text: "two"})
 	if err != nil {
 		t.Fatal(err)
 	}

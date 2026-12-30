@@ -67,8 +67,8 @@ export function viewPreference(user, readOnly){
   };
 }
 
-// The border of the docked sidebar follows the pointer, within the limits of --sidebar. `begin` gets the promise of its
-// release, `save` the width it is left at.
+// The border of the docked sidebar follows the pointer, within the limits of --sidebar. `begin` is called before the first
+// change, `save` gets the width it is left at.
 export function dragEdge(edge, begin, save){
   edge.onmousedown = e => e.preventDefault(); // the message field keeps the focus
   edge.onpointerdown = e => {
@@ -76,13 +76,14 @@ export function dragEdge(edge, begin, save){
     const panel = edge.parentElement, {style} = panel, start = panel.offsetWidth - e.clientX;
     const was = style.getPropertyValue("--panel-width"), set = width => style.setProperty("--panel-width", width);
     const own = handle => event => { if(event.pointerId === e.pointerId) handle(event); }; // held, the edge gets the other fingers as well
-    let release, kept = true;
+    let moved = false, kept = true;
     edge.setPointerCapture(e.pointerId);
     edge.onpointermove = own(({buttons, clientX}) => {
       if(!buttons) return edge.releasePointerCapture(e.pointerId); // released over a browser menu
-      if(!release){
+      if(!moved){
         if(clientX === e.clientX) return;
-        begin(new Promise(done => { release = done; }));
+        moved = true;
+        begin();
         edge.classList.add("held");
       }
       set(Math.round(start + clientX) + "px");
@@ -90,10 +91,8 @@ export function dragEdge(edge, begin, save){
     edge.onpointercancel = own(() => { kept = false; set(was); }); // the finger scrolls
     edge.onlostpointercapture = own(() => {
       edge.onpointermove = edge.onpointercancel = edge.onlostpointercapture = null;
-      if(!release) return;
       edge.classList.remove("held");
-      release();
-      if(!kept) return;
+      if(!moved || !kept) return;
       const {offsetWidth} = panel; // the pointer may have gone beyond the limits
       set(offsetWidth + "px");
       save(offsetWidth);

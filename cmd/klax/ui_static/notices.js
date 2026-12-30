@@ -15,7 +15,7 @@ export function noticeText(text){
   return String(text || "").replace(/^\s*(?:✅|❌|⛔|⚠️?|⏳|🔄)\s*/u, "");
 }
 
-export function dismissNotice(el, immediate){
+function dismissNotice(el, immediate){
   if(!el || el._dismissing) return;
   el._dismissing = true;
   if(el._timer) clearTimeout(el._timer);

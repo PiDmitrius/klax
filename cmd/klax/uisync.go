@@ -583,52 +583,31 @@ func (d *daemon) uiDetectLocked(user, sk string, u *uiUserSync) uint64 {
 
 // --- handlers ---
 
-func (s *uiServer) handleState(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	readOnly := s.readOnly(r)
-	sk := s.d.sessionKey(s.chatID(user))
-	if !readOnly {
-		s.d.ensureSessionWithCWD(sk, s.d.sessionCWD(s.chatID(user)))
+func (s *uiServer) handleState(w http.ResponseWriter, r *http.Request, u uiCaller) {
+	role := roleOf(u.ReadOnly)
+	if !u.ReadOnly {
+		s.d.ensureSession(u.chatID, u.sk)
 	}
 	var resp struct {
 		At       string          `json:"at"`
 		System   systemView      `json:"system"`
 		Sessions json.RawMessage `json:"sessions"`
 	}
-	s.d.uiSync(user, sk, roleOf(readOnly), func(u *uiUserSync, at uint64) {
-		resp.At, resp.Sessions = s.d.uiHub.cursor(at), u.tabs[roleOf(readOnly)].wire()
+	s.d.uiSync(u.User, u.sk, role, func(published *uiUserSync, at uint64) {
+		resp.At, resp.Sessions = s.d.uiHub.cursor(at), published.tabs[role].wire()
 	})
 	resp.System = s.d.systemView()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	writeJSON(w, resp)
 }
 
 // handleChanges is the long-poll: it answers with the ring events after `after` for the request's
 // role, holding the request while there are none unless `nowait` asks for an immediate answer.
-func (s *uiServer) handleChanges(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleChanges(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var req struct {
 		After  string `json:"after"`
 		NoWait bool   `json:"nowait"`
 	}
-	if err := decodeAPIRequest(r.Body, &req, false); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &req, false) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -638,25 +617,24 @@ func (s *uiServer) handleChanges(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"resync":true}` + "\n"))
 		return
 	}
-	poll, ok := h.enterPoll(user, after)
+	poll, ok := h.enterPoll(u.User, after)
 	if !ok {
 		apiFail(w, http.StatusTooManyRequests, "too-many-polls", "Слишком много одновременных запросов")
 		return
 	}
 	defer h.leavePoll(poll)
-	role := roleOf(s.readOnly(r))
-	sk := s.d.sessionKey(s.chatID(user))
+	role := roleOf(u.ReadOnly)
 	deadline := time.NewTimer(uiPollHold)
 	defer deadline.Stop()
 	beat := time.NewTicker(uiPollBeat)
 	defer beat.Stop()
 	collect := func() ([]json.RawMessage, uint64, bool) {
-		s.d.uiSync(user, sk, role, nil)
-		return h.collect(user, after, role)
+		s.d.uiSync(u.User, u.sk, role, nil)
+		return h.collect(u.User, after, role)
 	}
 	expired := req.NoWait
 	for {
-		ch := h.waitChan(user) // grab BEFORE detecting (lost-wakeup-safe)
+		ch := h.waitChan(u.User) // grab BEFORE detecting (lost-wakeup-safe)
 		events, at, resync := collect()
 		if resync {
 			_, _ = w.Write([]byte(`{"resync":true}` + "\n"))
@@ -727,16 +705,7 @@ func writeChanges(w http.ResponseWriter, at string, events []json.RawMessage) {
 
 // handleTranscript returns a window of a session's turn groups cut from the published state: the
 // newest `limit` groups, or those before the `to` ord for an older page.
-func (s *uiServer) handleTranscript(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
+func (s *uiServer) handleTranscript(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	klaxID := r.URL.Query().Get("klax_id")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 1000 {
@@ -751,15 +720,14 @@ func (s *uiServer) handleTranscript(w http.ResponseWriter, r *http.Request) {
 		}
 		to = &o
 	}
-	sk := s.d.sessionKey(s.chatID(user))
-	sess := s.d.store.Get(sk, klaxID)
+	sess := s.d.store.Get(u.sk, klaxID)
 	if sess == nil {
 		writeAPIError(w, apiFailure("session-not-found"))
 		return
 	}
 	// Only the window's own transcript is waited for, and before the detector is locked.
-	backend := resolveSessionBackend(sess, s.d.scopeDefaults(sk), s.d.cfg.GetDefaultBackend())
-	_, _ = history.Load(backend, sess.BackendID, sess.CWD) // a failure is reported by the detector
+	backend := s.d.backendName(u.sk, sess)
+	_, _ = history.Load(backend, sess.BackendID) // a failure is reported by the detector
 	var resp struct {
 		At     string    `json:"at"`
 		From   *uiOrd    `json:"from,omitempty"` // absent when the window starts at the history start
@@ -767,8 +735,8 @@ func (s *uiServer) handleTranscript(w http.ResponseWriter, r *http.Request) {
 		Groups []uiGroup `json:"groups"`
 	}
 	found := false
-	s.d.uiSync(user, sk, roleOf(s.readOnly(r)), func(u *uiUserSync, at uint64) {
-		p := u.pub[klaxID]
+	s.d.uiSync(u.User, u.sk, roleOf(u.ReadOnly), func(published *uiUserSync, at uint64) {
+		p := published.pub[klaxID]
 		if p == nil {
 			return
 		}
@@ -798,6 +766,5 @@ func (s *uiServer) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	if resp.Groups == nil {
 		resp.Groups = []uiGroup{}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	writeJSON(w, resp)
 }

@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"syscall"
 )
 
@@ -174,7 +173,7 @@ func parseCodexTaskComplete(line []byte) (string, bool) {
 }
 
 func codexSessionSize(threadID string) int64 {
-	path := LocateCodexRollout(threadID)
+	path := SessionFile("codex", threadID)
 	if path == "" {
 		return 0
 	}
@@ -191,7 +190,7 @@ func codexSessionSize(threadID string) int64 {
 // every turn. Records of other kinds are skipped by their leading keys, undecoded; an unfinished
 // trailing record is ignored.
 func readCodexRun(threadID string, offset int64) (terminal string, meta codexSessionMeta) {
-	path := LocateCodexRollout(threadID)
+	path := SessionFile("codex", threadID)
 	if path == "" || offset < 0 {
 		return "", meta
 	}
@@ -599,35 +598,6 @@ func codexRunRecord(record, payload string) bool {
 		return payload == "" || payload == "task_started" || payload == "token_count" || payload == "task_complete"
 	}
 	return false
-}
-
-// codexRollouts caches located rollouts. A rollout's path is fixed once written, so a cached
-// entry can only go stale by the file being removed, which the stat catches.
-var codexRollouts sync.Map // threadID -> path
-
-// LocateCodexRollout finds a Codex rollout by thread id, scanning ~/.codex/sessions only on a
-// cache miss.
-func LocateCodexRollout(threadID string) string {
-	if threadID == "" {
-		return ""
-	}
-	if v, ok := codexRollouts.Load(threadID); ok {
-		p := v.(string)
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-		codexRollouts.Delete(threadID)
-	}
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		return ""
-	}
-	matches, _ := filepath.Glob(filepath.Join(home, ".codex", "sessions", "*", "*", "*", "*"+threadID+".jsonl"))
-	if len(matches) == 0 {
-		return ""
-	}
-	codexRollouts.Store(threadID, matches[0])
-	return matches[0]
 }
 
 func parseCodexSessionMetaLine(line []byte, meta *codexSessionMeta) {

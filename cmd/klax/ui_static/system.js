@@ -1,4 +1,4 @@
-import { api, apiError, copyText, flashCopied, tildePath } from "./base.js";
+import { api, post, apiError, copyText, flashCopied, tildePath } from "./base.js";
 import { fmtDate, fmtTime } from "./markdown.js";
 import { isReadOnly } from "./auth.js";
 import { openDialog, closeDialog, setMenuOpen, uiConfirm } from "./modal.js";
@@ -157,7 +157,7 @@ async function installFound(event){
 async function beginInstall(chosen){
   if(isReadOnly()) return;
   try {
-    const r = await api("/api/system/update", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tag: chosen.tag, source: chosen.source }) });
+    const r = await post("/api/system/update", { tag: chosen.tag, source: chosen.source });
     const data = await r.json();
     if(!r.ok) throw new Error((data.error && data.error.message) || "Ошибка установки");
     notify(data.message, "info");

@@ -4,6 +4,7 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -420,7 +421,6 @@ type RunOptions struct {
 	Model                     string // model override
 	Effort                    string // reasoning effort: low | medium | high (claude also: max; codex also: xhigh)
 	ContextWindowHint         int    // last known context window for progress usage that only reports used tokens
-	ClaudeTTY                 bool   // run Claude through klax tty instead of claude -p directly
 	SuppressNarrationProgress bool   // keep final-answer text buffered instead of streaming it as narration
 	// OnSessionID, if set, is called once with the backend session id the moment the run first
 	// learns it (the system/init event), BEFORE the run finishes. It lets the caller persist the id
@@ -436,6 +436,21 @@ type ModelUsageInfo struct {
 	OutputTokens  int
 	CacheRead     int
 	CacheCreation int
+}
+
+// merge takes over what a later report knows; zero means it does not.
+func (u *ModelUsageInfo) merge(next ModelUsageInfo) {
+	take := func(to *int, from int) {
+		if from > 0 {
+			*to = from
+		}
+	}
+	take(&u.ContextWindow, next.ContextWindow)
+	take(&u.InputTokens, next.InputTokens)
+	take(&u.OutputTokens, next.OutputTokens)
+	take(&u.CacheRead, next.CacheRead)
+	take(&u.CacheCreation, next.CacheCreation)
+	u.Model = cmp.Or(next.Model, u.Model)
 }
 
 // RunResult is the final result of a CLI invocation.
@@ -502,6 +517,14 @@ func (r *Runner) IsBusy() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.busy
+}
+
+// setTool records what the backend is doing; an empty tool is nothing.
+func (r *Runner) setTool(tool ToolUse) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.current = tool
+	r.toolAt = time.Now()
 }
 
 // Status returns current tool, time since tool started, and total run time.
@@ -604,8 +627,8 @@ func (b *narrationBuffer) demote() {
 // drain returns the buffer without emitting and marks it closed. Called
 // at end-of-stream: the returned text becomes RunResult.Text and no
 // further emit (including a fired-but-blocked AfterFunc) can reach
-// onProgress after this returns — queue.go closes progressCh right
-// after Run, so a late send would panic.
+// onProgress after this returns — a delivery closes its progress channel
+// right after Run, so a late send would panic.
 func (b *narrationBuffer) drain() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -648,8 +671,8 @@ func (b *narrationBuffer) emitLocked(ev ProgressEvent) {
 
 // tryCutLocked emits one narration cut on the first paragraph boundary
 // past minBody (look-ahead uses narrationFlushMinChars; idle uses 0). The
-// "\n\n" it consumes doubles as the log/final separator inserted by
-// queue.go's final delivery, so concat(log + "\n\n" + final) reconstructs
+// "\n\n" it consumes doubles as the log/final separator inserted by the
+// messenger delivery, so concat(log + "\n\n" + final) reconstructs
 // the original text exactly. The tail must be at least
 // narrationFlushLookaheadChars to count as "more is coming" proof.
 func (b *narrationBuffer) tryCutLocked(minBody int) {
@@ -664,8 +687,8 @@ func (b *narrationBuffer) tryCutLocked(minBody int) {
 	if len(b.text)-tailStart < narrationFlushLookaheadChars {
 		return
 	}
-	// Clone the body so it doesn't anchor the pre-cut backing array in
-	// queue.go's logItems — keeps memory linear in the streamed reply.
+	// Clone the body so it doesn't anchor the pre-cut backing array in the
+	// log of a delivery — keeps memory linear in the streamed reply.
 	body := strings.Clone(b.text[:bodyEnd])
 	b.text = b.text[tailStart:]
 	b.emitLocked(ProgressEvent{Kind: ProgressKindNarration, Text: body})
@@ -770,12 +793,6 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 	if backend.Name() == "codex" && opts.SessionID != "" {
 		codexStartOffset = codexSessionSize(opts.SessionID)
 	}
-	codexOffset := func(threadID string) int64 {
-		if threadID == opts.SessionID {
-			return codexStartOffset
-		}
-		return 0
-	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -791,342 +808,261 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 	stopWatcher := watchCancel(ctx, cmd.Process.Pid, stdout)
 	defer stopWatcher()
 
-	sessionID := opts.SessionID
-	var model string
-	var textParts []string
-	var usage ModelUsageInfo
-	if opts.ContextWindowHint > 0 {
-		usage.ContextWindow = opts.ContextWindowHint
+	st := &eventStream{
+		runner:    r,
+		backend:   backend.Name(),
+		opts:      opts,
+		pending:   newNarrationBuffer(onProgress, opts.SuppressNarrationProgress),
+		sessionID: opts.SessionID,
+		usage:     ModelUsageInfo{ContextWindow: opts.ContextWindowHint},
 	}
-	var rateLimit *RateLimitInfo
+	readErr := st.read(stdout, backend)
 
-	// sawText tracks whether the stream emitted any assistant text block for
-	// this turn. When set, we ignore the redundant `result.text` field (which
-	// Claude echoes from the final assistant block) to avoid duplicating the
-	// tail of the answer in RunResult.Text.
-	var sawText bool
-
-	// buf accumulates consecutive assistant text blocks until a
-	// chronological boundary arrives — a tool invocation, an unknown
-	// progress item, a rate-limit event, or end of stream. On a boundary
-	// the accumulated block is demoted to one or more narration progress
-	// events (preserving order in the log); at end of stream the remainder
-	// is promoted to the final answer body. While text is accumulating,
-	// look-ahead / idle policy inside narrationBuffer may emit chunks
-	// early so a long answer feels alive rather than silent — but only
-	// when a tail is held back as proof more is coming, or after a long
-	// quiet stretch with the backend still alive.
-	buf := newNarrationBuffer(onProgress, opts.SuppressNarrationProgress)
-	mergeUsage := func(next ModelUsageInfo) {
-		if next.Model != "" {
-			usage.Model = next.Model
-		}
-		if next.ContextWindow > 0 {
-			usage.ContextWindow = next.ContextWindow
-		}
-		if next.InputTokens > 0 {
-			usage.InputTokens = next.InputTokens
-		}
-		if next.OutputTokens > 0 {
-			usage.OutputTokens = next.OutputTokens
-		}
-		if next.CacheRead > 0 {
-			usage.CacheRead = next.CacheRead
-		}
-		if next.CacheCreation > 0 {
-			usage.CacheCreation = next.CacheCreation
-		}
-	}
-	// resultErr holds a failure the backend reported mid-stream (an errored
-	// `result`/error event). We record it but keep reading so the stream still
-	// drains to EOF and every run reaches the single cmd.Wait()/cleanup path
-	// below — returning early would skip Wait and risk orphaning a backend that
-	// is still writing. streamErr is how the read loop exited (io.EOF on a clean
-	// end, or a real read failure).
-	var resultErr error
-	var streamErr error
-
-	// Read events with a bufio.Reader, not a bufio.Scanner: codex can emit a
-	// single JSON event far larger than any fixed scanner buffer (a file_read
-	// with big contents, a command's aggregated output). A scanner that hit its
-	// cap returned ErrTooLong and the loop exited; stdout then went undrained,
-	// the backend blocked on a full stdout pipe, and the cmd.Wait() below hung
-	// forever — wedging the whole run. readEventLine consumes arbitrarily long
-	// lines so the stream always drains to EOF and the backend can exit.
-	reader := bufio.NewReaderSize(stdout, 64*1024)
-	for {
-		line, readErr := readEventLine(reader)
-		if len(line) == 0 {
-			if readErr != nil {
-				streamErr = readErr
-				if readErr != io.EOF {
-					log.Printf("runner: %s stdout read error: %v", backend.Name(), readErr)
-				}
-				break
-			}
-			continue
-		}
-
-		events, ok := backend.ParseEvent(line)
-		if !ok {
-			continue
-		}
-
-		for _, ev := range events {
-			switch ev.Type {
-			case EventSystem:
-				if ev.SessionID != "" {
-					first := sessionID == ""
-					sessionID = ev.SessionID
-					if first && opts.OnSessionID != nil {
-						opts.OnSessionID(sessionID) // persist early so a new session's transcript is tail-addressable now
-					}
-				}
-				if ev.Model != "" {
-					model = ev.Model
-				}
-				if ev.RateLimit != nil {
-					rateLimit = ev.RateLimit
-					if ev.RateLimit.Status != "allowed" {
-						// Flush pending first so the rate-limit line
-						// appears in the log AFTER the text that preceded
-						// it chronologically.
-						if !opts.SuppressNarrationProgress {
-							buf.demote()
-						}
-						buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: formatRateLimit(ev.RateLimit)})
-					}
-				}
-
-			case EventTool:
-				r.mu.Lock()
-				r.current = ev.Tool
-				r.toolAt = time.Now()
-				r.mu.Unlock()
-				// A tool call is the chronological boundary between
-				// narration and what comes after. Flush pending BEFORE
-				// emitting the tool so the log order matches the stream.
-				buf.demote()
-				tool := ev.Tool
-				mergeUsage(ev.Usage)
-				buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: tool.String(), Tool: &tool, Usage: usage})
-
-			case EventToolBoundary:
-				r.mu.Lock()
-				r.current = ToolUse{}
-				r.mu.Unlock()
-				buf.demote()
-
-			case EventText:
-				r.mu.Lock()
-				r.current = ToolUse{}
-				r.mu.Unlock()
-				mergeUsage(ev.Usage)
-				if buf.append(ev.Text, false) {
-					sawText = true
-				}
-
-			case EventTextDelta:
-				// Raw-concat token stream from --include-partial-messages;
-				// look-ahead inside buf emits paragraphs as they form.
-				r.mu.Lock()
-				r.current = ToolUse{}
-				r.mu.Unlock()
-				if buf.append(ev.Text, true) {
-					sawText = true
-				}
-
-			case EventTextBoundary:
-				// End of a streamed text block — defer a paragraph break
-				// before the next block's deltas start.
-				buf.markBlockBoundary()
-
-			case EventIntermediate:
-				// Codex emits one `agent_message` per assistant text
-				// fragment within a turn. Accumulate; the boundary is
-				// the next tool/end-of-stream, same as Claude.
-				r.mu.Lock()
-				r.current = ToolUse{}
-				r.mu.Unlock()
-				if buf.append(ev.Text, false) {
-					sawText = true
-				}
-
-			case EventUnknown:
-				if ev.Text != "" {
-					if !opts.SuppressNarrationProgress {
-						buf.demote()
-					}
-					buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: fmt.Sprintf("❓ %s", ev.Text)})
-				}
-
-			case EventNotice:
-				buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: ev.Text})
-
-			case EventError:
-				if ev.Text != "" {
-					if !opts.SuppressNarrationProgress {
-						buf.demote()
-					}
-					buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: fmt.Sprintf("❌ %s", ev.Text)})
-				}
-
-			case EventCompact:
-				if ev.Compact != nil {
-					// Like a rate-limit line: an out-of-band event, not a content
-					// boundary. Flush pending narration first so the log reads in
-					// stream order — but never in suppressed mode, where the
-					// buffer holds the final answer and demoting it here would
-					// silently drop everything written before the compaction.
-					if !opts.SuppressNarrationProgress {
-						buf.demote()
-					}
-					tool := CompactToolUse(ev.Compact.Trigger, ev.Compact.PreTokens, ev.Compact.PostTokens, "")
-					buf.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: tool.String(), Tool: &tool})
-				}
-
-			case EventResult:
-				// `result` marks the end of one agent-loop iteration, not
-				// the end of the run. claude -p --output-format stream-json
-				// keeps the loop alive while background tasks (run_in_background,
-				// Monitor) are pending and injects their completions as
-				// <task-notification> user messages → another assistant turn
-				// → another `result`. We let those subsequent events flow
-				// through normally; the run ends when the CLI exits and the
-				// read loop hits EOF.
-				if ev.Error != "" {
-					// Record the failure (first one wins) but keep reading
-					// to EOF so the cmd.Wait()/cleanup path below still runs;
-					// returning here would skip Wait and could orphan a
-					// backend that is still writing. Demote preserves any
-					// accumulated text as narration so the user still sees
-					// what the model said before the error — the queue error
-					// branch renders logItems alongside the error marker.
-					if resultErr == nil {
-						resultErr = fmt.Errorf("%s: %s", backend.Name(), ev.Error)
-					}
-					buf.demote()
-					continue
-				}
-				// Trust result.text only when no assistant text blocks
-				// were seen (older Claude streams, or backends that do
-				// not emit per-block text). Otherwise result.text just
-				// duplicates the block already held in pending.
-				if ev.Text != "" && !sawText {
-					textParts = append(textParts, ev.Text)
-				}
-				// Merge usage from result event. Do not emit a context progress update here:
-				// result is immediately followed by final delivery, where the timeline prints
-				// the end-of-turn context once. Updating the dots right before removing them
-				// creates a visible but meaningless flicker.
-				mergeUsage(ev.Usage)
-			}
-		}
-	}
-
-	// A real stdout read failure (not a clean EOF, and not ctx cancellation —
-	// watchCancel already handles that) means we can no longer drain the pipe.
-	// Force the backend down so cmd.Wait() cannot hang on a child blocked
-	// writing into a now-unread pipe — the same wedge class as the
-	// oversized-line bug, reached via a different exit.
-	if streamErr != nil && streamErr != io.EOF && ctx.Err() == nil {
+	// A real stdout read failure (ctx cancellation is watchCancel's) means we can no longer drain
+	// the pipe. Force the backend down so cmd.Wait() cannot hang on a child blocked writing into a
+	// now-unread pipe.
+	if readErr != nil && ctx.Err() == nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = stdout.Close()
 	}
 
 	waitErr := cmd.Wait()
 
-	// Cancellation path: whatever is in pending is not a sanctioned
-	// final answer, but it may be substantial narration the user was
-	// about to see. Demote it so the error branch in queue.go can surface
-	// it via logItems alongside the error marker. `Error != nil` still
-	// signals the caller that the turn did not complete, so session
-	// counters / model state do not advance.
 	if ctx.Err() != nil {
-		buf.demote()
-		_ = buf.drain()
-		return RunResult{
-			SessionID: sessionID,
-			Error:     fmt.Errorf("%s: %w", backend.Name(), ctx.Err()),
-		}
+		return st.fail(fmt.Errorf("%s: %w", backend.Name(), ctx.Err()))
 	}
 
 	// The rollout is the canonical source of a codex terminal failure, model,
 	// window and tokens. The read is scoped to the bytes this run appended, so a resume that
 	// dies without writing its own task_complete cannot inherit an older turn's
-	// error. On resumed runs codex may not re-emit thread.started, so sessionID
-	// falls back to the one we passed.
+	// error. On resumed runs codex may not re-emit thread.started, so the session
+	// id falls back to the one we passed.
 	var codexMeta codexSessionMeta
-	if backend.Name() == "codex" && sessionID != "" {
+	if backend.Name() == "codex" && st.sessionID != "" {
 		var terminal string
-		terminal, codexMeta = readCodexRun(sessionID, codexOffset(sessionID))
-		if terminal != "" {
-			buf.demote()
-			_ = buf.drain()
-			return RunResult{SessionID: sessionID, Error: errors.New(terminal)}
+		offset := codexStartOffset
+		if st.sessionID != opts.SessionID {
+			offset = 0
 		}
-		mergeUsage(ModelUsageInfo{
+		terminal, codexMeta = readCodexRun(st.sessionID, offset)
+		if terminal != "" {
+			return st.fail(errors.New(terminal))
+		}
+		st.usage.merge(ModelUsageInfo{
 			InputTokens:  codexMeta.Usage.InputTokens,
 			OutputTokens: codexMeta.Usage.OutputTokens,
 			CacheRead:    codexMeta.Usage.CachedInputTokens,
 		})
 	}
 
-	// Backend reported a failed turn mid-stream. Same narration-preserving
-	// treatment as cancellation: demote pending into the log, return the error.
-	if resultErr != nil {
-		buf.demote()
-		_ = buf.drain()
-		return RunResult{SessionID: sessionID, Error: resultErr}
+	if st.err != nil {
+		return st.fail(st.err)
+	}
+	// The turn is incomplete: surface the read failure rather than silently treating a truncated
+	// stream as a finished answer.
+	if readErr != nil {
+		return st.fail(fmt.Errorf("%s: stdout read error: %w", backend.Name(), readErr))
 	}
 
-	// stdout read failed partway through — the turn is incomplete, so surface
-	// the read failure rather than silently treating a truncated stream as a
-	// finished answer.
-	if streamErr != nil && streamErr != io.EOF {
-		buf.demote()
-		_ = buf.drain()
-		return RunResult{
-			SessionID: sessionID,
-			Error:     fmt.Errorf("%s: stdout read error: %w", backend.Name(), streamErr),
-		}
-	}
-
-	// The run completed normally — whatever stayed in pending past the
-	// last tool boundary is the actual reply. drain also closes the
-	// buffer so any in-flight idle-timer callback becomes a no-op before
-	// queue.go closes progressCh.
-	if remainder := buf.drain(); remainder != "" {
-		textParts = append(textParts, remainder)
-	}
-
-	if usage.Model == "" {
-		usage.Model = model
-	}
-
-	if usage.Model == "" {
-		usage.Model = codexMeta.Model
-	}
-	if usage.ContextWindow == 0 {
-		usage.ContextWindow = codexMeta.ContextWindow
-	}
-
-	text := strings.Join(textParts, "\n")
-	result := RunResult{
-		SessionID: sessionID,
-		Text:      text,
-		Usage:     usage,
-		RateLimit: rateLimit,
-	}
-	if text == "" && waitErr != nil {
-		stderr := strings.TrimSpace(stderrBuf.String())
-		if stderr != "" {
+	result := st.finish()
+	result.Usage.Model = cmp.Or(result.Usage.Model, codexMeta.Model)
+	result.Usage.ContextWindow = cmp.Or(result.Usage.ContextWindow, codexMeta.ContextWindow)
+	if result.Text == "" && waitErr != nil {
+		if stderr := strings.TrimSpace(stderrBuf.String()); stderr != "" {
 			result.Error = fmt.Errorf("%s: %s", backend.Name(), stderr)
 		} else {
 			result.Error = fmt.Errorf("%s exited: %w", backend.Name(), waitErr)
 		}
 	}
 	return result
+}
+
+// eventStream follows the events of one run: they become progress as they come, and what is left at
+// the end is the answer.
+type eventStream struct {
+	runner  *Runner
+	backend string
+	opts    RunOptions
+	// pending accumulates consecutive assistant text blocks until a chronological boundary arrives —
+	// a tool invocation, an unknown progress item, a rate-limit event, or end of stream. On a
+	// boundary the accumulated block is demoted to one or more narration progress events (preserving
+	// order in the log); at end of stream the remainder is promoted to the final answer body. While
+	// text is accumulating, look-ahead / idle policy inside narrationBuffer may emit chunks early so
+	// a long answer feels alive rather than silent — but only when a tail is held back as proof more
+	// is coming, or after a long quiet stretch with the backend still alive.
+	pending   *narrationBuffer
+	sessionID string
+	model     string // announced with the session; the usage of the answer knows better
+	usage     ModelUsageInfo
+	rateLimit *RateLimitInfo
+	// sawText tracks whether the stream emitted any assistant text block for this turn. When set, we
+	// ignore the redundant `result.text` field (which Claude echoes from the final assistant block)
+	// to avoid duplicating the tail of the answer in RunResult.Text.
+	sawText bool
+	results []string // texts of results that came without text blocks
+	// err is the first failure the backend reported mid-stream (an errored `result`/error event). It
+	// is recorded but reading goes on, so the stream still drains to EOF and every run reaches the
+	// single cmd.Wait(): returning early would skip it and could orphan a backend still writing.
+	err error
+}
+
+// read handles events until the stream ends; the error is a failure to read it, not its end.
+//
+// It reads with a bufio.Reader, not a bufio.Scanner: codex can emit a single JSON event far larger
+// than any fixed scanner buffer (a file_read with big contents, a command's aggregated output). A
+// scanner stops at its cap, stdout then goes undrained, the backend blocks on a full pipe and
+// cmd.Wait() hangs forever. readEventLine consumes arbitrarily long lines, so the stream always
+// drains to EOF and the backend can exit.
+func (st *eventStream) read(stdout io.Reader, backend Backend) error {
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	for {
+		line, err := readEventLine(reader)
+		if len(line) == 0 && err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			log.Printf("runner: %s stdout read error: %v", st.backend, err)
+			return err
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if events, ok := backend.ParseEvent(line); ok {
+			for _, ev := range events {
+				st.handle(ev)
+			}
+		}
+	}
+}
+
+func (st *eventStream) handle(ev Event) {
+	switch ev.Type {
+	case EventSystem:
+		if ev.SessionID != "" {
+			first := st.sessionID == ""
+			st.sessionID = ev.SessionID
+			if first && st.opts.OnSessionID != nil {
+				st.opts.OnSessionID(ev.SessionID) // persist early so a new session's transcript is tail-addressable now
+			}
+		}
+		if ev.Model != "" {
+			st.model = ev.Model
+		}
+		if ev.RateLimit != nil {
+			st.rateLimit = ev.RateLimit
+			if ev.RateLimit.Status != "allowed" {
+				st.aside(ProgressEvent{Kind: ProgressKindTool, Text: formatRateLimit(ev.RateLimit)})
+			}
+		}
+
+	case EventTool:
+		st.runner.setTool(ev.Tool)
+		// A tool call is the chronological boundary between
+		// narration and what comes after. Flush pending BEFORE
+		// emitting the tool so the log order matches the stream.
+		st.pending.demote()
+		tool := ev.Tool
+		st.usage.merge(ev.Usage)
+		st.pending.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: tool.String(), Tool: &tool, Usage: st.usage})
+
+	case EventToolBoundary:
+		st.runner.setTool(ToolUse{})
+		st.pending.demote()
+
+	case EventText, EventIntermediate, EventTextDelta:
+		// Codex emits one `agent_message` (intermediate) per assistant text fragment within a turn;
+		// deltas are the raw-concat token stream from --include-partial-messages. The boundary is
+		// the next tool/end-of-stream for all of them.
+		st.runner.setTool(ToolUse{})
+		st.usage.merge(ev.Usage)
+		if st.pending.append(ev.Text, ev.Type == EventTextDelta) {
+			st.sawText = true
+		}
+
+	case EventTextBoundary:
+		// End of a streamed text block — defer a paragraph break
+		// before the next block's deltas start.
+		st.pending.markBlockBoundary()
+
+	case EventUnknown:
+		if ev.Text != "" {
+			st.aside(ProgressEvent{Kind: ProgressKindTool, Text: "❓ " + ev.Text})
+		}
+
+	case EventNotice:
+		st.pending.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: ev.Text})
+
+	case EventError:
+		if ev.Text != "" {
+			st.aside(ProgressEvent{Kind: ProgressKindTool, Text: "❌ " + ev.Text})
+		}
+
+	case EventCompact:
+		if ev.Compact != nil {
+			tool := CompactToolUse(ev.Compact.Trigger, ev.Compact.PreTokens, ev.Compact.PostTokens, "")
+			st.aside(ProgressEvent{Kind: ProgressKindTool, Text: tool.String(), Tool: &tool})
+		}
+
+	case EventResult:
+		// `result` marks the end of one agent-loop iteration, not
+		// the end of the run. claude -p --output-format stream-json
+		// keeps the loop alive while background tasks (run_in_background,
+		// Monitor) are pending and injects their completions as
+		// <task-notification> user messages → another assistant turn
+		// → another `result`. We let those subsequent events flow
+		// through normally; the run ends when the CLI exits and the
+		// read loop hits EOF.
+		if ev.Error != "" {
+			if st.err == nil {
+				st.err = fmt.Errorf("%s: %s", st.backend, ev.Error)
+			}
+			// What the model said before the error stays visible, as narration next to it.
+			st.pending.demote()
+			return
+		}
+		// Trust result.text only when no assistant text blocks
+		// were seen (older Claude streams, or backends that do
+		// not emit per-block text). Otherwise result.text just
+		// duplicates the block already held in pending.
+		if ev.Text != "" && !st.sawText {
+			st.results = append(st.results, ev.Text)
+		}
+		// Merge usage from result event. Do not emit a context progress update here:
+		// result is immediately followed by final delivery, where the timeline prints
+		// the end-of-turn context once. Updating the dots right before removing them
+		// creates a visible but meaningless flicker.
+		st.usage.merge(ev.Usage)
+	}
+}
+
+// aside emits an out-of-band event, which is not a content boundary. Pending narration is flushed
+// first so the log reads in stream order — but never in suppressed mode, where the buffer holds the
+// final answer and demoting it here would silently drop everything written before the event.
+func (st *eventStream) aside(ev ProgressEvent) {
+	if !st.opts.SuppressNarrationProgress {
+		st.pending.demote()
+	}
+	st.pending.emitTool(ev)
+}
+
+// fail ends a turn that did not complete. Whatever is pending is not a sanctioned final answer, but
+// it may be substantial narration the user was about to see: it is demoted, so the delivery shows it
+// next to the error.
+func (st *eventStream) fail(err error) RunResult {
+	st.pending.demote()
+	_ = st.pending.drain()
+	return RunResult{SessionID: st.sessionID, Error: err}
+}
+
+// finish ends a completed turn: whatever stayed in pending past the last tool boundary is the actual
+// reply. drain also closes the buffer, so an in-flight idle-timer callback becomes a no-op before the
+// caller stops taking progress.
+func (st *eventStream) finish() RunResult {
+	if remainder := st.pending.drain(); remainder != "" {
+		st.results = append(st.results, remainder)
+	}
+	st.usage.Model = cmp.Or(st.usage.Model, st.model)
+	return RunResult{SessionID: st.sessionID, Text: strings.Join(st.results, "\n"), Usage: st.usage, RateLimit: st.rateLimit}
 }
 
 // maxEventLine caps a single backend JSON event line. Lines up to this size are

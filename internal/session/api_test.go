@@ -1,53 +1,53 @@
 package session
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 )
 
-func TestAddPersistedFailureRestoresSessionAndDefaults(t *testing.T) {
-	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	s, err := LoadStore()
-	if err != nil {
+func TestMutationsThatCannotBeSavedAreUndone(t *testing.T) {
+	s := openStore(t)
+	s.New("user:test", "first", "/work", ScopeDefaults{RunSettings: RunSettings{Backend: "codex"}})
+	s.New("user:test", "second", "/work", ScopeDefaults{})
+	if err := errors.Join(s.Save(), os.Remove(s.path), os.Mkdir(s.path, 0700)); err != nil {
 		t.Fatal(err)
 	}
-	first := s.New("user:test", "first", "/work", ScopeDefaults{Backend: "codex"})
-	if err := s.Save(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(s.path, s.path+".saved"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(s.path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	_, err = s.AddPersisted("user:test", &Session{Name: "uncommitted"}, &ScopeDefaults{Backend: "claude"})
-	if err == nil {
-		t.Fatal("expected save failure")
-	}
-	if got := s.Active("user:test"); got == nil || got.KlaxID != first.KlaxID {
-		t.Fatal("active session was not restored")
-	}
-	if len(s.SessionsFor("user:test")) != 1 || s.Scope["user:test"].Backend != "codex" {
-		t.Fatal("failed creation changed store")
-	}
-	if _, err := os.Stat(filepath.Join(StoreDir(), "sessions.json.saved")); err != nil {
-		t.Fatal(err)
+	before, _ := json.Marshal(s)
+	for name, change := range map[string]func() error{
+		"add": func() error {
+			_, err := s.AddPersisted("user:test", func(def *ScopeDefaults) (*Session, error) {
+				def.Backend = "claude"
+				return &Session{Name: "uncommitted"}, nil
+			})
+			return err
+		},
+		"ensure": func() error { return s.Ensure("user:new", "uncommitted", "/work", ScopeDefaults{}) },
+		"switch": func() error { _, err := s.Switch("user:test", 0); return err },
+		"template": func() error {
+			return s.UpdateScopeDefaults("user:test", func(def *ScopeDefaults) { def.CWD = "/other" })
+		},
+	} {
+		if err := change(); err == nil {
+			t.Fatalf("%s: expected save failure", name)
+		}
+		if after, _ := json.Marshal(s); !bytes.Equal(before, after) {
+			t.Fatalf("%s: failed save changed the store: %s -> %s", name, before, after)
+		}
 	}
 }
 
-func TestDeleteByIDUsesIdentityAfterOrderChanges(t *testing.T) {
-	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	s, err := LoadStore()
-	if err != nil {
+func TestClosePersistedUsesIdentityAfterOrderChanges(t *testing.T) {
+	s := openStore(t)
+	first := s.New("user:test", "first", "/work", ScopeDefaults{})
+	second := s.New("user:test", "second", "/work", ScopeDefaults{})
+	if _, err := s.ReorderPersisted("user:test", []string{second.KlaxID, first.KlaxID}); err != nil {
 		t.Fatal(err)
 	}
-	first := s.New("user:test", "first", "/work", ScopeDefaults{})
-	second := s.Add("user:test", &Session{Name: "second"})
-	s.Reorder("user:test", []string{second.KlaxID, first.KlaxID})
-	if !s.DeleteByID("user:test", first.KlaxID) {
-		t.Fatal("target not deleted")
+	if err := s.ClosePersisted("user:test", first.KlaxID); err != nil {
+		t.Fatal(err)
 	}
 	if s.Get("user:test", second.KlaxID) == nil || s.Get("user:test", first.KlaxID) != nil {
 		t.Fatal("wrong identity deleted")

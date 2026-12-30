@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/PiDmitrius/klax/internal/durable"
 )
 
 // RateLimitState stores one rate limit (e.g. five_hour or seven_day).
@@ -47,14 +49,11 @@ func LoadState() *State {
 func (s *State) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, data, 0600)
+	return durable.WriteFile(s.path, data, 0600)
 }
 
 // backend returns the state for a backend, creating it if needed.

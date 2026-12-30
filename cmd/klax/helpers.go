@@ -203,11 +203,8 @@ var (
 
 // htmlToYMMarkdown converts klax's internal command-output HTML into Yandex
 // Messenger's own always-on markdown-like syntax (**bold**, `code`, fenced
-// code blocks, [text](url) links — see YM_API_NOTES.md), which the client
-// actually renders. This is why ym gets its own converter instead of sharing
-// VK's stripHTML: VK has no text formatting at all, so stripping is correct
-// there, but doing the same for ym would throw away real, confirmed-working
-// capability (e.g. the active-session bold marker in /sessions).
+// code blocks, [text](url) links), which the client actually renders. VK has no
+// text formatting at all, so stripHTML is enough there.
 func htmlToYMMarkdown(s string) string {
 	s = reYMPre.ReplaceAllString(s, "```\n$1\n```")
 	s = reYMBold.ReplaceAllString(s, "**$1**")
@@ -277,7 +274,7 @@ func (d *daemon) effortsForModel(backend, model string) []modelEntry {
 }
 
 func (d *daemon) backendText(sk string, sess *session.Session) string {
-	current := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
+	current := d.backendName(sk, sess)
 	backends := []string{"claude", "codex"}
 	var sb strings.Builder
 	for _, name := range backends {
@@ -291,8 +288,7 @@ func (d *daemon) backendText(sk string, sess *session.Session) string {
 }
 
 func (d *daemon) modelText(sk string, sess *session.Session) string {
-	def := d.scopeDefaults(sk)
-	backend := resolveSessionBackend(sess, def, d.cfg.GetDefaultBackend())
+	backend := d.backendName(sk, sess)
 	models := d.modelsForBackend(backend)
 
 	var sb strings.Builder
@@ -317,8 +313,7 @@ func (d *daemon) modelText(sk string, sess *session.Session) string {
 }
 
 func (d *daemon) thinkText(sk string, sess *session.Session) string {
-	def := d.scopeDefaults(sk)
-	backend := resolveSessionBackend(sess, def, d.cfg.GetDefaultBackend())
+	backend := d.backendName(sk, sess)
 	efforts := d.effortsForModel(backend, sess.ModelRequested)
 
 	var sb strings.Builder
@@ -338,28 +333,6 @@ func (d *daemon) thinkText(sk string, sess *session.Session) string {
 	}
 	if current != "" && !validOption(efforts, current) {
 		fmt.Fprintf(&sb, "<b>%s ✅</b>\n", html.EscapeString(current))
-	}
-	return sb.String()
-}
-
-func claudeTTYLabel(sess *session.Session) string {
-	if sess != nil && sess.TTY {
-		return "on"
-	}
-	return "off"
-}
-
-func (d *daemon) ttyText(sk string, sess *session.Session) string {
-	if resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend()) != "claude" {
-		return "TTY (только claude)"
-	}
-	var sb strings.Builder
-	if sess != nil && sess.TTY {
-		sb.WriteString("<b>/tty_on ✅</b>\n")
-		sb.WriteString("/tty_off\n")
-	} else {
-		sb.WriteString("/tty_on\n")
-		sb.WriteString("<b>/tty_off ✅</b>\n")
 	}
 	return sb.String()
 }
@@ -413,7 +386,6 @@ func (d *daemon) settingsText(chatID, sk string, sess *session.Session) string {
 		"⚙️ Движок:\n" + strings.TrimSuffix(d.backendText(sk, sess), "\n"),
 		"🤖 Модель:\n" + strings.TrimSuffix(d.modelText(sk, sess), "\n"),
 		"🧠 Мышление:\n" + strings.TrimSuffix(d.thinkText(sk, sess), "\n"),
-		"🖥 TTY:\n" + strings.TrimSuffix(d.ttyText(sk, sess), "\n"),
 	}
 	if groupText := d.groupModeText(chatID); groupText != "" {
 		sections = append(sections, groupText)
@@ -492,7 +464,6 @@ func helpText() string {
 /cwd [путь] — рабочая директория
 /model [name] — выбор модели
 /think — уровень мышления
-/tty — TTY (только claude)
 /groups — режим группы
 /verbose — промежуточный вывод группы
 /attachments — режим вложений в группе (off/on/any)
@@ -537,7 +508,7 @@ func (d *daemon) statusText(chatID string) string {
 		}
 	}
 
-	backend := resolveSessionBackend(sess, d.scopeDefaults(chatID), d.cfg.GetDefaultBackend())
+	backend := d.backendName(chatID, sess)
 	model := sess.ModelUsed
 	if model == "" {
 		model = sess.ModelRequested
@@ -549,7 +520,6 @@ func (d *daemon) statusText(chatID string) string {
 	if think == "" {
 		think = "по умолчанию"
 	}
-	tty := claudeTTYLabel(sess)
 	verboseLine := ""
 	if isGroupChatID(chatID) {
 		verbose := "off"
@@ -572,8 +542,8 @@ func (d *daemon) statusText(chatID string) string {
 	statusBlankLine := strings.Repeat("\u2800", 16)
 
 	return fmt.Sprintf(
-		"<b>✅ klax</b> v%s%s\n%s\n📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n%s%s%s%s\n💬 Сообщений: %d",
-		version, versionPad, statusBlankLine, html.EscapeString(sess.Name), sessionModeLabel(chatID), backend, model, think, tty, verboseLine, statusLine, contextLine, rateLine, sess.Messages,
+		"<b>✅ klax</b> v%s%s\n%s\n📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n%s%s%s%s\n💬 Сообщений: %d",
+		version, versionPad, statusBlankLine, html.EscapeString(sess.Name), sessionModeLabel(chatID), backend, model, think, verboseLine, statusLine, contextLine, rateLine, sess.Messages,
 	)
 }
 
@@ -598,7 +568,7 @@ func timeAgo(t time.Time) string {
 func (d *daemon) hasMultipleBackends(sk string, sessions []*session.Session) bool {
 	seen := ""
 	for _, s := range sessions {
-		b := effectiveBackendName(d.cfg, d.scopeDefaults(sk), s)
+		b := d.backendName(sk, s)
 		if seen == "" {
 			seen = b
 		} else if seen != b {
@@ -619,7 +589,7 @@ func (d *daemon) formatSessionLine(sk string, sb *strings.Builder, i int, s *ses
 	}
 	backendSuffix := ""
 	if showBackend {
-		b := effectiveBackendName(d.cfg, d.scopeDefaults(sk), s)
+		b := d.backendName(sk, s)
 		backendSuffix = fmt.Sprintf(" (%s)", b)
 	}
 	if s.Active {

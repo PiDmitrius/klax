@@ -31,10 +31,10 @@ type apiFixture struct {
 func newAPIFixture(t *testing.T, start, finish, backend string) *apiFixture {
 	t.Helper()
 	dir := t.TempDir()
-	t.Setenv("KLAX_DATA_DIR", filepath.Join(dir, "data"))
 	t.Setenv("KLAX_API_TEST_DIR", dir)
 	t.Setenv("PATH", dir+":/usr/bin:/bin")
 	d := newTestDaemon(t)
+	t.Setenv("KLAX_DATA_DIR", filepath.Join(dir, "data"))
 	var err error
 	d.store, err = session.LoadStore()
 	if err != nil {
@@ -70,7 +70,7 @@ func newAPIFixture(t *testing.T, start, finish, backend string) *apiFixture {
 	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	sess := d.store.New("user:test", "test", dir, session.ScopeDefaults{Backend: "codex"})
+	sess := addSession(d.store, "user:test", "test", dir, session.ScopeDefaults{RunSettings: session.RunSettings{Backend: "codex"}})
 	f := &apiFixture{d: d, s: &uiServer{d: d, tokens: map[string]uiAccess{"access": {User: "test"}, "other": {User: "other"}}}, dir: dir, klaxID: sess.KlaxID}
 	t.Cleanup(func() {
 		for _, phase := range []string{"start", "finish", "backend"} {
@@ -346,7 +346,7 @@ func TestAPIQueuedAbortAndDeleteWakeWaiters(t *testing.T) {
 func TestAPINonceUnavailableAndValidation(t *testing.T) {
 	f := newAPIFixture(t, "", "", "")
 	sr := f.d.getRunner("user:test", f.klaxID)
-	if _, _, _, _, err := sr.store.Enqueue("ui:test", "", "historical", "hello", nil); err != nil {
+	if _, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "ui:test", Nonce: "historical", Text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	if w := f.send("queued", "historical"); w.Code != 204 {
@@ -371,7 +371,7 @@ func TestAPIRejectsMalformedRequestsWithoutMutations(t *testing.T) {
 	for _, c := range []struct{ path, fields string }{
 		{"/api/new", `"model":"wrong"`},
 		{"/api/settings", `"model":"wrong"`},
-		{"/api/settings", `"tty":null`},
+		{"/api/settings", `"think":1`},
 		{"/api/settings", `"groups":null`},
 		{"/api/settings", `"groups":[null]`},
 		{"/api/send", `"text":"hello","session":"wrong"`},
@@ -427,7 +427,7 @@ func TestAPISessionMutationsRollbackFailedSaveAndRetry(t *testing.T) {
 		t.Run(c.path+"/"+c.token, func(t *testing.T) {
 			f := newAPIFixture(t, "", "", "")
 			f.s.tokens["reader"] = uiAccess{User: "test", ReadOnly: true}
-			second := f.d.store.New("user:test", "second", f.dir, session.ScopeDefaults{Backend: "codex"})
+			second := addSession(f.d.store, "user:test", "second", f.dir, session.ScopeDefaults{RunSettings: session.RunSettings{Backend: "codex"}})
 			if err := f.d.store.Save(); err != nil {
 				t.Fatal(err)
 			}
@@ -670,7 +670,7 @@ func TestAPIMultipartWait(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer access")
 	r.Header.Set("Content-Type", mw.FormDataContentType())
 	w := httptest.NewRecorder()
-	f.s.handleSend(w, r)
+	f.s.routes().ServeHTTP(w, r)
 	ev := eventResponse(t, w, "finish", "success")
 	if len(ev.Turn.Request.Attachments) != 1 || ev.Turn.Request.Attachments[0].Name != "note.txt" {
 		t.Fatal("missing attachment snapshot")
@@ -801,7 +801,7 @@ func TestAPISlowFailedWriterDoesNotBlockQueue(t *testing.T) {
 	req := httptest.NewRequest("POST", "/api/send", strings.NewReader(fmt.Sprintf(`{"klax_id":%q,"text":"hello","return_on":"finish","nonce":"slow"}`, f.klaxID)))
 	req.Header.Set("Authorization", "Bearer access")
 	done := make(chan struct{})
-	go func() { defer close(done); f.s.handleSend(w, req) }()
+	go func() { defer close(done); f.s.routes().ServeHTTP(w, req) }()
 	defer func() {
 		close(w.release)
 		select {
@@ -820,7 +820,7 @@ func TestAPISlowFailedWriterDoesNotBlockQueue(t *testing.T) {
 
 func TestAPIDeletionReleasesActiveGateWaiter(t *testing.T) {
 	f := newAPIFixture(t, "block", "", "")
-	f.d.store.New("user:test", "other", f.dir, session.ScopeDefaults{Backend: "codex"})
+	addSession(f.d.store, "user:test", "other", f.dir, session.ScopeDefaults{RunSettings: session.RunSettings{Backend: "codex"}})
 	wait := asyncResponse(func() *httptest.ResponseRecorder { return f.send("finish", "deleted") })
 	f.entered(t, "start")
 	w := f.request("/api/close", fmt.Sprintf(`{"klax_id":%q}`, f.klaxID), "")
@@ -852,14 +852,14 @@ func TestMessengerDeletionPreservesFilesOnSaveFailure(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			f := newAPIFixture(t, "", "", "")
 			const sk = "user:test"
-			f.d.store.New(sk, "active", f.dir, session.ScopeDefaults{Backend: "codex"})
+			addSession(f.d.store, sk, "active", f.dir, session.ScopeDefaults{RunSettings: session.RunSettings{Backend: "codex"}})
 			if err := f.d.store.Save(); err != nil {
 				t.Fatal(err)
 			}
 			sr := f.d.getRunner(sk, f.klaxID)
 			cancelled := false
 			sr.cancel = func() { cancelled = true }
-			_, _, files, _, err := sr.store.Enqueue("tg:1", "", "pending", "pending", []sessfiles.NamedReader{{Name: "report.txt", R: strings.NewReader("DATA")}})
+			_, files, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "tg:1", Nonce: "pending", Text: "pending", Files: []sessfiles.NamedReader{{Name: "report.txt", R: strings.NewReader("DATA")}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -971,10 +971,7 @@ func TestMessengerSessionControl(t *testing.T) {
 	for _, chatID := range []string{"tg:1", "mx:1", "vk:1", "ym:test@example.org"} {
 		t.Run(chatID, func(t *testing.T) {
 			f := newAPIFixture(t, "", "", "block")
-			f.d.identities = map[int64]string{1: "test"}
-			f.d.maxIdents = map[int64]string{1: "test"}
-			f.d.vkIdents = map[int]string{1: "test"}
-			f.d.ymIdents = map[string]string{"test@example.org": "test"}
+			f.d.identities = map[string]string{"tg:1": "test", "mx:1": "test", "vk:1": "test", "ym:test@example.org": "test"}
 			if w := f.request("/api/new", `{"name":"managed"}`, ""); w.Code != 200 {
 				t.Fatal(w.Code, w.Body.String())
 			}
@@ -1019,7 +1016,7 @@ func TestMessengerSessionControl(t *testing.T) {
 
 func TestMessengerNukeWakesAPI(t *testing.T) {
 	f := newAPIFixture(t, "block", "", "")
-	f.d.identities = map[int64]string{1: "test"}
+	f.d.identities = map[string]string{"tg:1": "test"}
 	if w := f.request("/api/new", `{"name":"managed"}`, ""); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -1043,7 +1040,7 @@ func TestMessengerNukeWakesAPI(t *testing.T) {
 	}
 	nextCWD := t.TempDir()
 	f.d.cfg.DefaultCWD = nextCWD
-	if next, _ := f.d.createSession("tg:1", "user:test", "next"); next.CWD != nextCWD {
+	if next, _ := f.d.createSession("user:test", "tg:1", settingsPatch{}); next.CWD != nextCWD {
 		t.Fatalf("new session cwd = %q, want changed config %q", next.CWD, nextCWD)
 	}
 	f.release(t, "start")

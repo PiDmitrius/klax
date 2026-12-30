@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/inbound"
 )
 
@@ -107,21 +108,24 @@ func (s *Store) QueueStat() (time.Time, int64) {
 	return fi.ModTime(), fi.Size()
 }
 
-// Enqueue durably accepts one inbound message: it reserves the next turn_seq,
-// streams the files to disk (each fsynced), then appends a fsynced enq record.
-// Returns the turn_seq, a legacy marker (empty for new turns), the stored
-// file names, and whether this was a duplicate nonce that had already been accepted.
-// Holds the durable-store lock across the whole acceptance, so turn_seq allocation,
-// file writes and the enq append are one atomic unit.
-func (s *Store) Enqueue(chatID, msgID, nonce, text string, files []NamedReader) (seq int64, marker string, stored []string, duplicate bool, err error) {
-	seq, marker, stored, duplicate, _, err = s.EnqueueOrigin(chatID, msgID, nonce, text, text, files, inbound.Origin{}, false)
-	return
+// Incoming is one message to accept.
+type Incoming struct {
+	ChatID, MsgID string
+	Nonce         string // a repeated one is a duplicate; "" is never repeated
+	Text          string // what the agent is asked
+	OriginalText  string // what the sender wrote, when it differs
+	Files         []NamedReader
+	Origin        inbound.Origin
+	Read          bool // the sender has already read it
 }
 
-// EnqueueOrigin is Enqueue plus the normalized immutable message origin needed
-// by consumers at run time, including after durable replay. acceptedAt is the
-// exact timestamp written to the enq record. read records that the sender already read the message.
-func (s *Store) EnqueueOrigin(chatID, msgID, nonce, text, originalText string, files []NamedReader, origin inbound.Origin, read bool) (seq int64, marker string, stored []string, duplicate bool, acceptedAt int64, err error) {
+// Enqueue durably accepts one inbound message: it reserves the next turn_seq,
+// streams the files to disk (each fsynced), then appends a fsynced enq record.
+// Returns the turn_seq, the stored file names, whether this was a duplicate nonce that had already
+// been accepted, and the timestamp written to the enq record.
+// Holds the durable-store lock across the whole acceptance, so turn_seq allocation,
+// file writes and the enq append are one atomic unit.
+func (s *Store) Enqueue(m Incoming) (seq int64, stored []string, duplicate bool, acceptedAt int64, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.removed {
@@ -131,14 +135,14 @@ func (s *Store) EnqueueOrigin(chatID, msgID, nonce, text, originalText string, f
 	if err = s.ensureLoaded(); err != nil {
 		return
 	}
-	if nonce != "" {
+	if m.Nonce != "" {
 		var turns []Turn
 		if turns, err = s.turns(); err != nil {
 			return
 		}
 		for _, t := range turns {
-			if t.Nonce == nonce {
-				return t.Seq, t.Marker, append([]string(nil), t.Files...), true, t.TS, nil
+			if t.Nonce == m.Nonce {
+				return t.Seq, append([]string(nil), t.Files...), true, t.TS, nil
 			}
 		}
 	}
@@ -147,7 +151,7 @@ func (s *Store) EnqueueOrigin(chatID, msgID, nonce, text, originalText string, f
 	if err = s.appendRecord(record{Ev: "reserve", Seq: seq}); err != nil {
 		return
 	}
-	for i, f := range files {
+	for i, f := range m.Files {
 		var name string
 		if name, err = s.WriteFile(seq, i+1, f.Name, f.R); err != nil {
 			return
@@ -155,12 +159,11 @@ func (s *Store) EnqueueOrigin(chatID, msgID, nonce, text, originalText string, f
 		stored = append(stored, name)
 	}
 	acceptedAt = time.Now().UnixNano()
-	err = s.appendRecord(record{Ev: "enq", Seq: seq, ChatID: chatID, MsgID: msgID, Nonce: nonce, Text: text, OriginalText: originalText, Files: stored, Marker: marker, TS: acceptedAt, Origin: origin, Read: read})
+	err = s.appendRecord(record{Ev: "enq", Seq: seq, ChatID: m.ChatID, MsgID: m.MsgID, Nonce: m.Nonce, Text: m.Text, OriginalText: m.OriginalText, Files: stored, TS: acceptedAt, Origin: m.Origin, Read: m.Read})
 	return
 }
 
-// MarkRun/MarkDone/MarkErr append progress/terminal records for a turn.
-func (s *Store) MarkRun(seq int64) error { return s.mark(record{Ev: "run", Seq: seq}) }
+// MarkRunMeta, MarkDone and MarkErr append progress and terminal records for a turn.
 func (s *Store) MarkRunMeta(seq int64, backend, backendID, promptDigest string, fromEvent int64) error {
 	return s.mark(record{Ev: "run", Seq: seq, Backend: backend, BackendID: backendID, PromptDigest: promptDigest, FromEvent: fromEvent})
 }
@@ -409,7 +412,7 @@ func (s *Store) appendRecord(r record) error {
 	if s.removed {
 		return ErrRemoved // a removed store must not be resurrected by a late append
 	}
-	if err := mkdirAllSync(s.dir); err != nil {
+	if err := durable.MkdirAll(s.dir); err != nil {
 		return err
 	}
 	qp := s.queuePath()
@@ -446,7 +449,7 @@ func (s *Store) appendRecord(r record) error {
 		return err
 	}
 	if newFile {
-		return fsyncDir(s.dir) // make the new queue.jsonl directory entry durable
+		return durable.SyncDir(s.dir) // make the new queue.jsonl directory entry durable
 	}
 	return nil
 }

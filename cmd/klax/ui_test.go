@@ -29,8 +29,8 @@ func decodeEvent(t *testing.T, raw json.RawMessage) uiEventJSON {
 
 func TestQueuedCountExcludesFirstIdleQueuedMessage(t *testing.T) {
 	d := &daemon{runners: map[runnerKey]*sessionRunner{}}
-	sr := &sessionRunner{runner: runner.New(), queue: []queuedMsg{{turnSeq: 1}}}
-	d.runners[runnerKey{sk: "user:x", klaxID: "s1"}] = sr
+	sr := d.getRunner("user:x", "s1")
+	sr.queue = []queuedMsg{{turnSeq: 1}}
 	if got := d.queuedCount("user:x", "s1"); got != 0 {
 		t.Fatalf("idle first queued count = %d, want 0", got)
 	}
@@ -197,25 +197,25 @@ func TestUIServerAuth(t *testing.T) {
 
 	bearer := httptest.NewRequest("GET", "/api/state", nil)
 	bearer.Header.Set("Authorization", "Bearer secret")
-	if u, ok := s.auth(bearer); !ok || u != "alice" {
-		t.Fatalf("bearer auth: got %q ok=%v", u, ok)
+	if u, ok := s.access(bearer); !ok || u.User != "alice" {
+		t.Fatalf("bearer auth: got %+v ok=%v", u, ok)
 	}
 
 	// A query-string token is NOT accepted: every UI request (incl. the changes long-poll)
 	// sets the Authorization header, so there is no ?token= auth path.
 	query := httptest.NewRequest("GET", "/api/state?token=secret", nil)
-	if _, ok := s.auth(query); ok {
+	if _, ok := s.access(query); ok {
 		t.Fatal("query token must not authenticate")
 	}
 
 	bad := httptest.NewRequest("GET", "/api/state", nil)
 	bad.Header.Set("Authorization", "Bearer nope")
-	if _, ok := s.auth(bad); ok {
+	if _, ok := s.access(bad); ok {
 		t.Fatal("unknown token must not authenticate")
 	}
 
 	none := httptest.NewRequest("GET", "/api/state", nil)
-	if _, ok := s.auth(none); ok {
+	if _, ok := s.access(none); ok {
 		t.Fatal("missing token must not authenticate")
 	}
 }
@@ -223,7 +223,7 @@ func TestUIServerAuth(t *testing.T) {
 // The UI shares the session list with messenger DMs for the same person: a
 // ui:<id> chat and a mapped tg DM both resolve to user:<id>.
 func TestSessionKeyUISharesIdentity(t *testing.T) {
-	d := &daemon{identities: map[int64]string{42: "alice"}}
+	d := &daemon{identities: map[string]string{"tg:42": "alice"}}
 	if got := d.sessionKey("ui:alice"); got != "user:alice" {
 		t.Fatalf("ui sessionKey = %q, want user:alice", got)
 	}
@@ -273,6 +273,22 @@ func TestDeliveryForMirrorsMessengerToUI(t *testing.T) {
 	}
 }
 
+func TestMirrorLearnsTheResultWhileMessengerIsStuck(t *testing.T) {
+	tp := newStuckTransport(t)
+	d := newTestDeliveryDaemon(tp)
+	d.uiHub = newUIHub()
+	del := d.deliveryFor(context.Background(), queuedMsg{chatID: "tg:1", sessKey: "user:alice", klaxID: "s7"}, true)
+	woken := d.uiHub.waitChan("alice")
+	done := make(chan struct{})
+	go func() {
+		del.Final(runner.RunResult{Text: "done"})
+		close(done)
+	}()
+	soon(t, func() { <-woken })
+	tp.release()
+	<-done
+}
+
 // newUIDelivery pokes the CANONICAL user's held polls (user:alice -> "alice"), never the raw messenger id.
 func TestUIDeliveryUsesCanonicalSessionUser(t *testing.T) {
 	h := newUIHub()
@@ -295,7 +311,7 @@ func TestUIDeliveryUsesCanonicalSessionUser(t *testing.T) {
 
 func TestUITransportUsesCanonicalSessionUser(t *testing.T) {
 	h := newUIHub()
-	d := &daemon{uiHub: h, identities: map[int64]string{42: "alice"}}
+	d := &daemon{uiHub: h, identities: map[string]string{"tg:42": "alice"}}
 	if err := (&uiTransport{d: d}).SendMessage("tg:42", "status", "", ""); err != nil {
 		t.Fatalf("SendMessage: %v", err)
 	}

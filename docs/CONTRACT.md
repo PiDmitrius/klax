@@ -50,8 +50,10 @@ expresses it, so an entry can be checked and can be proven stale.
    uptime and resource measurements do not advance the cursor or emit events. A cursor from another
    process or behind the ring resyncs. The detector never waits for a session's first index: until
    `warmTranscripts` (`cmd/klax/queue.go`) has read that transcript, the session's tab has no unread
-   count, and only its own `/api/transcript` waits. Forbidden: a separate reload path, per-client state on the
-   server, or a turn row copying a session-level value.
+   count, and only its own `/api/transcript` waits. Nor does it wait for a large linked file: until
+   `storeAside` (`cmd/klax/outbound.go`) has stored it, the turn is shown running, with nothing to
+   stop (`storing` in its head), and ends before the text with that link. Forbidden: a separate
+   reload path, per-client state on the server, or a turn row copying a session-level value.
 
 6. **The unread axis is the durable `(turn_seq, block_seq)`,** carried on the wire and stored as
    `read_pos` `"<turn_seq>.<block_seq>"` and encoded in the client as `pos = turn * POS_MULT + block`
@@ -73,10 +75,10 @@ expresses it, so an entry can be checked and can be proven stale.
    use the actual unread positions throughout.
 
 7. **Each chat serializes live animation.** Every live trigger goes through `Chat.commitLive`
-   guarded by that chat's `liveBusy` (`cmd/klax/ui_static/app.js`), which accumulates instead of stacking.
+   guarded by that chat's `liveBusy` (`cmd/klax/ui_static/chat.js`), which accumulates instead of stacking.
    Forbidden: rendering live outside it.
 
-8. **Dropdowns belong to their dialog or panel** (`cmd/klax/ui_static/modal.js`, `tabs.js`, `system.js`, `app.js`).
+8. **Dropdowns belong to their dialog or panel** (`cmd/klax/ui_static/modal.js`, `settings.js`, `system.js`, `scope.js`).
    Background refreshes must preserve an open menu. Escape dismisses the menu first.
 
 9. **A row's visual class is computed once.** `blockCls` (`cmd/klax/ui_static/render.js`) maps a
@@ -105,9 +107,10 @@ expresses it, so an entry can be checked and can be proven stale.
     binds to it at enqueue. Forbidden: resolving a running turn through the chat's *active*
     session, and forbidden: parsing an id or relying on its length.
 
-13. **Backend and CWD freeze once a session has messages.** Both surfaces refuse the change under
-    the store lock (`cmd/klax/commands.go`, `cmd/klax/ui_settings.go`), which is what keeps a
-    turn's file-link keys stable. Everything else that affects a run is only busy-gated.
+13. **Backend and CWD freeze once a session has messages.** Chat commands and the page change a
+    session through the same `changeSettings` (`cmd/klax/settings.go`), which refuses under the
+    store lock; that is what keeps a turn's file-link keys stable. Everything else that affects a
+    run is only busy-gated, while the session can accept no message.
 
 ## Files
 
@@ -128,7 +131,7 @@ expresses it, so an entry can be checked and can be proven stale.
 17. **`docs/audit-v2.md` + `docs/audit-v2.schema.json` are the external contract** for the audit
     stream. A turn's terminal outcome is carried by `result.status` and `result.error`; blocks are
     a rendering helper, not forensic evidence. Forbidden: changing the meaning or required shape of
-    an existing event inside v2.
+    an existing event inside v2. A field that describes a setting goes with the setting.
 
 ## Backend transcript
 
@@ -143,10 +146,10 @@ expresses it, so an entry can be checked and can be proven stale.
 
 19. **A published timeline block never changes.** A turn's blocks come only from appended
     transcript records (`internal/history`) and are final when they first appear: a later record
-    only appends blocks, and a local file link is published or recorded as text at its first build
+    only appends blocks, and by then each local file link is published or recorded as text
     (`MarkUnpublished`, `internal/sessfiles/links.go`). The turn's head — state, context line — is
     what changes; a terminal error block is appended. A build that could not record a link's
-    outcome is not final and is rebuilt (`uiFileLinkRetry`, `cmd/klax/ui.go`). klax's own blocks
+    outcome is not final and is rebuilt (`uiDegradedRetry`, `cmd/klax/ui.go`). klax's own blocks
     (error, cancel, hook warnings) stay last, so a backend record arriving after them shifts them,
     and a backend error replaces klax's generic one (`explainedByTranscript`,
     `cmd/klax/readmodel.go`). Forbidden: amending a published block from a later record, and
@@ -155,14 +158,16 @@ expresses it, so an entry can be checked and can be proven stale.
 ## Web UI layout
 
 20. **A preset arranges modules.** `mountLayout` (`cmd/klax/ui_static/layout.js`) mounts the roots
-    supplied by `index.html`. Each chat owns its selection, scroll position and animations. The
-    page owns the live stream and the session model. Drafts and pending sends belong to the
-    session (`compose.js`). An attachment is read once, when it is added: a send carries what its
-    chip shows. A change of focus must never redirect a send, cancellation or abort.
+    supplied by `index.html`. Each chat owns its selection, scroll position and animations
+    (`chat.js`). The page owns the live stream and what it holds of the sessions (`sessions.js`).
+    Drafts and pending sends belong to the session (`compose.js`). An attachment is read once,
+    when it is added: a send carries what its chip shows. A change of focus must never redirect a
+    send, cancellation or abort.
     Switching layouts keeps the chat and composer mounted on the same DOM nodes. A chat at its
     end stays there. Above it, the first visible line keeps its place, as far as the chat can
     scroll. So it is while a docked panel slides or its border is dragged, in a window of
-    another size, and when a session is opened again in another width (`follow` in `app.js`).
+    another size, when messages come in or go above it or a picture there takes its size, and
+    when a session is opened again (`holdPlace` in `chat.js`).
     Grouping, filtering and sorting sessions do not change the open session or publish a tab
     order.
     The sidebar presets use activity order at every level. Activity is the latest time the
@@ -199,7 +204,7 @@ expresses it, so an entry can be checked and can be proven stale.
     it accessible. Hiding the panel and opening the drawer are separate states, so a change
     of width does not turn one into the other. A newly selected session appears as soon as its
     history is available, even while the drawer closes. A covered chat goes on with its live
-    updates, and only its read progress waits (`Chat.setCovered` in `app.js`).
+    updates, and only its read progress waits (`Chat.setCovered` in `chat.js`).
 
 22. **The innermost scrolling pane owns the gesture.** The browser scrolls overflowing content
     vertically in the folder panel (`#tabswrap`) and horizontally in the tab strip (`#tabs`).
@@ -225,9 +230,10 @@ expresses it, so an entry can be checked and can be proven stale.
     close in, in one movement. Messages at rest are drawn the same throughout. Forbidden:
     animating the `transform` or `opacity` of a message in a live update. That puts it, and what
     lies over it, on layers where text looks different (`--fade` in `app.css`). Trimming the
-    history of a chat on the screen moves nothing (`Chat.room` in `app.js`).
+    history of a chat on the screen moves nothing (`Chat.room` in `chat.js`).
     Another session waits for its history for up to 250 ms before the previous one goes
-    (`selectSession` in `app.js`). What is out of sight changes at once.
+    (`selectSession` in `chat.js`). What is out of sight changes at once (`sight` in `motion.js`),
+    except rows that enter or leave a list: their places open and close together.
 
 25. **The app leaves the on-screen keyboard its part of the page.** While the composer has the
     focus, `#app` takes what is left above it (`initKeyboard` in `app.js`). The header stays

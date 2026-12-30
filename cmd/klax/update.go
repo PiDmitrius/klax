@@ -55,11 +55,6 @@ func bumpPatchTo(srcDir string, logw io.Writer) (string, error) {
 	return newNumber, nil
 }
 
-func bumpPatch(srcDir string) error {
-	_, err := bumpPatchTo(srcDir, os.Stdout)
-	return err
-}
-
 const repo = "PiDmitrius/klax"
 
 var (

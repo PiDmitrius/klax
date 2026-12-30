@@ -93,8 +93,9 @@ export function selectionInLog(el){
 }
 
 // A point in the log is kept as its top-level item (render key) and a character
-// offset in the item's message text (the .body elements, in order). That text does not change when
-// the unread line splits or merges a message, or when a message node is patched, rebuilt or moved.
+// offset in the item's message text (the .body elements, in order; a picture counts as one). That text
+// does not change when the unread line splits or merges a message, or when a message node is patched,
+// rebuilt or moved.
 // A selection endpoint outside the log is kept as is.
 function inBody(el){ return el.nodeType === 1 && el.classList.contains("body"); }
 function textOffset(root, node, offset){
@@ -107,26 +108,28 @@ function textOffset(root, node, offset){
       found = true;
       return;
     }
-    if(el.nodeType === 3){ if(body) n += el.data.length; return; }
+    if(el.nodeType === 3 || el.nodeName === "IMG"){ if(body) n += el.data?.length ?? 1; return; }
     for(const c of el.childNodes){ visit(c, body); if(found) return; }
   };
   visit(root, false);
   return found ? n : null;
 }
 function textPoint(root, chars){
+  const point = (el, end) => el.nodeType === 3 ? [el, end] : [el.parentNode, Array.from(el.parentNode.childNodes).indexOf(el) + end];
   let last = null;
   const visit = (el, body) => {
     body = body || inBody(el);
-    if(el.nodeType === 3){
+    if(el.nodeType === 3 || el.nodeName === "IMG"){
       if(!body) return null;
-      if(chars <= el.data.length) return [el, chars];
-      chars -= el.data.length; last = el;
+      const size = el.data?.length ?? 1;
+      if(chars <= size) return point(el, chars);
+      chars -= size; last = point(el, size);
       return null;
     }
     for(const c of el.childNodes){ const p = visit(c, body); if(p) return p; }
     return null;
   };
-  return visit(root, false) || (last ? [last, last.data.length] : null);
+  return visit(root, false) || last;
 }
 export function savePoint(col, node, offset){
   if(!col.contains(node)) return { node, offset };

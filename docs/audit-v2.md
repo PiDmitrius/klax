@@ -83,7 +83,8 @@ part of the audited turn snapshot.
 - Stream consumers ignore unknown v2 event names and unknown object
   properties. A command bound to one exact event may reject a different event.
 - Adding another event family or additive optional fields does not require v3.
-  Changing the meaning or required shape of an existing event does.
+  Changing the meaning or required shape of an existing event does. Only a field
+  that describes a setting of klax goes from v2 along with the setting.
 
 ## Boundary ordering
 
@@ -275,8 +276,7 @@ copy any bytes they need before the hook returns.
   "backend_id": "89c19fb7-690b-4bf1-85ef-4d68cdfd49df",
   "cwd": "/work/project",
   "model_requested": "sonnet",
-  "think": "high",
-  "tty": false
+  "think": "high"
 }
 ```
 
@@ -285,7 +285,6 @@ copy any bytes they need before the hook returns.
 - `cwd` is the backend working directory.
 - `model_requested` and `think` are explicit launch overrides and are omitted
   when unset.
-- `tty` says whether klax used its TTY integration.
 
 The backend-reported effective model belongs in `result.model_used`.
 
@@ -550,8 +549,7 @@ into blocks. Trace enrichment failure does not change the backend result status.
       "backend_id": "89c19fb7-690b-4bf1-85ef-4d68cdfd49df",
       "cwd": "/work/project",
       "model_requested": "sonnet",
-      "think": "high",
-      "tty": false
+      "think": "high"
     }
   }
 }
@@ -609,8 +607,7 @@ into blocks. Trace enrichment failure does not change the backend result status.
       "backend_id": "89c19fb7-690b-4bf1-85ef-4d68cdfd49df",
       "cwd": "/work/project",
       "model_requested": "sonnet",
-      "think": "high",
-      "tty": false
+      "think": "high"
     },
     "result": {
       "status": "success",

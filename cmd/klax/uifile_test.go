@@ -60,9 +60,14 @@ func TestHandleFileUsesDisplayNameForDownload(t *testing.T) {
 
 	d := newTestDeliveryDaemon(&fakeTransport{})
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
-	sess := d.store.New("user:alice", "one", cwd, session.ScopeDefaults{})
+	sess := addSession(d.store, "user:alice", "one", cwd, session.ScopeDefaults{})
 	store := sessfiles.Open("user:alice", sess.KlaxID)
-	stored, _, err := store.Adopt(filepath.Base(src), src)
+	file, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	stored, _, err := store.Adopt(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,10 +142,10 @@ func TestInboundTextShowsAttachmentSize(t *testing.T) {
 	var err error
 
 	store := sessfiles.Open("user:alice", "s1")
-	_, _, _, _, err = store.Enqueue("user:alice", "", "nonce", "see attached", []sessfiles.NamedReader{{
+	_, _, _, _, err = store.Enqueue(sessfiles.Incoming{ChatID: "user:alice", Nonce: "nonce", Text: "see attached", Files: []sessfiles.NamedReader{{
 		Name: "report.md",
 		R:    bytes.NewReader(bytes.Repeat([]byte("x"), 10000)),
-	}})
+	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,16 +205,14 @@ func TestNewSessionAfterDeleteGetsFreshStore(t *testing.T) {
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
 	sk := "user:alice"
 
-	a := d.store.New(sk, "a", "/tmp", session.ScopeDefaults{})
+	a := addSession(d.store, sk, "a", "/tmp", session.ScopeDefaults{})
 	if _, err := d.sessionStore(sk, a.KlaxID).Commit(sessfiles.LinkRecord{Blob: "000001-01-x.png", Name: "x.png", ContentType: "image/png"}); err != nil {
 		t.Fatal(err)
 	}
 	d.removeSessionStore(sk, a.KlaxID) // marks a's canonical Store removed
-	if !d.store.Delete(sk, 0) {
-		t.Fatal("delete failed")
-	}
+	delete(d.store.Chats, sk)
 
-	b := d.store.New(sk, "b", "/tmp", session.ScopeDefaults{})
+	b := addSession(d.store, sk, "b", "/tmp", session.ScopeDefaults{})
 	if b.KlaxID == a.KlaxID {
 		t.Fatalf("klax_id reused after delete: %s", b.KlaxID)
 	}

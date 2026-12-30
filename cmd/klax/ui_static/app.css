@@ -764,7 +764,7 @@
   .sname { width: 240px; max-width: 100%; padding: 7px 9px; border-radius: 8px;
            border: 1px solid var(--border); background: var(--panel); color: var(--fg); font: inherit; }
   .sname:disabled { opacity: .45; cursor: not-allowed; }
-  /* Custom dropdown (tabs.js selectHTML) — replaces the native <select> so it matches the UI and its
+  /* Custom dropdown (settings.js selectHTML) — replaces the native <select> so it matches the UI and its
      open state is ours to see (background refreshes hold off while a menu is open). */
   .sselect { position: relative; width: 240px; max-width: 100%; }
   .sselect-btn:not(.plus) { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;

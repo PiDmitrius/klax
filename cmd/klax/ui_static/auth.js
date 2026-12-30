@@ -3,7 +3,7 @@ import { api, getToken, setToken, onAuthFailure } from "./base.js";
 let readOnly = true;
 export function isReadOnly(){ return readOnly; }
 
-export function consumeLoginLink(){
+function consumeLoginLink(){
   if(!location.hash.startsWith("#login=")) return false;
   const params = new URLSearchParams(location.hash.slice(1));
   const token = params.get("login") || "";

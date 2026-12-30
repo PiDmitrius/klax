@@ -73,7 +73,7 @@ func TestAuditJSONUsesDocumentedV2Names(t *testing.T) {
 	turn, err := newAuditTurn(
 		queuedMsg{turnSeq: 1, sessKey: "user:test", klaxID: "s1"},
 		nil,
-		&session.Session{CWD: "/work", ModelRequested: "requested"},
+		&session.Session{CWD: "/work", RunSettings: session.RunSettings{ModelRequested: "requested"}},
 		"go", "codex", now,
 	)
 	if err != nil {

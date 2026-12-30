@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/ids"
 	"github.com/PiDmitrius/klax/internal/session"
 )
@@ -36,7 +37,6 @@ type legacySession struct {
 	ModelOverride          string   `json:"model_override"`
 	ThinkOverride          string   `json:"think_override"`
 	EffortOverride         string   `json:"effort_override"`
-	ClaudeTTY              bool     `json:"claude_tty"`
 	ContextWindow          int      `json:"ctx_window"`
 	ContextUsed            int      `json:"ctx_used"`
 	Messages               int      `json:"messages"`
@@ -51,7 +51,6 @@ type legacyDefaults struct {
 	Backend             string `json:"backend"`
 	Model               string `json:"model"`
 	Think               string `json:"think"`
-	ClaudeTTY           bool   `json:"claude_tty"`
 	CWD                 string `json:"cwd"`
 	GroupMode           *bool  `json:"group_mode"`
 	GroupVerbose        *bool  `json:"group_verbose"`
@@ -102,7 +101,7 @@ func MigrateStore() error {
 	default:
 		mapping = newMapping(old)
 		buf, _ := json.MarshalIndent(mapping, "", "  ")
-		if err := writeDurable(journal, buf); err != nil {
+		if err := durable.WriteFile(journal, buf, 0600); err != nil {
 			return fmt.Errorf("migrate: write %s: %w", journal, err)
 		}
 	}
@@ -118,14 +117,14 @@ func MigrateStore() error {
 		if err != nil {
 			return err
 		}
-		if err := writeDurable(storePath, buf); err != nil {
+		if err := durable.WriteFile(storePath, buf, 0600); err != nil {
 			return fmt.Errorf("migrate: write sessions.json: %w", err)
 		}
 	}
 	if err := os.Rename(journal, filepath.Join(dir, "sessions.migrated.json")); err != nil {
 		return err
 	}
-	return fsyncDir(dir)
+	return durable.SyncDir(dir)
 }
 
 func newMapping(old legacyStore) map[string][]migratedSession {
@@ -179,7 +178,7 @@ func migrateDirs(mapping map[string][]migratedSession) error {
 			}
 		}
 		if moved {
-			if err := fsyncDir(parent); err != nil {
+			if err := durable.SyncDir(parent); err != nil {
 				return err
 			}
 		}
@@ -202,10 +201,10 @@ func migrateQueues(mapping map[string][]migratedSession) error {
 				return err
 			}
 			if out, changed := renameQueueKeys(data); changed {
-				if err := writeDurable(path, out); err != nil {
+				if err := durable.WriteFile(path, out, 0600); err != nil {
 					return fmt.Errorf("migrate: rewrite %s: %w", path, err)
 				}
-			} else if err := fsyncDir(dir); err != nil {
+			} else if err := durable.SyncDir(dir); err != nil {
 				return err
 			}
 		}
@@ -259,9 +258,9 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 			}
 			out[i] = &session.Session{
 				KlaxID: mapping[key][i].KlaxID, BackendID: o.ID, Name: o.Name, CWD: o.CWD,
-				LastUsed: o.LastUsed, Active: o.Active, Backend: o.Backend,
-				ModelUsed: o.Model, ModelRequested: o.ModelOverride, Think: think,
-				TTY: o.ClaudeTTY, ContextWindow: o.ContextWindow, ContextUsed: o.ContextUsed,
+				LastUsed: o.LastUsed, Active: o.Active, ModelUsed: o.Model,
+				RunSettings:   session.RunSettings{Backend: o.Backend, ModelRequested: o.ModelOverride, Think: think},
+				ContextWindow: o.ContextWindow, ContextUsed: o.ContextUsed,
 				Messages: o.Messages, Groups: o.Groups,
 				ReadPos:   session.FormatReadPos(o.ReadThroughTurn, o.ReadThroughBlock),
 				ReadPosRO: session.FormatReadPos(o.ReaderReadThroughTurn, o.ReaderReadThroughBlock),
@@ -276,8 +275,8 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 			mode = "any"
 		}
 		scope[key] = &session.ScopeDefaults{
-			Backend: o.Backend, ModelRequested: o.Model, Think: o.Think,
-			TTY: o.ClaudeTTY, CWD: o.CWD, GroupMode: o.GroupMode, GroupVerbose: o.GroupVerbose,
+			RunSettings: session.RunSettings{Backend: o.Backend, ModelRequested: o.Model, Think: o.Think},
+			CWD:         o.CWD, GroupMode: o.GroupMode, GroupVerbose: o.GroupVerbose,
 			GroupAttachmentMode: mode,
 		}
 	}
@@ -285,33 +284,4 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 		Chats map[string]*session.ChatSessions  `json:"chats"`
 		Scope map[string]*session.ScopeDefaults `json:"scope_defaults,omitempty"`
 	}{chats, scope}
-}
-
-// writeDurable replaces path atomically: temp file → fsync → rename → fsync of the directory.
-func writeDurable(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".migrate-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(f.Name(), 0600); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return fsyncDir(dir)
 }

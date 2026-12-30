@@ -130,14 +130,13 @@
     "execution": {
       "type": "object",
       "description": "Backend launch configuration fixed at the turn.start boundary.",
-      "required": ["backend", "cwd", "tty"],
+      "required": ["backend", "cwd"],
       "properties": {
         "backend": {"type": "string", "description": "Selected backend implementation."},
         "backend_id": {"type": "string", "description": "Backend session identifier. turn.finish can populate it when it became known during the run."},
         "cwd": {"type": "string", "description": "Backend working directory."},
         "model_requested": {"type": "string", "description": "Explicit per-session model override, when configured."},
-        "think": {"type": "string", "description": "Explicit reasoning or thinking override, when configured."},
-        "tty": {"type": "boolean", "description": "Whether klax launched the backend through its TTY integration."}
+        "think": {"type": "string", "description": "Explicit reasoning or thinking override, when configured."}
       }
     },
     "result": {

@@ -7,25 +7,36 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
+// writeTwice gives a turn two files of one name, holding "1" and "2".
+func writeTwice(t *testing.T, s *Store, turn int64, name string) (stored []string) {
+	t.Helper()
+	for i, data := range []string{"1", "2"} {
+		blob, err := s.WriteFile(turn, i+1, name, strings.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored = append(stored, blob)
+	}
+	return stored
+}
+
 // A turn's files are named <turnSeq>-<NN>-name; duplicate names within one turn
 // get distinct indices (no collision), and the bytes land.
-func TestWriteTurnNamesAndBytes(t *testing.T) {
+func TestTurnFileNamesAndBytes(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s1719500000")
-	names, err := s.WriteTurn(42, []Blob{{"image.png", []byte("a")}, {"image.png", []byte("b")}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	names := writeTwice(t, s, 42, "image.png")
 	want := []string{"000042-01-image.png", "000042-02-image.png"}
 	if len(names) != 2 || names[0] != want[0] || names[1] != want[1] {
 		t.Fatalf("names = %v, want %v", names, want)
 	}
-	if b, _ := os.ReadFile(s.Path(want[1])); string(b) != "b" {
-		t.Fatalf("content = %q, want b", b)
+	if b, _ := os.ReadFile(s.Path(want[1])); string(b) != "2" {
+		t.Fatalf("content = %q, want 2", b)
 	}
 }
 
@@ -53,7 +64,7 @@ func TestWriteFileIdempotentReplay(t *testing.T) {
 func TestMaterializeCleanNamesAndCollision(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s42")
-	names, _ := s.WriteTurn(5, []Blob{{"shot.png", []byte("1")}, {"shot.png", []byte("2")}})
+	names := writeTwice(t, s, 5, "shot.png")
 	run := filepath.Join(t.TempDir(), "klax-attach-x")
 	paths, err := s.Materialize(names, run)
 	if err != nil {
@@ -115,6 +126,34 @@ func TestSanitizeTraversalAndControl(t *testing.T) {
 		if got := Sanitize(in); got != want {
 			t.Errorf("Sanitize(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A file system takes 255 bytes for a name, and the prefix of a stored one is a part of them.
+func TestLongNamesAreStored(t *testing.T) {
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	s := Open("user:alice", "long")
+	for name, ext := range map[string]string{
+		strings.Repeat("я", 300) + ".pdf":   ".pdf",
+		"№. " + strings.Repeat("a", 300):    "a",
+		strings.Repeat("я", 109):            "я",
+		strings.Repeat("文", 100) + ".jsonl": ".jsonl",
+	} {
+		_, files, _, _, err := s.Enqueue(Incoming{ChatID: "tg:1", Text: "hi", Files: []NamedReader{nr(name, "data")}})
+		if err != nil {
+			t.Fatalf("%d bytes: %v", len(name), err)
+		}
+		if got := DisplayName(files[0]); len(got) > maxNameBytes || len(got) < maxNameBytes-3 || !utf8.ValidString(got) || !strings.HasSuffix(got, ext) {
+			t.Fatalf("%d bytes are stored as %q, %d bytes", len(name), got, len(got))
+		}
+	}
+	sent, err := os.Create(filepath.Join(t.TempDir(), strings.Repeat("a", 255)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sent.Close()
+	if _, _, err := s.Adopt(sent); err != nil {
+		t.Fatalf("a file of the agent: %v", err)
 	}
 }
 
