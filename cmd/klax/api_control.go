@@ -71,6 +71,20 @@ func writeAPIError(w http.ResponseWriter, err *apiError) {
 	}{err})
 }
 
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+// readBody decodes a request into value; false means it was refused and the refusal is sent.
+func readBody(w http.ResponseWriter, r *http.Request, value any, allowEmpty bool) bool {
+	if err := decodeAPIRequest(r.Body, value, allowEmpty); err != nil {
+		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+		return false
+	}
+	return true
+}
+
 func optionalNonemptyString(raw json.RawMessage, field, fallback string) (string, *apiError) {
 	if raw == nil {
 		return fallback, nil

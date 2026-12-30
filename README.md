@@ -605,7 +605,7 @@ Primary commands available in messenger chats:
 | `/update` | trigger daemon update |
 | `/help` | show built-in help |
 
-Anything that is not recognized as a control command is forwarded to the active backend.
+Any other text goes to the active backend; an unknown command is refused. The web UI has no commands: there every message goes to the backend.
 
 ## CLI Commands
 

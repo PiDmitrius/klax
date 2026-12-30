@@ -197,25 +197,25 @@ func TestUIServerAuth(t *testing.T) {
 
 	bearer := httptest.NewRequest("GET", "/api/state", nil)
 	bearer.Header.Set("Authorization", "Bearer secret")
-	if u, ok := s.auth(bearer); !ok || u != "alice" {
-		t.Fatalf("bearer auth: got %q ok=%v", u, ok)
+	if u, ok := s.access(bearer); !ok || u.User != "alice" {
+		t.Fatalf("bearer auth: got %+v ok=%v", u, ok)
 	}
 
 	// A query-string token is NOT accepted: every UI request (incl. the changes long-poll)
 	// sets the Authorization header, so there is no ?token= auth path.
 	query := httptest.NewRequest("GET", "/api/state?token=secret", nil)
-	if _, ok := s.auth(query); ok {
+	if _, ok := s.access(query); ok {
 		t.Fatal("query token must not authenticate")
 	}
 
 	bad := httptest.NewRequest("GET", "/api/state", nil)
 	bad.Header.Set("Authorization", "Bearer nope")
-	if _, ok := s.auth(bad); ok {
+	if _, ok := s.access(bad); ok {
 		t.Fatal("unknown token must not authenticate")
 	}
 
 	none := httptest.NewRequest("GET", "/api/state", nil)
-	if _, ok := s.auth(none); ok {
+	if _, ok := s.access(none); ok {
 		t.Fatal("missing token must not authenticate")
 	}
 }

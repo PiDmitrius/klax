@@ -1,18 +1,13 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/PiDmitrius/klax/internal/modelcatalog"
 )
 
-func (s *uiServer) handleModelsRefresh(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleModelsRefresh(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		Backend string `json:"backend"`
 	}
@@ -33,8 +28,7 @@ func (s *uiServer) handleModelsRefresh(w http.ResponseWriter, r *http.Request) {
 		apiFail(w, code, "models-refresh-failed", "Не удалось обновить список моделей: "+err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(struct {
+	writeJSON(w, struct {
 		Backend string               `json:"backend"`
 		Models  []modelcatalog.Model `json:"models"`
 	}{body.Backend, models})

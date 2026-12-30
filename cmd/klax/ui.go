@@ -12,9 +12,11 @@ import (
 	"html"
 	"io"
 	"log"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -497,96 +499,90 @@ func isLoopbackAddr(addr string) bool {
 	return false
 }
 
+// uiCaller is the user behind an API request.
+type uiCaller struct {
+	uiAccess
+	chatID string // "ui:<user>"
+	sk     string // where the user's sessions are kept
+}
+
+type apiHandler func(w http.ResponseWriter, r *http.Request, u uiCaller)
+
+// uiRoute is one API call. reader opens it to a viewing token, which may change nothing but its own
+// read position.
+type uiRoute struct {
+	method string
+	reader bool
+	serve  apiHandler
+}
+
 func (s *uiServer) routes() http.Handler {
+	api := map[string][]uiRoute{
+		"/api/auth":           {{http.MethodGet, true, s.handleAuth}},
+		"/api/state":          {{http.MethodGet, true, s.handleState}},
+		"/api/changes":        {{http.MethodPost, true, s.handleChanges}},
+		"/api/transcript":     {{http.MethodGet, true, s.handleTranscript}},
+		"/api/read":           {{http.MethodPost, true, s.handleRead}},
+		"/api/send":           {{http.MethodPost, false, s.handleSend}},
+		"/api/abort":          {{http.MethodPost, false, s.handleAbort}},
+		"/api/cancel":         {{http.MethodPost, false, s.handleCancel}},
+		"/api/new":            {{http.MethodPost, false, s.handleNew}},
+		"/api/rename":         {{http.MethodPost, false, s.handleRename}},
+		"/api/reorder":        {{http.MethodPost, false, s.handleReorder}},
+		"/api/close":          {{http.MethodPost, false, s.handleClose}},
+		"/api/settings":       {{http.MethodGet, true, s.handleSettings}, {http.MethodPost, false, s.handleSettingsChange}},
+		"/api/models/refresh": {{http.MethodPost, false, s.handleModelsRefresh}},
+		"/api/system":         {{http.MethodGet, true, s.handleSystem}},
+		"/api/system/check":   {{http.MethodPost, false, s.handleSystemCheck}},
+		"/api/system/update":  {{http.MethodPost, false, s.handleSystemUpdate}},
+		"/api/file":           nil, // read by a token of its own, see below
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/auth", s.handleAuth)
-	mux.HandleFunc("/api/state", s.handleState)
-	mux.HandleFunc("/api/changes", s.handleChanges)
-	mux.HandleFunc("/api/send", s.handleSend)
-	mux.HandleFunc("/api/abort", s.handleAbort)
-	mux.HandleFunc("/api/cancel", s.handleCancel)
-	mux.HandleFunc("/api/read", s.handleRead)
-	mux.HandleFunc("/api/new", s.handleNew)
-	mux.HandleFunc("/api/rename", s.handleRename)
-	mux.HandleFunc("/api/reorder", s.handleReorder)
-	mux.HandleFunc("/api/close", s.handleClose)
-	mux.HandleFunc("/api/settings", s.handleSettings)
-	mux.HandleFunc("/api/models/refresh", s.handleModelsRefresh)
-	mux.HandleFunc("/api/system", s.handleSystem)
-	mux.HandleFunc("/api/system/check", s.handleSystemCheck)
-	mux.HandleFunc("/api/system/update", s.handleSystemUpdate)
-	mux.HandleFunc("/api/transcript", s.handleTranscript)
-	mux.HandleFunc("/api/file", s.handleFile)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		apiFail(w, http.StatusNotFound, "not-found", "Нет такого метода API")
-	})
-	mux.HandleFunc("/emoji/", s.handleEmoji)
-	mux.HandleFunc("/", s.handleSPA)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/file" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			s.handleFile(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/api/") {
-			access, ok := s.access(r)
-			if !ok {
-				apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-				return
-			}
-			w.Header().Set("Cache-Control", "no-store")
-			if access.ReadOnly && !readerRequest(r) {
-				writeAPIError(w, apiFailure("read-only"))
-				return
-			}
+		access, ok := s.access(r)
+		if !ok {
+			apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
+			return
 		}
-		mux.ServeHTTP(w, r)
+		w.Header().Set("Cache-Control", "no-store")
+		routes, known := api[r.URL.Path]
+		at := slices.IndexFunc(routes, func(c uiRoute) bool { return c.method == r.Method })
+		switch {
+		case access.ReadOnly && (at < 0 || !routes[at].reader):
+			writeAPIError(w, apiFailure("read-only"))
+		case !known:
+			apiFail(w, http.StatusNotFound, "not-found", "Нет такого метода API")
+		case at < 0:
+			apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
+		default:
+			chatID := uiPrefix + ":" + access.User
+			routes[at].serve(w, r, uiCaller{uiAccess: access, chatID: chatID, sk: s.d.sessionKey(chatID)})
+		}
 	})
+	mux.HandleFunc("/emoji/", s.handleEmoji)
+	mux.HandleFunc("/", s.handleSPA)
+	return mux
 }
 
-// auth resolves the bearer token (Authorization header) to a canonical user. Every
+// access resolves the bearer token (Authorization header) to a canonical user. Every
 // UI request — including the long-poll — sets the header (fetch can), so there is
 // no ?token= query path to widen token-in-URL leakage.
 func (s *uiServer) access(r *http.Request) (uiAccess, bool) {
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
 		return uiAccess{}, false
 	}
-	access, ok := s.tokens[strings.TrimPrefix(h, "Bearer ")]
+	access, ok := s.tokens[token]
 	return access, ok
 }
 
-func (s *uiServer) auth(r *http.Request) (string, bool) {
-	access, ok := s.access(r)
-	return access.User, ok
+func (s *uiServer) handleAuth(w http.ResponseWriter, r *http.Request, u uiCaller) {
+	writeJSON(w, u.uiAccess)
 }
-
-func (s *uiServer) readOnly(r *http.Request) bool {
-	access, _ := s.access(r)
-	return access.ReadOnly
-}
-
-// Readers may change only their own watermark; all other routes are denied by default.
-func readerRequest(r *http.Request) bool {
-	if r.Method == http.MethodGet {
-		switch r.URL.Path {
-		case "/api/auth", "/api/state", "/api/settings", "/api/system", "/api/transcript", "/api/file":
-			return true
-		}
-	}
-	return r.Method == http.MethodPost && (r.URL.Path == "/api/changes" || r.URL.Path == "/api/read")
-}
-
-func (s *uiServer) handleAuth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
-	access, _ := s.access(r)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(access)
-}
-
-func (s *uiServer) chatID(user string) string { return uiPrefix + ":" + user }
 
 // maxSendBody caps a send request, attachments included, so a buggy or hostile client cannot
 // exhaust memory or disk while it is parsed. The page keeps attachments below maxAttachBytes, which
@@ -596,28 +592,19 @@ const (
 	maxAttachBytes = 63 << 20
 )
 
-func (s *uiServer) handleSend(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
+// sendRequest is a message as the page or an API client sends it.
+type sendRequest struct {
+	klaxID, text, nonce string
+	returnOn            string // the boundary of the turn to answer at: queued, start or finish
+	read                bool
+	attachments         []attachment
+}
+
+// parseSend reads a send request: JSON, or a multipart form of the same fields with files.
+func parseSend(r *http.Request) (*sendRequest, *apiError) {
+	bad := func(message string) (*sendRequest, *apiError) {
+		return nil, &apiError{Code: "bad-request", Message: message, status: http.StatusBadRequest}
 	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
-	// Accept-during-drain: do NOT refuse here. enqueueToSession durably persists the
-	// message and lets startup replay run it after the restart — the single
-	// acceptance decision lives there, so a UI send during drain is not lost.
-	r.Body = http.MaxBytesReader(w, r.Body, maxSendBody)
-	var (
-		text                string
-		nonce               string
-		returnOn            = "queued"
-		nonceRaw, returnRaw json.RawMessage
-		targetKlaxID        string
-		attachments         []attachment
-	)
 	var body struct {
 		KlaxID   string          `json:"klax_id"`
 		Text     string          `json:"text"`
@@ -625,17 +612,20 @@ func (s *uiServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		ReturnOn json.RawMessage `json:"return_on"`
 		Read     json.RawMessage `json:"read"`
 	}
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+	var attachments []attachment
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := decodeAPIRequest(r.Body, &body, false); err != nil {
+			return bad("Некорректный запрос")
+		}
+	} else {
 		if err := r.ParseMultipartForm(32 << 20); err != nil {
-			apiFail(w, http.StatusBadRequest, "bad-request", "Некорректная multipart-форма")
-			return
+			return bad("Некорректная multipart-форма")
 		}
 		defer r.MultipartForm.RemoveAll()
 		fields := make(map[string]any, len(r.MultipartForm.Value))
 		for field, values := range r.MultipartForm.Value {
 			if len(values) != 1 {
-				apiFail(w, http.StatusBadRequest, "bad-request", "Поле формы указано несколько раз")
-				return
+				return bad("Поле формы указано несколько раз")
 			}
 			fields[field] = values[0]
 			if field == "read" && (values[0] == "true" || values[0] == "false") {
@@ -644,100 +634,95 @@ func (s *uiServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		}
 		data, _ := json.Marshal(fields)
 		if err := decodeAPIRequest(bytes.NewReader(data), &body, false); err != nil {
-			apiFail(w, http.StatusBadRequest, "bad-request", "Некорректная multipart-форма")
-			return
+			return bad("Некорректная multipart-форма")
 		}
-		for field := range r.MultipartForm.File {
+		for field, files := range r.MultipartForm.File {
 			if field != "files" {
-				apiFail(w, http.StatusBadRequest, "bad-request", "Неизвестное поле вложения")
-				return
+				return bad("Неизвестное поле вложения")
 			}
-		}
-		for _, fh := range r.MultipartForm.File["files"] {
-			f, err := fh.Open()
-			if err != nil {
-				apiFail(w, http.StatusBadRequest, "bad-request", "Не удалось прочитать вложение")
-				return
+			for _, fh := range files {
+				data, err := readFormFile(fh)
+				if err != nil {
+					return bad("Не удалось прочитать вложение")
+				}
+				attachments = append(attachments, attachment{filename: fh.Filename, data: data})
 			}
-			data, err := io.ReadAll(f)
-			f.Close()
-			if err != nil {
-				apiFail(w, http.StatusBadRequest, "bad-request", "Не удалось прочитать вложение")
-				return
-			}
-			attachments = append(attachments, attachment{filename: fh.Filename, data: data})
-		}
-	} else {
-		if err := decodeAPIRequest(r.Body, &body, false); err != nil {
-			apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
-			return
 		}
 	}
-	text = body.Text
-	nonceRaw, returnRaw = body.Nonce, body.ReturnOn
-	targetKlaxID = body.KlaxID
+	if body.KlaxID == "" {
+		return nil, apiFailure("session-not-found")
+	}
+	req := &sendRequest{klaxID: body.KlaxID, text: body.Text, attachments: attachments}
+	var failure *apiError
+	if req.nonce, failure = optionalNonemptyString(body.Nonce, "nonce", ""); failure != nil {
+		return nil, failure
+	}
+	if req.returnOn, failure = optionalNonemptyString(body.ReturnOn, "return_on", "queued"); failure != nil {
+		return nil, failure
+	}
+	if req.read, failure = optionalBool(body.Read, "read"); failure != nil {
+		return nil, failure
+	}
+	if req.returnOn != "queued" && req.returnOn != "start" && req.returnOn != "finish" {
+		return nil, &apiError{Code: "invalid-return-on", Message: "Неизвестное значение return_on", status: http.StatusBadRequest}
+	}
+	if strings.TrimSpace(req.text) == "" && len(attachments) == 0 {
+		return nil, &apiError{Code: "empty-message", Message: "Сообщение пусто", status: http.StatusBadRequest}
+	}
+	return req, nil
+}
+
+func readFormFile(fh *multipart.FileHeader) ([]byte, error) {
+	f, err := fh.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+func (s *uiServer) handleSend(w http.ResponseWriter, r *http.Request, u uiCaller) {
+	// Accept-during-drain: do NOT refuse here. enqueueToSession durably persists the
+	// message and lets startup replay run it after the restart — the single
+	// acceptance decision lives there, so a UI send during drain is not lost.
+	r.Body = http.MaxBytesReader(w, r.Body, maxSendBody)
+	req, failure := parseSend(r)
+	if failure != nil {
+		writeAPIError(w, failure)
+		return
+	}
 	// The UI always targets a specific tab; never silently fall back to the
 	// active session the way the messenger paths do.
-	if targetKlaxID == "" {
-		writeAPIError(w, apiFailure("session-not-found"))
+	if !s.requireSession(w, u.sk, req.klaxID) {
 		return
 	}
-	var parseErr *apiError
-	nonce, parseErr = optionalNonemptyString(nonceRaw, "nonce", "")
-	if parseErr != nil {
-		writeAPIError(w, parseErr)
+	if s.sendTest.intercept(w, r, u.User) {
 		return
 	}
-	returnOn, parseErr = optionalNonemptyString(returnRaw, "return_on", "queued")
-	if parseErr != nil {
-		writeAPIError(w, parseErr)
-		return
-	}
-	read, parseErr := optionalBool(body.Read, "read")
-	if parseErr != nil {
-		writeAPIError(w, parseErr)
-		return
-	}
-	if returnOn != "queued" && returnOn != "start" && returnOn != "finish" {
-		writeAPIError(w, &apiError{Code: "invalid-return-on", Message: "Неизвестное значение return_on", status: http.StatusBadRequest})
-		return
-	}
+	nonce := req.nonce
 	if nonce == "" {
 		var value [16]byte
-		if _, err := rand.Read(value[:]); err != nil {
-			writeAPIError(w, apiFailure("enqueue-failed"))
-			return
-		}
+		_, _ = rand.Read(value[:]) // never fails
 		nonce = hex.EncodeToString(value[:])
 	}
-	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
-		writeAPIError(w, &apiError{Code: "empty-message", Message: "Сообщение пусто", status: http.StatusBadRequest})
-		return
-	}
-	if !s.requireSession(w, s.d.sessionKey(s.chatID(user)), targetKlaxID) {
-		return
-	}
-	if s.sendTest.intercept(w, r, user) {
-		return
-	}
-	// The accepted user message is echoed to every UI tab from the common accept
+	// The accepted message is echoed to every UI tab from the common accept
 	// point (enqueueToSession), so a Telegram/MAX/VK DM shows up live too — not just
 	// UI sends. The web client does not render a local echo; the server event is the
 	// first visible copy.
-	admission := &sendAdmission{read: read}
+	admission := &sendAdmission{read: req.read}
 	if !s.d.handleInbound(Inbound{
 		admission:    admission,
-		ChatID:       s.chatID(user),
-		Text:         text,
-		Attachments:  attachments,
-		TargetKlaxID: targetKlaxID,
+		ChatID:       u.chatID,
+		Text:         req.text,
+		Attachments:  req.attachments,
+		TargetKlaxID: req.klaxID,
 		Nonce:        nonce,
 		RawMessage:   true, // the UI has no chat commands — "/"-text is a message
 		Origin: inbound.Origin{
-			Transport: "ui",
-			Chat:      inbound.Chat{ID: user, Type: "private"},
+			Transport: uiPrefix,
+			Chat:      inbound.Chat{ID: u.User, Type: "private"},
 			Message:   inbound.Message{ID: nonce},
-			Sender:    inbound.Sender{ID: user, Username: user},
+			Sender:    inbound.Sender{ID: u.User, Username: u.User},
 		},
 	}) {
 		if admission.err != nil {
@@ -749,54 +734,26 @@ func (s *uiServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		apiFail(w, http.StatusServiceUnavailable, "restarting", "Сервис перезапускается — попробуйте через минуту")
 		return
 	}
-	if returnOn != "queued" {
-		awaitTurn(w, r, admission.completion, returnOn)
+	if req.returnOn != "queued" {
+		awaitTurn(w, r, admission.completion, req.returnOn)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *uiServer) handleAbort(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleAbort(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		KlaxID string `json:"klax_id"`
 	}
-	if err := decodeAPIRequest(r.Body, &body, false); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &body, false) || !s.requireSession(w, u.sk, body.KlaxID) {
 		return
 	}
-	if body.KlaxID == "" {
-		writeAPIError(w, apiFailure("session-not-found"))
-		return
-	}
-	sk := s.d.sessionKey(s.chatID(user))
-	if s.d.store.Get(sk, body.KlaxID) == nil {
-		writeAPIError(w, apiFailure("session-not-found"))
-		return
-	}
-	s.d.abortSession(sk, body.KlaxID, false)
+	s.d.abortSession(u.sk, body.KlaxID, false)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleCancel drops one queued message of a session; 409 not-queued once it has started or settled.
-func (s *uiServer) handleCancel(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleCancel(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		KlaxID  string `json:"klax_id"`
 		TurnSeq int64  `json:"turn_seq"`
@@ -805,13 +762,12 @@ func (s *uiServer) handleCancel(w http.ResponseWriter, r *http.Request) {
 		apiFail(w, http.StatusBadRequest, "bad-request", "Нужен положительный turn_seq")
 		return
 	}
-	sk := s.d.sessionKey(s.chatID(user))
-	if !s.requireSession(w, sk, body.KlaxID) {
+	if !s.requireSession(w, u.sk, body.KlaxID) {
 		return
 	}
-	found, err := s.d.cancelQueued(sk, body.KlaxID, body.TurnSeq)
+	found, err := s.d.cancelQueued(u.sk, body.KlaxID, body.TurnSeq)
 	if err != nil {
-		log.Printf("durable MarkErr cancelled (%s/%s): %v", sk, body.KlaxID, err)
+		log.Printf("durable MarkErr cancelled (%s/%s): %v", u.sk, body.KlaxID, err)
 		writeAPIError(w, apiFailure("cancel-failed"))
 		return
 	}
@@ -828,22 +784,12 @@ func (s *uiServer) handleCancel(w http.ResponseWriter, r *http.Request) {
 // go away and thus survives reload + daemon restart. The watermark only ever RAISES (monotonic),
 // so a stale or out-of-order report can never un-read messages. Persists only when it actually
 // moved. The unread COUNT the badge shows is computed separately (badge-granularity open question).
-func (s *uiServer) handleRead(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleRead(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		KlaxID  string `json:"klax_id"`
 		ReadPos string `json:"read_pos"`
 	}
-	if err := decodeAPIRequest(r.Body, &body, false); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &body, false) {
 		return
 	}
 	turn, block, err := session.ParseReadPos(body.ReadPos)
@@ -851,18 +797,12 @@ func (s *uiServer) handleRead(w http.ResponseWriter, r *http.Request) {
 		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный read_pos")
 		return
 	}
-	if body.KlaxID == "" {
-		writeAPIError(w, apiFailure("session-not-found"))
-		return
-	}
-	sk := s.d.sessionKey(s.chatID(user))
-	if s.d.store.Get(sk, body.KlaxID) == nil {
-		writeAPIError(w, apiFailure("session-not-found"))
+	if !s.requireSession(w, u.sk, body.KlaxID) {
 		return
 	}
 	raised := false
-	_, err = s.d.store.UpdateSessionPersisted(sk, body.KlaxID, nil, func(cur *session.Session) {
-		raised = cur.AdvanceReadPos(s.readOnly(r), turn, block)
+	_, err = s.d.store.UpdateSessionPersisted(u.sk, body.KlaxID, nil, func(cur *session.Session) {
+		raised = cur.AdvanceReadPos(u.ReadOnly, turn, block)
 	})
 	if err != nil {
 		if errors.Is(err, session.ErrSessionNotFound) {
@@ -874,88 +814,51 @@ func (s *uiServer) handleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if raised {
-		s.d.broadcastSessions(sk) // push the new read_pos/unread to this user's other tabs/devices
+		s.d.broadcastSessions(u.sk) // push the new read_pos/unread to this user's other tabs/devices
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *uiServer) handleNew(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleNew(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	// Optional initial settings — the same fields as POST /api/settings — so the session is born
 	// configured. An empty body creates a session with the scope defaults.
 	var body settingsPatch
-	if err := decodeAPIRequest(r.Body, &body, true); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &body, true) {
 		return
 	}
-	sk := s.d.sessionKey(s.chatID(user))
-	sess, err := s.d.createSession(sk, s.chatID(user), body)
+	sess, err := s.d.createSession(u.sk, u.chatID, body)
 	if err != nil {
 		settingsFail(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(struct {
+	writeJSON(w, struct {
 		KlaxID string `json:"klax_id"`
 	}{sess.KlaxID})
 }
 
-func (s *uiServer) handleRename(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleRename(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		KlaxID string `json:"klax_id"`
 		Name   string `json:"name"`
 	}
-	if err := decodeAPIRequest(r.Body, &body, false); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &body, false) || !s.requireSession(w, u.sk, body.KlaxID) {
 		return
 	}
-	sk := s.d.sessionKey(s.chatID(user))
-	if !s.requireSession(w, sk, body.KlaxID) {
-		return
-	}
-	if _, err := s.d.changeSettings(sk, body.KlaxID, settingsPatch{Name: &body.Name}); err != nil {
+	if _, err := s.d.changeSettings(u.sk, body.KlaxID, settingsPatch{Name: &body.Name}); err != nil {
 		settingsFail(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *uiServer) handleReorder(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleReorder(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		Tabs []string `json:"tabs"`
 	}
-	if err := decodeAPIRequest(r.Body, &body, false); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &body, false) {
 		return
 	}
-	sk := s.d.sessionKey(s.chatID(user))
-	if _, err := s.d.reorderSessions(sk, body.Tabs); err != nil {
+	if _, err := s.d.reorderSessions(u.sk, body.Tabs); err != nil {
 		log.Printf("save tab order: %v", err)
 		writeAPIError(w, apiFailure("reorder-save-failed"))
 		return
@@ -963,32 +866,14 @@ func (s *uiServer) handleReorder(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *uiServer) handleClose(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleClose(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		KlaxID string `json:"klax_id"`
 	}
-	if err := decodeAPIRequest(r.Body, &body, false); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &body, false) || !s.requireSession(w, u.sk, body.KlaxID) {
 		return
 	}
-	if body.KlaxID == "" {
-		writeAPIError(w, apiFailure("session-not-found"))
-		return
-	}
-	sk := s.d.sessionKey(s.chatID(user))
-	if !s.requireSession(w, sk, body.KlaxID) {
-		return
-	}
-	if _, err := s.d.closeSession(sk, body.KlaxID); errors.Is(err, session.ErrSessionNotFound) {
+	if _, err := s.d.closeSession(u.sk, body.KlaxID); errors.Is(err, session.ErrSessionNotFound) {
 		writeAPIError(w, apiFailure("session-not-found"))
 		return
 	} else if errors.Is(err, session.ErrLastSession) {

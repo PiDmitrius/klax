@@ -383,7 +383,7 @@ func TestCWDCommandLocksAfterFirstMessage(t *testing.T) {
 
 func TestModelCommandsResolveCatalog(t *testing.T) {
 	f := newAPIFixture(t, "", "", "")
-	chatID := f.s.chatID("test")
+	chatID := "ui:test"
 	token := f.d.modelsForBackend("codex")[0].alias
 	if token != "gpt_5_6_sol" {
 		t.Fatal(token)
@@ -417,9 +417,9 @@ func TestModelCommandRejectsAmbiguousOrMissing(t *testing.T) {
 	}
 	f := newAPIFixture(t, "", "", "")
 	token := f.d.modelsForBackend("codex")[0].alias
-	f.d.handleCommand(f.s.chatID("test"), "", "/model custom-model")
+	f.d.handleCommand("ui:test", "", "/model custom-model")
 	f.d.models = nil
-	f.d.handleCommand(f.s.chatID("test"), "", "/m_"+token)
+	f.d.handleCommand("ui:test", "", "/m_"+token)
 	if got := f.d.store.Get("user:test", f.klaxID).ModelRequested; got != "custom-model" {
 		t.Fatal(got)
 	}

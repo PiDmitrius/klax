@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"fmt"
 	"log"
 	"slices"
 
@@ -17,18 +16,20 @@ type turnBinding struct {
 	RecordDigest     string
 }
 
-func coordinateKey(backend, session string, event int64) string {
-	return fmt.Sprintf("%s\x00%s\x00%d", backend, session, event)
+// coordinate is the place of a user record: an event of a backend's transcript.
+type coordinate struct {
+	backend, session string
+	event            int64
 }
 
 // proposeBindings is the single ordered interval matcher used by persistence
 // and by the read model's short-lived active-run provisional association. User
 // records come in physical order, so each turn's interval is found by binary search.
 func proposeBindings(turns []sessfiles.Turn, items []history.Item, backend, session string, end int64) []turnBinding {
-	claimed := make(map[string]bool)
+	claimed := make(map[coordinate]bool)
 	for _, t := range turns {
 		if t.Bound {
-			claimed[coordinateKey(t.Backend, t.BackendID, t.Event)] = true
+			claimed[coordinate{t.Backend, t.BackendID, t.Event}] = true
 		}
 	}
 	var users []history.Item
@@ -61,7 +62,7 @@ func proposeBindings(turns []sessfiles.Turn, items []history.Item, backend, sess
 			if it.PromptDigest != t.PromptDigest {
 				continue
 			}
-			key := coordinateKey(backend, session, it.Event)
+			key := coordinate{backend, session, it.Event}
 			if claimed[key] {
 				continue
 			}

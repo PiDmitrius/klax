@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -277,47 +276,20 @@ func (d *daemon) systemUpdateRunning() bool {
 	return st.running
 }
 
-func (s *uiServer) handleSystem(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.auth(r); !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodGet {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.d.systemView())
+func (s *uiServer) handleSystem(w http.ResponseWriter, r *http.Request, u uiCaller) {
+	writeJSON(w, s.d.systemView())
 }
 
-func (s *uiServer) handleSystemCheck(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.auth(r); !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleSystemCheck(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct{}
-	if err := decodeAPIRequest(r.Body, &body, true); err != nil {
-		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
+	if !readBody(w, r, &body, true) {
 		return
 	}
 	started := s.d.startUpdateCheck()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"started": started})
+	writeJSON(w, map[string]any{"started": started})
 }
 
-func (s *uiServer) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.auth(r); !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
-		return
-	}
-	if r.Method != http.MethodPost {
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
-		return
-	}
+func (s *uiServer) handleSystemUpdate(w http.ResponseWriter, r *http.Request, u uiCaller) {
 	var body struct {
 		Tag    string `json:"tag"`
 		Source string `json:"source"`
@@ -334,8 +306,7 @@ func (s *uiServer) handleSystemUpdate(w http.ResponseWriter, r *http.Request) {
 		settingsFail(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"started": true,
 		"message": message,
 	})

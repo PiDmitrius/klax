@@ -45,7 +45,7 @@ cat >/dev/null
 	if !ok || settings.ModelRequested != "opus" || len(settings.Models) != 1 || settings.Models[0].Value != "new-model[1m]" || settings.Models[0].Label != "new-model[1m]" {
 		t.Fatal(settings)
 	}
-	draft := f.d.uiDraftSettings("user:test", f.s.chatID("test"), "claude")
+	draft := f.d.uiDraftSettings("user:test", "ui:test", "claude")
 	if len(draft.Models) != 1 || draft.Models[0].Value != settings.Models[0].Value {
 		t.Fatal(draft)
 	}
@@ -129,7 +129,7 @@ cat >/dev/null
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", filepath.Dir(bin)+":"+os.Getenv("PATH"))
-			chatID := f.s.chatID("test")
+			chatID := "ui:test"
 			tr := &fakeTransport{}
 			f.d.channels = map[string]channel{uiPrefix: {Transport: tr}}
 			delivery := newTestDeliveryDaemon(tr)
@@ -192,11 +192,11 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if len(view.Models[0].ThinkLevels) != 3 || view.Models[0].ThinkLevels[0] != "low" {
 				t.Fatal(view.Models)
 			}
-			draft := f.d.uiDraftSettings("user:test", f.s.chatID("test"), backend)
+			draft := f.d.uiDraftSettings("user:test", "ui:test", backend)
 			if len(draft.Models[0].ThinkLevels) != 3 {
 				t.Fatal(draft.Models)
 			}
-			chatID := f.s.chatID("test")
+			chatID := "ui:test"
 			f.d.handleCommand(chatID, "", "/t_ultra")
 			if got := f.d.store.Get("user:test", f.klaxID).Think; got != "ultra" {
 				t.Fatal(got)
@@ -256,7 +256,7 @@ func setTestModelCatalog(t *testing.T, d *daemon, models []modelcatalog.Model) {
 func TestModelCommandPreservesCase(t *testing.T) {
 	f := newAPIFixture(t, "", "", "")
 	setTestModelCatalog(t, f.d, []modelcatalog.Model{{Value: "Model-A", Label: "Model-A"}, {Value: "model-a", Label: "model-a"}})
-	f.d.handleCommand(f.s.chatID("test"), "", "/m_Model_A")
+	f.d.handleCommand("ui:test", "", "/m_Model_A")
 	got := f.d.store.Get("user:test", f.klaxID).ModelRequested
 	if got != "Model-A" {
 		t.Fatalf("menu command /m_Model_A selected %q instead of Model-A", got)

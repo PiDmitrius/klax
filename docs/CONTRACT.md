@@ -107,9 +107,10 @@ expresses it, so an entry can be checked and can be proven stale.
     binds to it at enqueue. Forbidden: resolving a running turn through the chat's *active*
     session, and forbidden: parsing an id or relying on its length.
 
-13. **Backend and CWD freeze once a session has messages.** Both surfaces refuse the change under
-    the store lock (`cmd/klax/commands.go`, `cmd/klax/ui_settings.go`), which is what keeps a
-    turn's file-link keys stable. Everything else that affects a run is only busy-gated.
+13. **Backend and CWD freeze once a session has messages.** Chat commands and the page change a
+    session through the same `changeSettings` (`cmd/klax/settings.go`), which refuses under the
+    store lock; that is what keeps a turn's file-link keys stable. Everything else that affects a
+    run is only busy-gated.
 
 ## Files
 
@@ -159,8 +160,9 @@ expresses it, so an entry can be checked and can be proven stale.
 20. **A preset arranges modules.** `mountLayout` (`cmd/klax/ui_static/layout.js`) mounts the roots
     supplied by `index.html`. Each chat owns its selection, scroll position and animations
     (`chat.js`). The page owns the live stream and what it holds of the sessions (`sessions.js`).
-    Drafts and pending sends belong to the session (`compose.js`). An attachment is read once, when it is added: a send carries what its
-    chip shows. A change of focus must never redirect a send, cancellation or abort.
+    Drafts and pending sends belong to the session (`compose.js`). An attachment is read once,
+    when it is added: a send carries what its chip shows. A change of focus must never redirect a
+    send, cancellation or abort.
     Switching layouts keeps the chat and composer mounted on the same DOM nodes. A chat at its
     end stays there. Above it, the first visible line keeps its place, as far as the chat can
     scroll. So it is while a docked panel slides or its border is dragged, in a window of

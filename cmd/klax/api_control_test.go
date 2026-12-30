@@ -670,7 +670,7 @@ func TestAPIMultipartWait(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer access")
 	r.Header.Set("Content-Type", mw.FormDataContentType())
 	w := httptest.NewRecorder()
-	f.s.handleSend(w, r)
+	f.s.routes().ServeHTTP(w, r)
 	ev := eventResponse(t, w, "finish", "success")
 	if len(ev.Turn.Request.Attachments) != 1 || ev.Turn.Request.Attachments[0].Name != "note.txt" {
 		t.Fatal("missing attachment snapshot")
@@ -801,7 +801,7 @@ func TestAPISlowFailedWriterDoesNotBlockQueue(t *testing.T) {
 	req := httptest.NewRequest("POST", "/api/send", strings.NewReader(fmt.Sprintf(`{"klax_id":%q,"text":"hello","return_on":"finish","nonce":"slow"}`, f.klaxID)))
 	req.Header.Set("Authorization", "Bearer access")
 	done := make(chan struct{})
-	go func() { defer close(done); f.s.handleSend(w, req) }()
+	go func() { defer close(done); f.s.routes().ServeHTTP(w, req) }()
 	defer func() {
 		close(w.release)
 		select {

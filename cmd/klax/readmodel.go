@@ -150,13 +150,13 @@ func groupTurns(items []history.Item) []groupedTurn {
 func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn, queueTurns []sessfiles.Turn, busy bool, memo *rowMemo) []uiTurn {
 	store := d.sessionStore(sk, klaxID)
 	byMarker := make(map[string]sessfiles.Turn, len(queueTurns))
-	byCoord := make(map[string]sessfiles.Turn, len(queueTurns))
+	byCoord := make(map[coordinate]sessfiles.Turn, len(queueTurns))
 	for _, t := range queueTurns {
 		if t.Marker != "" {
 			byMarker[t.Marker] = t
 		}
 		if t.Bound {
-			byCoord[coordinateKey(t.Backend, t.BackendID, t.Event)] = t
+			byCoord[coordinate{t.Backend, t.BackendID, t.Event}] = t
 		}
 	}
 	// The only non-durable association allowed here is the newest active run,
@@ -170,26 +170,26 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 		}
 	}
 	newestRun := newestRunSeq(queueTurns)
-	suppressNative := make(map[string]bool)
-	transcripts := make(map[string][2]string)
+	suppressNative := make(map[coordinate]bool)
+	transcripts := make(map[[2]string]bool) // backend and session
 	for _, it := range leads {
 		if it.Backend != "" && it.Session != "" {
-			transcripts[it.Backend+"\x00"+it.Session] = [2]string{it.Backend, it.Session}
+			transcripts[[2]string{it.Backend, it.Session}] = true
 		}
 	}
-	for _, bs := range transcripts {
+	for bs := range transcripts {
 		for _, p := range proposeBindings(queueTurns, leads, bs[0], bs[1], end) {
 			if busy && p.Seq == newestRun {
 				for _, t := range queueTurns {
 					if t.Seq == p.Seq {
 						t.Bound, t.Event, t.RecordDigest = true, p.Event, p.RecordDigest
-						byCoord[coordinateKey(p.Backend, p.Session, p.Event)] = t
+						byCoord[coordinate{p.Backend, p.Session, p.Event}] = t
 					}
 				}
 			} else {
 				// Idle/recovered turns are never provisionally promoted to a durable positive
 				// seq: the queue row stands in for them, so the duplicate native row is dropped.
-				suppressNative[coordinateKey(p.Backend, p.Session, p.Event)] = true
+				suppressNative[coordinate{p.Backend, p.Session, p.Event}] = true
 			}
 		}
 	}
@@ -201,7 +201,7 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 			turns = append(turns, uiTurn{Role: g.lead.Role, Text: g.lead.Text, Kind: g.lead.Kind, Time: g.lead.Time, event: g.lead.Event})
 			continue
 		}
-		if suppressNative[coordinateKey(g.lead.Backend, g.lead.Session, g.lead.Event)] {
+		if suppressNative[coordinate{g.lead.Backend, g.lead.Session, g.lead.Event}] {
 			continue
 		}
 		var (
@@ -212,7 +212,7 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 		)
 		var matched sessfiles.Turn
 		var ok bool
-		if t, found := byCoord[coordinateKey(g.lead.Backend, g.lead.Session, g.lead.Event)]; found && t.RecordDigest == g.lead.RecordDigest {
+		if t, found := byCoord[coordinate{g.lead.Backend, g.lead.Session, g.lead.Event}]; found && t.RecordDigest == g.lead.RecordDigest {
 			matched, ok = t, true
 		}
 		if !ok && g.lead.Marker != "" {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -141,60 +140,39 @@ func (d *daemon) uiDraftSettings(sk, chatID, backendOverride string) *uiSettings
 	}
 }
 
-// handleSettings serves the per-session settings dialog: GET returns the view
-// for ?klax_id=<klax_id> (no klax_id: the new-session draft); POST applies a settingsPatch and returns the
-// refreshed view (so the dialog re-renders from the authoritative state — e.g.
-// the new backend's model list after a backend switch).
-func (s *uiServer) handleSettings(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.auth(r)
-	if !ok {
-		apiFail(w, http.StatusUnauthorized, "unauthorized", "Требуется авторизация")
+// handleSettings serves the settings view of ?klax_id=<klax_id>, or of the new-session draft when
+// there is none.
+func (s *uiServer) handleSettings(w http.ResponseWriter, r *http.Request, u uiCaller) {
+	query := r.URL.Query()
+	if !query.Has("klax_id") {
+		writeJSON(w, s.d.uiDraftSettings(u.sk, u.chatID, query.Get("backend")))
 		return
 	}
-	sk := s.d.sessionKey(s.chatID(user))
-	switch r.Method {
-	case http.MethodGet:
-		if !r.URL.Query().Has("klax_id") { // the "new session" draft view: no session exists yet
-			w.Header().Set("Content-Type", "application/json")
-			settings := s.d.uiDraftSettings(sk, s.chatID(user), r.URL.Query().Get("backend"))
-			_ = json.NewEncoder(w).Encode(settings)
-			return
-		}
-		settings, ok := s.d.uiSessionSettings(sk, r.URL.Query().Get("klax_id"))
-		if !ok {
-			writeAPIError(w, apiFailure("session-not-found"))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(settings)
-	case http.MethodPost:
-		var body struct {
-			KlaxID string `json:"klax_id"`
-			settingsPatch
-		}
-		if err := decodeAPIRequest(r.Body, &body, false); err != nil {
-			apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
-			return
-		}
-		if body.KlaxID == "" {
-			writeAPIError(w, apiFailure("session-not-found"))
-			return
-		}
-		if !s.requireSession(w, sk, body.KlaxID) {
-			return
-		}
-		if _, err := s.d.changeSettings(sk, body.KlaxID, body.settingsPatch); err != nil {
-			settingsFail(w, err)
-			return
-		}
-		settings, ok := s.d.uiSessionSettings(sk, body.KlaxID)
-		if !ok {
-			writeAPIError(w, apiFailure("session-not-found"))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(settings)
-	default:
-		apiFail(w, http.StatusMethodNotAllowed, "method-not-allowed", "Метод не поддерживается")
+	s.writeSettings(w, u, query.Get("klax_id"))
+}
+
+// handleSettingsChange applies a settingsPatch and answers with the refreshed view, so the dialog
+// re-renders from the authoritative state — e.g. the new backend's model list after a backend switch.
+func (s *uiServer) handleSettingsChange(w http.ResponseWriter, r *http.Request, u uiCaller) {
+	var body struct {
+		KlaxID string `json:"klax_id"`
+		settingsPatch
 	}
+	if !readBody(w, r, &body, false) || !s.requireSession(w, u.sk, body.KlaxID) {
+		return
+	}
+	if _, err := s.d.changeSettings(u.sk, body.KlaxID, body.settingsPatch); err != nil {
+		settingsFail(w, err)
+		return
+	}
+	s.writeSettings(w, u, body.KlaxID)
+}
+
+func (s *uiServer) writeSettings(w http.ResponseWriter, u uiCaller, klaxID string) {
+	settings, ok := s.d.uiSessionSettings(u.sk, klaxID)
+	if !ok {
+		writeAPIError(w, apiFailure("session-not-found"))
+		return
+	}
+	writeJSON(w, settings)
 }
