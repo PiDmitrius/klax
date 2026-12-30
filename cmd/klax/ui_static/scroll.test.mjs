@@ -1052,6 +1052,18 @@ test("a docked panel takes the text along with the composer", () => {
   assert.equal(line.land()[0], 1196);
 });
 
+test("the place of reading holds for as long as the width of the chat changes", async () => {
+  const h = lifting(900);
+  h.run("saveSelection = restoreSelection = () => {}; let release");
+  h.run("chat.preserveReadingPosition(() => {}, () => ({finished:new Promise(done => { release = done; })})); draft = 40; chat.slide.step()");
+  assert.equal(h.log.scrollTop, 860);
+  h.run("release()");
+  await new Promise(done => setTimeout(done));
+  assert.equal(h.run("chat.slide"), null);
+  h.run("chat.preserveReadingPosition(() => {}, () => undefined)"); // nothing goes on
+  assert.equal(h.run("chat.slide"), null);
+});
+
 test("two visible timelines advance independently without editor focus", () => {
   const h = harness();
   h.run(`

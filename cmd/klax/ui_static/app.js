@@ -15,7 +15,7 @@ import { parseHash, setScope, currentScope, sameScope, inScope, filterScope, sto
 import { neighborIn } from "./selection.js";
 import { MOTION_MS, crossfade, dissolve, places, slide } from "./motion.js";
 import { initDebug } from "./debug.js";
-import { classic, mountLayout, viewPreference } from "./layout.js";
+import { classic, dragEdge, mountLayout, viewPreference } from "./layout.js";
 
 const model = new TurnModel();
 const SERVER_EPOCH_KEY = "klax_server_epoch";
@@ -676,20 +676,21 @@ class Chat {
     return this.slide?.hold || this.holdPlace(edge);
   }
 
-  preserveReadingPosition(change, panel){
+  // preserveReadingPosition makes a `change` to the size of the chat. `way` then finds what goes on changing it until
+  // `finished`: the slide of a docked panel and a drag of its border rewrap messages all along.
+  preserveReadingPosition(change, way){
     if(this.hung) this.lifting.ride();
     const selection = saveSelection(this.col);
     let hold;
     this.still(() => {
-      hold = this.heldPlace(panel ? "bottom" : "top");
+      hold = this.heldPlace(way ? "bottom" : "top");
       this.resetReadScroll();
       change();
       hold();
     });
     restoreSelection(this.col, selection);
-    // A docked panel rewraps messages throughout the slide.
-    const way = panel?.getAnimations().find(a => a.transitionProperty === "margin-left");
-    if(way) this.whileSliding(way, hold);
+    const sliding = way?.();
+    if(sliding) this.whileSliding(sliding, hold);
   }
 
   // place is where the chat is scrolled to, or will be once a hanging text has come down.
@@ -1716,7 +1717,11 @@ function start(user){
   const preference = viewPreference(user, isReadOnly());
   initDialogs(syncCover);
   initShortScroll();
-  window.addEventListener("resize", syncCover);
+  window.addEventListener("resize", () => {
+    // The panel slides for its buttons only. When a phone is turned, it is in place at once, or not there at all.
+    for(const a of modules.sessions.parentElement.getAnimations()) a.finish();
+    syncCover();
+  });
   let current = classic;
   initSystem(modules.system, { notice: showNotice, current: () => current, onView });
   strip.loadPins = () => preference.pins(current);
@@ -1735,6 +1740,9 @@ function start(user){
     strip.closed = preference.closed(preset);
     strip.setFolders(preset.sections ? modules : null);
     if(preset.sections){
+      const panel = modules.sessions.parentElement, width = preference.width();
+      if(width) panel.style.setProperty("--panel-width", width + "px");
+      dragEdge(modules.edge, finished => chat.preserveReadingPosition(() => {}, () => ({finished})), preference.saveWidth);
       modules.filters.appendChild(modules.theme);
       modules.toggle.onclick = () => {
         const focused = document.activeElement === modules.toggle;
@@ -1742,7 +1750,7 @@ function start(user){
           if(modules.dismiss.getClientRects().length) app.classList.toggle("panel-open");
           else preference.saveHidden(preset, app.classList.toggle("panel-hidden"));
           syncCover();
-        }, modules.sessions.parentElement);
+        }, () => panel.getAnimations().find(a => a.transitionProperty === "margin-left"));
         if(focused && modules.toggle.closest("[inert]")) modules.system.focus({preventScroll:true});
       };
       modules.dismiss.onclick = closeDrawer;

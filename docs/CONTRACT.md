@@ -161,8 +161,8 @@ expresses it, so an entry can be checked and can be proven stale.
     chip shows. A change of focus must never redirect a send, cancellation or abort.
     Switching layouts keeps the chat and composer mounted on the same DOM nodes. A chat at its
     end stays there. Above it, the first visible line keeps its place, as far as the chat can
-    scroll. Grouping, filtering and sorting sessions do not change the open session or publish
-    a tab order.
+    scroll. So it is while a docked panel slides or its border is dragged. Grouping, filtering
+    and sorting sessions do not change the open session or publish a tab order.
     The sidebar presets use activity order at every level. Activity is the latest time the
     queue accepted a turn or ended one (`enq`, `done`, `err` or a failed `audit.turn.start`) or
     the agent wrote a message in a durable turn. Tool calls do not count.
@@ -176,6 +176,7 @@ expresses it, so an entry can be checked and can be proven stale.
     among the pinned ones of its list, and a move in a partial list leaves the hidden ones in
     their places (`reorder` in `tabs.js`). Pins belong to the preset and are kept in the
     browser (`viewPreference` in `layout.js`), as are the folded sections and a hidden panel.
+    The width of the docked panel is kept there too, one for all presets.
     A change applies to the stored pins, not to the window's copy, so that two windows keep
     the pins of one another (`changePins` in `tabs.js`).
     Search looks only at what the list can show: the session name, the group and the directory
