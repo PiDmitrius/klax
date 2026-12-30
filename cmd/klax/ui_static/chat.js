@@ -1,7 +1,7 @@
 // chat.js — the timeline of one session with its composer: scrolling, reading, live updates and the
 // way along with the on-screen keyboard.
 
-import { renderSession, readPositions, beginShift, playShift, fadeOutDivider, dividerPos, DIVIDER_FADE_MS, textOf, textAt } from "./render.js";
+import { renderSession, readPositions, beginShift, playShift, fadeOutDivider, DIVIDER_FADE_MS, textOf, rowKey } from "./render.js";
 import { post, hasCoarsePointer, copyText, flashCopied, bindButtonActivation } from "./base.js";
 import { isReadOnly } from "./auth.js";
 import { selectionInLog, saveSelection, restoreSelection, savePoint, findPoint, onTouchEnd } from "./scroll.js";
@@ -61,7 +61,7 @@ export class Chat {
     this.liveBusy = false;
     this.liveDirty = false;
     this.liveGateTimer = 0;
-    this.views = new Map(); // klaxId → where the chat was left: {top, width, rest}, and `jump` to its unread line
+    this.views = new Map(); // klaxId → `rest` at the line where the chat was left, and `jump` to its unread line
     this.rest = null;
     this.restTimer = 0;
     this.room = 0;
@@ -133,7 +133,6 @@ export class Chat {
         hung.top = Infinity; // the text stays where the finger leaves it
       }
       if(log.scrollTop < this.room + 300) this.dropRoom(); // before it comes in sight
-      this.view(this.active).top = this.place() - this.room;
       // Auto-load older history: only while the user is scrolled UP (not `stick`) and nearing the top of
       // what's loaded. The `!stick` guard is essential: when the whole window fits the viewport (short
       // window / small screen) the view is simultaneously "at the bottom" (stick → Sessions.cap evicts) AND
@@ -268,23 +267,14 @@ export class Chat {
     if(this.liveDirty) this.scheduleLiveRerender(this.active);
   }
   rememberScroll(klaxId){
-    const log = this.log;
     this.drop();
     if(!klaxId || klaxId !== this.shownSession || !this.sessions.of(klaxId).loaded) return;
-    const rest = this.stick ? null : {hold: this.holdPlace("top")};
-    Object.assign(this.view(klaxId), {top: log.scrollTop - this.room, width: log.clientWidth, rest});
+    this.view(klaxId).rest = this.stick ? null : {hold: this.holdPlace("top")};
   }
   // restoreScroll takes a session drawn at its end to where it was left.
   restoreScroll(klaxId){
-    const log = this.log, {top, width, rest} = this.view(klaxId);
-    if(top === undefined) return;
-    if(width !== undefined && width !== log.clientWidth){
-      Object.assign(this, {width, rest});
-      return this.follow();
-    }
-    log.scrollTop = Math.min(top, Math.max(0, log.scrollHeight - log.clientHeight));
-    this.stick = this.atBottom();
-    this.toggleToBottom();
+    const {rest} = this.view(klaxId);
+    if(rest) this.returnTo(rest);
   }
   watchInlineImages(col){
     col.querySelectorAll("img.att").forEach(img => {
@@ -293,6 +283,7 @@ export class Chat {
       const settle = () => {
         if(!col.contains(img)) return;
         if(this.stick) this.stickToBottom();
+        else if(this.rest) this.returnTo(this.rest);
         this.sampleRead();
       };
       if(!img.complete){
@@ -328,12 +319,11 @@ export class Chat {
     if(!live) this.dropRoom();
     const keyed = el => el?.dataset.renderKey, place = el => el.getBoundingClientRect().top - col.getBoundingClientRect().top;
     const rows = live ? Array.from(col.children).filter(keyed).map(el => [keyed(el), place(el)]) : [];
-    const anchorLive = !!(live && log);
-    const previousDivider = anchorLive && col.querySelector(".readline");
+    const previousDivider = live && col.querySelector(".readline");
     // The line introduces a batch. Advancing its counter must not split and rejoin
     // the same bubble at every read timeout.
     const dismissing = previousDivider && this.sessions.unread(klaxId) === 0;
-    const anchor = anchorLive && !this.stick && this.viewAnchor(dismissing && previousDivider);
+    const hold = live && !this.stick && this.holdPlace("top", dismissing && previousDivider);
     const snap = live ? beginShift(col) : null;
     if(!previousDivider || dismissing) this.dividerAfter = read;
     else previousDivider.classList.remove("leaving");
@@ -376,7 +366,7 @@ export class Chat {
         this.stick = false;
         if(this.slide) this.slide.hold = this.holdPlace("top"); // not the end of the chat any more
       } else this.stickToBottom();
-    } else if(anchor) this.restoreAnchor(anchor);
+    } else if(hold) hold();
     this.toggleToBottom();
     this.sampleRead();
     if(snap) playShift(col, snap); // after scroll decisions: deltas = exact visual shifts
@@ -472,32 +462,6 @@ export class Chat {
     this.toggleToBottom();
   }
 
-  // viewAnchor records the first visible message and its offset from the unobstructed top;
-  // restoreAnchor scrolls so that message is back at the same offset. When the unread line leaves, what it
-  // has introduced is being read and stays. The messages above close in.
-  viewAnchor(line){
-    const log = this.log, col = this.col;
-    if(!log || !col) return null;
-    this.drop(); // a hanging text is not in its place
-    const {top, bottom} = this.viewport.getBoundingClientRect();
-    if(line && line.getBoundingClientRect().top < bottom){
-      const pos = dividerPos(line);
-      return { pos, offset: textAt(col, pos).getBoundingClientRect().top - top };
-    }
-    for(const el of col.children){
-      if(el.dataset && /^turn:/.test(el.dataset.renderKey || "") && el.getBoundingClientRect().bottom > top) return { key: el.dataset.renderKey, offset: el.getBoundingClientRect().top - top };
-    }
-    return null;
-  }
-  restoreAnchor(a){
-    const log = this.log, col = this.col;
-    if(!log || !col) return;
-    const el = a.pos ? textAt(col, a.pos) : Array.from(col.children).find(el => el.dataset && el.dataset.renderKey === a.key);
-    if(!el) return;
-    const delta = el.getBoundingClientRect().top - this.viewport.getBoundingClientRect().top - a.offset;
-    if(Math.abs(delta) >= 1) log.scrollTop += delta;
-  }
-
   // Under the drawer or a dialog the chat goes on with its updates, but nothing in it is being read.
   setCovered(covered){
     if(this.covered === covered) return;
@@ -512,25 +476,35 @@ export class Chat {
     this.scheduleReadProgress();
   }
 
-  // firstLine returns the first visible character of the messages, by the point after it. The point stays good
-  // when the text wraps anew, the chat moves in the page or draws the message again.
-  firstLine(){
-    const {top} = this.viewport.getBoundingClientRect(), range = new Range();
+  // firstLine returns the first visible character of the messages, or a picture, by the point after it. The point
+  // stays good when the text wraps anew, the chat moves in the page or draws the message again. Below the last message
+  // of a turn it is the end of that: new ones come there. When the unread line `leaving` is in sight, what it has
+  // introduced is being read and stays, while the messages above close in.
+  firstLine(leaving){
+    const sight = this.viewport.getBoundingClientRect(), line = leaving && leaving.getBoundingClientRect(), range = new Range();
+    const top = line && line.top < sight.bottom ? Math.max(sight.top, line.bottom) : sight.top;
     for(const el of this.col.children){
       if(!el.dataset.renderKey || el.getBoundingClientRect().bottom <= top) continue;
-      const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-      while(texts.nextNode()){
-        const {currentNode: node} = texts;
-        range.selectNodeContents(node);
-        if(!node.parentElement.closest(".body") || range.getBoundingClientRect().bottom <= top) continue;
-        let from = 1, to = node.length;
-        while(from < to){
-          const middle = from + to >> 1;
-          if(characterBox(node, middle).bottom > top) to = middle; else from = middle + 1;
-        }
-        while(from > 1 && !characterBox(node, from).height) from--; // a collapsed space has no box
-        return savePoint(this.col, node, from);
+      const bodies = Array.from(el.querySelectorAll(".msg:not(.context) > .body"));
+      const body = bodies.find(body => body.getBoundingClientRect().bottom > top) || bodies.at(-1);
+      if(!body) continue;
+      const parts = document.createTreeWalker(body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      let part;
+      while(parts.nextNode()){
+        const {currentNode: node} = parts;
+        if(node.nodeName !== "IMG" && !node.data?.trim()) continue;
+        range.selectNode(part = node);
+        if(range.getBoundingClientRect().bottom > top) break;
       }
+      if(!part) continue;
+      if(part.nodeName === "IMG") return savePoint(this.col, range.endContainer, range.endOffset);
+      let from = 1, to = part.length;
+      while(from < to){
+        const middle = from + to >> 1;
+        if(characterBox(part, middle).bottom > top) to = middle; else from = middle + 1;
+      }
+      while(from > 1 && !characterBox(part, from).height) from--; // a collapsed space has no box
+      return savePoint(this.col, part, from);
     }
   }
 
@@ -539,20 +513,21 @@ export class Chat {
     const [node, end] = findPoint(this.col, point) || [];
     if(!end) return; // the message is gone
     let {top} = characterBox(node, end);
-    for(let el = node.parentElement; el !== this.col; el = el.parentElement) top -= parseFloat(getComputedStyle(el).top) || 0;
+    for(let el = node.data ? node.parentElement : node; el !== this.col; el = el.parentElement) top -= parseFloat(getComputedStyle(el).top) || 0;
     return top;
   }
 
   // holdPlace returns what puts the chat back to its present place of reading, whatever becomes of its size and of
   // the messages above: to its end, or to where the first line in sight is as far as now from the top of the chat or
-  // from the bottom of the composer, whose height may change. A session that comes in meanwhile keeps the place
-  // it opens at.
-  holdPlace(edge){
-    const shown = this.shownSession, line = !this.stick && this.firstLine();
-    const place = () => (line ? this.lineTop(line) : this.col.getBoundingClientRect().top)
-      - (edge === "top" ? this.viewport : this.composer).getBoundingClientRect()[edge];
+  // from the bottom of the composer, whose height may change. Browsers scroll by whole pixels, so the line keeps the
+  // one it is drawn at. A session that comes in meanwhile keeps the place it opens at. `key` is the message with the line.
+  holdPlace(edge, leaving){
+    this.drop(); // a hanging text is not in its place
+    const shown = this.shownSession, line = !this.stick && this.firstLine(leaving);
+    const place = () => Math.round(line ? this.lineTop(line) : this.col.getBoundingClientRect().bottom)
+      - Math.round((edge === "top" ? this.viewport : this.composer).getBoundingClientRect()[edge]);
     const was = place();
-    return () => this.settle(shown, () => place() - was);
+    return Object.assign(() => this.settle(shown, () => place() - was), {key: line && line.key});
   }
 
   // settle moves the chat by `way` once its size has changed.
@@ -560,7 +535,7 @@ export class Chat {
     if(this.stick) this.stickToBottom();
     else if(this.shownSession !== shown) this.stick = this.atBottom();
     else {
-      const y = Math.round(way()); // WebKit scrolls by whole pixels
+      const y = way();
       if(y) this.log.scrollTop += y; // a write of the same place would end a smooth scroll
     }
     this.toggleToBottom();
@@ -576,19 +551,23 @@ export class Chat {
     }, SCROLL_IDLE_MS);
   }
 
+  // returnTo takes the chat to a noted line. If the end is in sight then, the chat stays there, and `rest` still leads
+  // back from it.
+  returnTo(rest){
+    this.stick = false;
+    this.still(rest.hold);
+    this.stick = this.atBottom();
+    this.rest = Object.assign(rest, {top: this.log.scrollTop});
+  }
+
   // follow keeps the chat at its end or at its line when the log has got another size. In another width the text has
-  // already wrapped anew, and only `rest` knows the line. If the end is in sight now, the chat stays there, and `rest`
-  // still leads back from it.
+  // already wrapped anew, and only `rest` knows the line.
   follow(){
     const {log, rest} = this, rewrapped = log.clientWidth !== this.width;
     ({clientWidth: this.width, clientHeight: this.height} = log);
     if(this.slide || this.shownSession !== this.active) return;
-    if(rewrapped && rest){
-      this.stick = false;
-      this.still(rest.hold);
-      rest.top = log.scrollTop;
-      this.stick = this.atBottom();
-    } else if(this.stick) this.stickToBottom();
+    if(rewrapped && rest) this.returnTo(rest);
+    else if(this.stick) this.stickToBottom();
     else this.toggleToBottom();
   }
 
@@ -966,7 +945,8 @@ export class Chat {
     const ready = new Promise(done => { drawn = done; });
     this.focusComposer(); // the keyboard of a phone gives its part of the page back before the chat is pictured
     if(switching && this.shownSession && !this.log.style.visibility) this.still(() => this.dissolveView(ready));
-    if(this.active && switching){ this.rememberScroll(this.active); this.editor.saveDraft(this.active); }
+    this.rememberScroll(this.active);
+    if(this.active && switching) this.editor.saveDraft(this.active);
     if(switching){
       this.resetReadScroll();
       this.pauseRead();
@@ -1051,31 +1031,37 @@ export class Chat {
   }
   fail(klaxId){ if(klaxId === this.active) this.showTranscriptStatus("Не удалось загрузить историю", true); }
 
-  // replace shows a refreshed window with the visible message where it was.
+  // replace shows a refreshed window with the line in sight where it was.
   replace(klaxId){
     if(klaxId !== this.active) return;
-    const shown = this.shownSession === klaxId, anchor = shown && !this.stick && this.viewAnchor();
+    const shown = this.shownSession === klaxId, hold = shown && !this.stick && this.holdPlace("top");
     this.showTranscriptStatus();
     this.rerenderStructural(klaxId, true);
-    if(anchor) this.restoreAnchor(anchor);
+    if(hold) this.returnTo({hold});
     else if(!shown && !this.sessions.unread(klaxId)) this.restoreScroll(klaxId); // selected while on its way
     this.resumeRead();
   }
 
-  // extend shows an older page: from its top for the button, else with the first visible turn in its place.
+  // extend shows an older page: from its top for the button, else with the line in sight in its place.
   extend(klaxId, showTop){
     if(klaxId !== this.active) return;
-    const prev = this.stick, anchor = !showTop && this.viewAnchor();
+    const prev = this.stick, hold = !showTop && this.holdPlace("top");
     this.stick = false; // never snap to the bottom after loading old history
     this.rerenderStructural(klaxId, true);
     this.stick = prev;
-    if(showTop) this.log.scrollTop = 0;
-    else if(anchor) this.restoreAnchor(anchor);
+    if(showTop){ this.log.scrollTop = 0; this.seekRest(); }
+    else if(prev) this.stickToBottom();
+    else this.returnTo({hold});
   }
 
-  // outOfSight returns how many of the first `n` rows lie ENTIRELY above the viewport and a one-screen
-  // scrollback buffer.
-  outOfSight(n){
+  // outOfSight returns how many of the first `n` rows of a session its reader can do without: on the screen the ones
+  // that lie ENTIRELY above the viewport and a one-screen scrollback buffer, otherwise those above the line where the
+  // session was left.
+  outOfSight(klaxId, all, n){
+    if(klaxId !== this.active){
+      const key = this.views.get(klaxId)?.rest?.hold.key, at = key ? all.findIndex(row => rowKey(row) === key) : -1;
+      return at < 0 ? n : Math.min(n, at);
+    }
     const cutoff = this.log.getBoundingClientRect().top - this.log.clientHeight;
     let rows = 0; // DOM message elements are model rows in order; skip the #more button + the divider
     for(const el of this.col.children){

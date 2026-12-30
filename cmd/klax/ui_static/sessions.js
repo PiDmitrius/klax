@@ -338,12 +338,12 @@ export class Sessions {
   }
 
   // cap trims a session's history from the TOP. It KEEPS everything at/below the unread line (all
-  // unread) plus a read-context buffer above it, and evicts only older READ rows. In the chat the cut
-  // is bounded by the VIEWPORT as well (outOfSight): a tall/zoomed-out viewport can show far more than
+  // unread) plus a read-context buffer above it, and evicts only older READ rows. The cut is bounded
+  // by the place of the reader as well (outOfSight): a tall/zoomed-out viewport can show far more than
   // KEEP_ABOVE bubbles, so the bubble budget alone would drop VISIBLE rows and undo a manual "load
-  // earlier". A background session has no viewport. Unread/line/divider/badge are never disturbed
-  // (evicted rows are read → the count unchanged); whole turn groups are evicted and the held range
-  // starts after them. On the screen nothing moves: their room stays above the others (Chat.room).
+  // earlier". Unread/line/divider/badge are never disturbed (evicted rows are read → the count
+  // unchanged); whole turn groups are evicted and the held range starts after them. On the screen
+  // nothing moves: their room stays above the others (Chat.room).
   // Callers run this only with a CURRENT DOM (post-render / scroll), never on the pre-render model.
   cap(klaxId){
     const held = this.of(klaxId), rows = this.rows(klaxId);
@@ -351,7 +351,7 @@ export class Sessions {
     if(bubbles(rows) <= WIN_MAX) return 0; // WHEN: hold up to WIN_MAX bubbles before trimming at all
     let cut = this.firstUnreadRow(klaxId), kept = 0; // NEVER evict at/after the unread line
     while(cut > 0 && kept < KEEP_ABOVE) kept += rowBubbles(rows[--cut]);
-    if(klaxId === this.chat.active) cut = this.chat.outOfSight(cut);
+    cut = this.chat.outOfSight(klaxId, rows, cut);
     const removed = held.turns.evictTop(cut);
     if(removed) held.more = true;
     return removed;
@@ -432,7 +432,7 @@ export class Sessions {
     for(const klaxId of changed){
       if(!this.of(klaxId).loaded) continue;
       if(klaxId === this.chat.active) this.chat.scheduleLiveRerender(klaxId);
-      else this.cap(klaxId); // no viewport → bound its model (read rows only) so switching to it is cheap
+      else this.cap(klaxId); // so that switching to it stays cheap
     }
     this.page.onCounts();
   }

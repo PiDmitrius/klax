@@ -776,7 +776,7 @@ function lifting(from, content = 2000){
     const at = el => [...ways].filter(way => way.el === el).reduce((sum, way) => sum + way.to, 0);
     root.getBoundingClientRect = () => { const {top, bottom} = box(), y = at(root); return {top:top + y, bottom:bottom + y}; };
     const composer = {offsetHeight:60, getBoundingClientRect:() => ({bottom:box().bottom + draft + at(composer)})};
-    chat.col.getBoundingClientRect = () => ({top:at(root) + at(chat.log) + at(chat.col) - scrolled});
+    chat.col.getBoundingClientRect = () => { const top = at(root) + at(chat.log) + at(chat.col) - scrolled; return {top, bottom:top + chat.col.offsetHeight}; };
     chat.down = {classList:{toggle(name, on){ chat.down.hidden = on; }}};
     chat.up = {classList:{toggle(){}, add(){}}};
     const names = new Map([[root, "chat"], [chat.log, "log"], [chat.col, "text"], [composer, "composer"], [chat.down, "down"], [chat.up, "up"]]);
@@ -825,7 +825,7 @@ test("the last line in sight goes up along with the composer, and comes down onc
     h.run("finish()");
     assert.deepEqual([h.log.scrollTop, h.run("aim"), h.run("chat.stick")], [up, from, from === 1400]);
     h.glide(.5);
-    assert.deepEqual([h.log.scrollTop, h.run("chat.stick"), h.run("chat.view(1).top"), h.run("chat.down.hidden")], [from + 168, from === 1400, from, from === 1400]);
+    assert.deepEqual([h.log.scrollTop, h.run("chat.stick"), h.run("chat.place()"), h.run("chat.down.hidden")], [from + 168, from === 1400, from, from === 1400]);
     h.glide();
     assert.deepEqual([JSON.parse(JSON.stringify(h.run("state()"))), h.run("room")], [[from, 600, 0, null], 0]);
   }
@@ -1000,8 +1000,9 @@ test("whatever comes on the way of the keyboard, the chat stays where it is seen
   for(const [on, place, height, following] of [[true, 700, 264, false], [false, 700, 600, false], [false, 1400, 600, true]]){
     const switched = on ? lifting(900) : down(900);
     if(on) switched.lift(true);
-    switched.run(`chat.rememberScroll(1); chat.active = chat.shownSession = 2; chat.log.scrollTop = ${place}; chat.stick = false`);
-    assert.equal(switched.run("chat.view(1).top"), 900);
+    switched.run("chat.rememberScroll(1)");
+    assert.equal(switched.log.scrollTop, 900);
+    switched.run(`chat.active = chat.shownSession = 2; chat.log.scrollTop = ${place}; chat.stick = false`);
     assert.deepEqual([...switched.land(), switched.run("chat.stick")], [place, height, 0, null, following]);
   }
   const answered = lifting(1400);
@@ -1020,8 +1021,8 @@ test("whatever comes on the way of the keyboard, the chat stays where it is seen
   assert.equal(trimmed.log.scrollTop, 536);
   assert.equal(trimmed.land()[0], 200);
   const older = down(900);
-  older.run('chat.col.children = [{dataset:{renderKey:"turn:1"}, getBoundingClientRect:() => ({top:850 - chat.log.scrollTop, bottom:950 - chat.log.scrollTop})}]');
-  assert.deepEqual(JSON.parse(JSON.stringify(older.run("chat.viewAnchor()"))), {key:"turn:1", offset:-50});
+  older.run("chat.rerenderStructural = () => { chat.col.offsetHeight += 700; }; chat.extend(1)");
+  assert.deepEqual([older.log.scrollTop, older.run("room")], [1600, 0]);
   const asked = down(1400);
   asked.run(`
     globalThis.saveSelection = restoreSelection = renderSession = () => {};
@@ -1281,25 +1282,64 @@ test("a noted line belongs to its session, and only until the chat is taken to i
   assert.deepEqual([fits.log.scrollTop, fits.run("chat.stick")], [800, true]);
 });
 
-test("a session drawn anew stands where it was left, by the line if its text wraps in another way", () => {
-  for(const [from, width, place, content, want] of [
-    [900, 400, 880, 2000, [900, false]],
-    [900, 300, 2000, 5000, [2020, false]],
-    [1400, 400, 1380, 3000, [1400, false]], // more has come below the former end
-    [1400, 300, 2000, 5000, [4400, true]], // left at its end
+test("a session drawn anew stands at the line where it was left, or at its end", () => {
+  for(const [from, place, content, want] of [
+    [900, 880, 2000, [900, false]],
+    [900, 2000, 5000, [2020, false]], // its text wraps in another way
+    [1400, 1380, 3000, [2400, true]], // left at its end
   ]){
     const h = lifting(from);
     h.run(`
       let line = ${from - 20};
-      chat.log.clientWidth = 400;
       chat.firstLine = () => ({});
       chat.lineTop = () => line - chat.log.scrollTop;
       chat.rememberScroll(1);
-      chat.log.clientWidth = ${width}; line = ${place}; chat.col.offsetHeight = chat.log.scrollHeight = ${content};
+      line = ${place}; chat.col.offsetHeight = ${content};
       chat.stick = true; chat.stickToBottom(); // as it is drawn
       chat.restoreScroll(1);
     `);
     assert.deepEqual([h.log.scrollTop, h.run("chat.stick")], want);
+  }
+});
+
+test("a picture that takes its size above the line in sight does not move it", () => {
+  const h = lifting(900);
+  h.run(`
+    let line = 920;
+    chat.firstLine = () => ({});
+    chat.lineTop = () => line - chat.log.scrollTop;
+    chat.showTranscriptStatus = () => {};
+    chat.rerenderStructural = globalThis.grow = () => { line += 300; chat.col.offsetHeight += 300; };
+  `);
+  const load = () => {
+    const img = {addEventListener(name, fn){ this[name] = fn; }};
+    h.run("chat").watchInlineImages({querySelectorAll: () => [img], contains: () => true});
+    h.run("grow()"); img.load();
+    return h.log.scrollTop;
+  };
+  h.logEvents.scroll(); h.tick(160);
+  assert.equal(load(), 1200);
+  for(const [act, want] of [["extend", 1800], ["replace", 2400]]){
+    h.run(`chat.${act}(1)`); h.logEvents.scroll(); // it comes with other messages, and at once
+    assert.equal(load(), want);
+  }
+  h.log.scrollTop = 0; h.logEvents.scroll(); h.tick(160);
+  h.run("chat.extend(1, true)"); // the button opens the page from its top, and the chat does not scroll
+  assert.equal(load(), 0);
+});
+
+test("the line in sight stays in its place when messages come in above it", () => {
+  for(const [act, from, want] of [["extend", 900, 1600], ["extend", 1400, 2100], ["replace", 900, 1600]]){
+    const h = lifting(from);
+    h.run(`
+      let line = ${from + 20};
+      chat.firstLine = () => ({});
+      chat.lineTop = () => line - chat.log.scrollTop;
+      chat.showTranscriptStatus = () => {};
+      chat.rerenderStructural = () => { line += 700; chat.col.offsetHeight += 700; };
+      chat.${act}(1);
+    `);
+    assert.equal(h.log.scrollTop, want);
   }
 });
 
@@ -1406,7 +1446,8 @@ test("messages taken off the top leave their room, so the others stay where they
     col.querySelector = selector => selector === "#more" ? col.children[0] : null;
     document.createElement = () => ({dataset:{}, style:{}, height:30, addEventListener(){}, get nextElementSibling(){ return col.children[1]; }});
     globalThis.renderSession = () => { col.children = rows.slice(held); };
-    globalThis.top = () => place(rows[1]).top;
+    globalThis.top = chat.lineTop = () => place(rows[1]).top;
+    chat.firstLine = () => ({});
     globalThis.held = 0; sessions.of(1).more = true; chat.stick = false; chat.log.scrollTop = 900.25;
     chat.rerenderStructural(1, true);
   `);

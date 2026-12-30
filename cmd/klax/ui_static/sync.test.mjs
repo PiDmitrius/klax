@@ -7,14 +7,14 @@ import { cursorEpoch, cursorSeq } from "./events.js";
 import * as still from "./still.mjs";
 import { apiError, retryDelay, syncInterval } from "./base.js";
 globalThis.document = { getElementById: () => ({ textContent: JSON.stringify({request_ms:10000,retry_min_ms:625,retry_max_ms:5000,sync_ms:250}) }) };
-import { pos, parsePos, decodePos, answerBlock, readPositions } from "./render.js";
+import { pos, parsePos, decodePos, answerBlock, readPositions, rowKey } from "./render.js";
 
 function harness(epoch = null){
   const requests = [];
   const notices = [], homes = [];
   const stored = new Map(epoch === null ? [] : [["klax_server_epoch", epoch]]);
   const context = vm.createContext({
-    ...still, TurnModel, ordLess, applyMerge, apiError, syncInterval, cursorEpoch, cursorSeq, pos, parsePos, decodePos, answerBlock, readPositions, console, setTimeout, clearTimeout, AbortController,
+    ...still, TurnModel, ordLess, applyMerge, apiError, syncInterval, cursorEpoch, cursorSeq, pos, parsePos, decodePos, answerBlock, readPositions, rowKey, console, setTimeout, clearTimeout, AbortController,
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
     api: url => new Promise(resolve => requests.push({ url, resolve })), post: url => context.api(url),
     selectionInLog: () => false, saveSelection: () => null, restoreSelection(){}, isReadOnly: () => true, filterScope: l => l, parseHash: () => ({}),
@@ -379,21 +379,19 @@ test("switching to a tab whose window is being refreshed shows loading until it 
   assert.equal(h.run("statuses.at(-1)"), "");
 });
 
-test("the visible message keeps its offset when history grows above it", () => {
-  const h = harness();
-  h.run(`
-    globalThis.fake = { shift: 0 };
-    const node = (key, top) => ({ dataset: { renderKey: key }, getBoundingClientRect: () => ({ top: top + fake.shift - log.scrollTop, bottom: top + 50 + fake.shift - log.scrollTop }) });
-    const log = { scrollTop: 300, getBoundingClientRect: () => ({ top: 0 }) };
-    const col = { children: [node("turn:1", 300), node("turn:2", 360), node("turn:3", 440)] };
-    chat.log = log; chat.col = col; chat.viewport = {getBoundingClientRect: () => ({ top: 52 })};
-    globalThis.fakeLog = log;
-  `);
-  const anchor = h.run("chat.viewAnchor()");
-  assert.equal(anchor.key, "turn:2");
-  assert.equal(anchor.offset, 8);
-  h.run("fake.shift = 700; chat.restoreAnchor(" + JSON.stringify(anchor) + ")");
-  assert.equal(h.run("fakeLog.scrollTop"), 1000);
+test("history trimmed in the background goes on from the line where the session was left", () => {
+  const first = left => {
+    const h = harness();
+    h.run(`
+      const held = sessions.hold("2");
+      held.turns = new TurnModel({ groups: ${JSON.stringify(Array.from({ length: 100 }, (_, i) => group(i + 1, ["a"])))} });
+      held.read = pos(100, 0);
+      chat.active = "1"; chat.view("2").rest = ${left ? `{ hold: { key: "turn:${left}" } }` : null};
+      sessions.cap("2");
+    `);
+    return h.run(`sessions.rows("2")[0].turn_seq`);
+  };
+  assert.deepEqual([first(5), first(90), first()], [5, 71, 71]);
 });
 
 test("a failed refresh retries on the next live response", async () => {

@@ -48,8 +48,20 @@ test("a unit that left or whose text changed fades out, a new line of a bubble a
   assert.deepEqual([seen.entering, added.entering], [false, true]);
 });
 
+class Picture {
+  constructor(src, bubble) { this.src = src; this.bubble = bubble; }
+  getAttribute() { return this.src; }
+  closest() { return this.bubble.images.includes(this) ? this.bubble : null; }
+  replaceWith(other) {
+    if(other.closest()) other.bubble.images.splice(other.bubble.images.indexOf(other), 1);
+    this.bubble.images.splice(this.bubble.images.indexOf(this), 1, other);
+    other.bubble = this.bubble;
+  }
+}
+
 class Element {
   children = [];
+  images = [];
   dataset = {};
   className = "";
   writes = 0;
@@ -62,7 +74,10 @@ class Element {
     },
   };
   setAttribute(name, value) { this[name] = value; }
-  set innerHTML(value) { this.html = value; this.writes++; }
+  set innerHTML(value) {
+    this.html = value; this.writes++;
+    this.images = Array.from(value.matchAll(/<img src="(.*?)">/g), ([, src]) => new Picture(src, this));
+  }
   get firstChild() { return this.children[0] || null; }
   get nextSibling() { return this.parent.children[this.parent.children.indexOf(this) + 1] || null; }
   insertBefore(node, ref) {
@@ -71,7 +86,7 @@ class Element {
     node.parent = this;
   }
   removeChild(node) { this.children.splice(this.children.indexOf(node), 1); node.parent = null; }
-  querySelectorAll() { return []; }
+  querySelectorAll(sel) { return sel === "img.att[src]" ? [this, ...this.children].flatMap(node => node.images) : []; }
   querySelector(sel) {
     if(sel !== ".stop" || !this.html.includes('class="stop"')) return null;
     return this.stop ||= { disabled: false, addEventListener(type, fn) { this.click = fn; } };
@@ -148,6 +163,25 @@ test("a bubble split by the divider is whole again in the render that removes it
   assert.deepEqual([...tools.html.matchAll(/data-pos="(\d+)"/g)].map(m => Number(m[1])), blocks.map((_, i) => h.pos(1, i)));
   assert.equal(user.writes, 1);
   assert.equal(h.calls.markdown, 1);
+});
+
+test("a loaded picture stays while its bubble grows, is split and becomes whole", () => {
+  const h = harness(), known = [];
+  const [a, b, c, again] = ["a", "b", "c", "a"].map(src => ({ role: "assistant", text: `<img src="${src}">` }));
+  for(const [read, ...blocks] of [
+    [0, a, b], // the unread line is between them
+    [1, a, b],
+    [2, a, b, c],
+    [0, a, b, c],
+    [0, a, b, c, again],
+    [3, a, b, c, again],
+  ]){
+    h.render(h.col, [{ turn_seq: 1, role: "user", text: "request", state: "run", blocks }], h.pos(1, read));
+    const shown = h.col.children[0].children.flatMap(node => node.images);
+    known.push(...shown.slice(known.length)); // what has just come
+    assert.equal(shown.length, blocks.length);
+    shown.forEach((img, i) => assert.equal(img, known[i], `picture ${i} with ${read} of ${blocks.length} blocks read`));
+  }
 });
 
 test("a content update patches only its own bubble", () => {

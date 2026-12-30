@@ -166,7 +166,8 @@ expresses it, so an entry can be checked and can be proven stale.
     Switching layouts keeps the chat and composer mounted on the same DOM nodes. A chat at its
     end stays there. Above it, the first visible line keeps its place, as far as the chat can
     scroll. So it is while a docked panel slides or its border is dragged, in a window of
-    another size, and when a session is opened again in another width (`follow` in `chat.js`).
+    another size, when messages come in or go above it or a picture there takes its size, and
+    when a session is opened again (`holdPlace` in `chat.js`).
     Grouping, filtering and sorting sessions do not change the open session or publish a tab
     order.
     The sidebar presets use activity order at every level. Activity is the latest time the
