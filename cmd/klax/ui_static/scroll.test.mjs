@@ -1353,11 +1353,16 @@ test("a chat at its end stops at the beginning of a long answer", () => {
     const h = drawing();
     h.log.scrollTop = 1400;
     h.run(`
+      let line = ${start};
+      chat.firstLine = () => ({});
+      chat.lineTop = () => line - chat.log.scrollTop;
       renderSession = () => { chat.col.offsetHeight += 1000; };
-      chat.unreadTarget = () => ({getBoundingClientRect:() => ({top:${start} - chat.log.scrollTop})});
+      chat.unreadTarget = () => ({getBoundingClientRect:() => ({top:line - chat.log.scrollTop})});
       chat.rerenderStructural(1, true);
     `);
     assert.deepEqual([h.log.scrollTop, h.run("chat.stick")], want);
+    h.run("line += 100; chat.col.offsetHeight += 300; chat.log.clientWidth = 200; chat.follow()"); // another width at once
+    assert.equal(h.log.scrollTop, want[0] + (want[1] ? 300 : 100));
   }
 });
 

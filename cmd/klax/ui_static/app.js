@@ -264,7 +264,7 @@ function start(user){
     if(preset.sections){
       const panel = modules.sessions.parentElement, width = preference.width();
       if(width) panel.style.setProperty("--panel-width", width + "px");
-      dragEdge(modules.edge, finished => chat.preserveReadingPosition(() => {}, () => ({finished})), preference.saveWidth);
+      dragEdge(modules.edge, () => chat.noteRest(), preference.saveWidth);
       modules.filters.appendChild(modules.theme);
       modules.toggle.onclick = () => {
         const focused = document.activeElement === modules.toggle;

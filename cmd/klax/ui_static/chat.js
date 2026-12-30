@@ -364,7 +364,9 @@ export class Chat {
       if(target && offset >= -1 && offset < this.settledDistance(log) - 1){
         log.scrollTop += offset;
         this.stick = false;
-        if(this.slide) this.slide.hold = this.holdPlace("top"); // not the end of the chat any more
+        this.rest = null; // not the end of the chat any more
+        this.noteRest();
+        if(this.slide) this.slide.hold = this.rest.hold;
       } else this.stickToBottom();
     } else if(hold) hold();
     this.toggleToBottom();
@@ -547,8 +549,14 @@ export class Chat {
     clearTimeout(this.restTimer);
     this.restTimer = setTimeout(() => {
       if(this.slide || this.lifting) this.seekRest(); // still on the way
-      else if(!this.stick) this.rest = {hold: this.holdPlace("top"), top: this.log.scrollTop};
+      else this.noteRest();
     }, SCROLL_IDLE_MS);
+  }
+
+  // noteRest notes the place of reading at once, if it is not known yet: the chat is about to get another size.
+  noteRest(){
+    clearTimeout(this.restTimer);
+    if(!this.stick) this.rest ||= {hold: this.holdPlace("top"), top: this.log.scrollTop};
   }
 
   // returnTo takes the chat to a noted line. If the end is in sight then, the chat stays there, and `rest` still leads
@@ -577,8 +585,8 @@ export class Chat {
     return this.slide?.hold || this.holdPlace(edge);
   }
 
-  // preserveReadingPosition makes a `change` to the size of the chat. `way` then finds what goes on changing it until
-  // `finished`: the slide of a docked panel and a drag of its border rewrap messages all along.
+  // preserveReadingPosition makes a `change` to the size of the chat. `way` then finds the animation that goes on
+  // changing it: the slide of a docked panel rewraps messages all along.
   preserveReadingPosition(change, way){
     if(this.hung) this.lifting.ride();
     const selection = saveSelection(this.col);

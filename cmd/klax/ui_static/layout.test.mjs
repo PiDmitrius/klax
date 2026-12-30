@@ -127,8 +127,8 @@ test("each sidebar keeps its pinned items, its folded sections and whether it is
   }
 });
 
-test("the border of the sidebar follows the pointer and keeps the width it is left at", async () => {
-  const widths = [], saved = [], events = [];
+test("the border of the sidebar follows the pointer and keeps the width it is left at", () => {
+  const widths = [], saved = [], begun = [];
   const panel = { offsetWidth: 320, style: { getPropertyValue: () => widths.at(-1) || "", setProperty(name, value){
     assert.equal(name, "--panel-width");
     widths.push(value);
@@ -137,7 +137,7 @@ test("the border of the sidebar follows the pointer and keeps the width it is le
   const held = new Set(), captured = new Set();
   const edge = { parentElement: panel, classList: { add: name => held.add(name), remove: name => held.delete(name) },
     setPointerCapture: id => captured.add(id), releasePointerCapture(id){ captured.delete(id); this.onlostpointercapture({pointerId:id}); } };
-  dragEdge(edge, finished => { events.push("begin"); finished.then(() => events.push("end")); }, px => saved.push(px));
+  dragEdge(edge, () => begun.push(widths.length), px => saved.push(px));
   const press = (clientX, more) => edge.onpointerdown({button:0, isPrimary:true, pointerId:1, clientX, ...more});
   const move = (clientX, buttons = 1, pointerId = 1) => edge.onpointermove?.({buttons, clientX, pointerId});
   let kept = true;
@@ -150,14 +150,13 @@ test("the border of the sidebar follows the pointer and keeps the width it is le
   move(322);
   assert.deepEqual([...captured], [1]);
   edge.releasePointerCapture(1);
-  assert.deepEqual([widths, saved, events, held.size], [[], [], [], 0]);
+  assert.deepEqual([widths, saved, begun, held.size], [[], [], [], 0]);
   press(322);
   move(402.4);
   move(1500);
   assert.deepEqual([widths, saved, [...held]], [["400px", "1498px"], [], ["held"]]);
   move(1400, 0); // released where the page could not see it
-  await null;
-  assert.deepEqual([widths, saved, events, held.size], [["400px", "1498px", "700px"], [700], ["begin", "end"], 0]);
+  assert.deepEqual([widths, saved, begun, held.size], [["400px", "1498px", "700px"], [700], [0], 0]); // begun once, before the first change
   move(500);
   assert.equal(widths.length, 3);
   press(701); // from where the border stands, not from where the pointer went
@@ -173,8 +172,7 @@ test("the border of the sidebar follows the pointer and keeps the width it is le
   move(688);
   edge.onpointercancel({pointerId:1}); // the finger has turned out to scroll
   edge.releasePointerCapture(1);
-  await null;
-  assert.deepEqual([widths.slice(-2), saved, events.length, held.size], [["687px", "690px"], [700, 690], 6, 0]);
+  assert.deepEqual([widths.slice(-2), saved, held.size], [["687px", "690px"], [700, 690], 0]);
 });
 
 test("position follows the preset and roots are local to the mount", () => {
