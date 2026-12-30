@@ -311,7 +311,7 @@ stopping its work and deleting its files.
 ### Create a session
 
 `POST /api/new` accepts the initial session settings: `name`, `cwd`, `backend`,
-`model_requested`, `think`, `tty` and `groups`. Settings are validated before the
+`model_requested`, `think` and `groups`. Settings are validated before the
 session and its defaults are saved and published. A failed request creates no
 session. An empty body creates a session with the scope defaults.
 

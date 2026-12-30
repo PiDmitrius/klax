@@ -966,7 +966,7 @@ export function openDraft(cwd, group){
     // Keep the new session visible both in this window's scope and in the selected group.
     const seed = isRoot() || currentScope().kind !== "group" ? [] : [currentScope().name];
     if(group && !seed.includes(group)) seed.push(group);
-    Object.assign(own, { name: "", backend: d.backend, model_requested: d.model_requested || "", think: d.think || "", tty: !!d.tty, cwd: cwd || d.cwd || "", groups: seed });
+    Object.assign(own, { name: "", backend: d.backend, model_requested: d.model_requested || "", think: d.think || "", cwd: cwd || d.cwd || "", groups: seed });
     holdDraft(false);
     renderDraft(d);
   }).catch(() => { if(draft === own) document.getElementById("sbody").innerHTML = '<div class="shint">Не удалось загрузить настройки</div>'; });
@@ -983,7 +983,7 @@ function renderDraft(view){
   const d = Object.assign({}, draftView, {
     klax_id: "", busy: false, backend_locked: false, cwd_locked: false,
     name: draft.name || "", backend: draft.backend, model_requested: draft.model_requested || "", think: draft.think || "",
-    tty: !!draft.tty, cwd: draft.cwd || "", groups: draft.groups || [],
+    cwd: draft.cwd || "", groups: draft.groups || [],
     model_used: "", backend_id: "", messages: 0, ctx_window: 0, ctx_used: 0,
   });
   renderSettings(d, true);
@@ -999,7 +999,7 @@ function draftApply(patch){
     fetchDraft(patch.backend).then(d => {
       if(draft !== own) return;
       holdDraft(false);
-      Object.assign(own, { backend: patch.backend, model_requested: "", think: "", tty: own.tty && patch.backend === "claude" });
+      Object.assign(own, { backend: patch.backend, model_requested: "", think: "" });
       renderDraft(d);
     }).catch(() => {
       if(draft !== own) return;
@@ -1020,7 +1020,7 @@ function onModalOk(){ if(draft) createFromDraft(); else closeSettings(); }
 async function createFromDraft(){
   if(!draft) return;
   const own = draft, trim = v => (v || "").trim();
-  const body = { backend: own.backend, model_requested: own.model_requested || "", think: own.think || "", tty: !!own.tty };
+  const body = { backend: own.backend, model_requested: own.model_requested || "", think: own.think || "" };
   if(trim(own.name)) body.name = trim(own.name);
   if(trim(own.cwd)) body.cwd = trim(own.cwd);
   if((own.groups || []).length) body.groups = own.groups;

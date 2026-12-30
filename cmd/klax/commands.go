@@ -54,8 +54,6 @@ func normalizeCommand(cmd string, args []string) (string, []string) {
 		return "/__set_model", []string{cmd[len("/m_"):]}
 	case strings.HasPrefix(cmd, "/t_") && len(cmd) > len("/t_"):
 		return "/__set_think", []string{cmd[len("/t_"):]}
-	case strings.HasPrefix(cmd, "/tty_") && len(cmd) > len("/tty_"):
-		return "/tty", append([]string{cmd[len("/tty_"):]}, args...)
 	case strings.HasPrefix(cmd, "/v_") && len(cmd) > len("/v_"):
 		return "/__install_version", []string{cmd[len("/v_"):]}
 	case hasNumericSuffixCommand(cmd, "/s"):
@@ -100,15 +98,13 @@ func sessionCreatedText(cfg *config.Config, chatID string, def *session.ScopeDef
 	if think == "" {
 		think = "по умолчанию"
 	}
-	tty := claudeTTYLabel(sess)
 	return fmt.Sprintf(
-		"✅ Новая сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\nНастроить: /settings",
+		"✅ Новая сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n\nНастроить: /settings",
 		html.EscapeString(sess.Name),
 		sessionModeLabel(chatID),
 		backend,
 		model,
 		think,
-		tty,
 	)
 }
 
@@ -122,15 +118,13 @@ func sessionSwitchedText(cfg *config.Config, chatID string, def *session.ScopeDe
 	if think == "" {
 		think = "по умолчанию"
 	}
-	tty := claudeTTYLabel(sess)
 	return fmt.Sprintf(
-		"📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n🖥 TTY: <code>%s</code>\n\n%s",
+		"📌 Сессия: <code>%s</code>\n🧩 Тип: <code>%s</code>\n⚙️ Движок: <code>%s</code>\n🤖 Модель: <code>%s</code>\n🧠 Мышление: <code>%s</code>\n\n%s",
 		html.EscapeString(sess.Name),
 		sessionModeLabel(chatID),
 		backend,
 		model,
 		think,
-		tty,
 		sessionsText,
 	)
 }
@@ -283,38 +277,6 @@ func (d *daemon) handleThinkSet(chatID, msgID, sk, alias string) {
 	})
 	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
 		sess.Think = alias
-	})
-	if sess == nil {
-		return
-	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
-}
-
-func (d *daemon) handleTTYSet(chatID, msgID, sk, mode string) {
-	sess := d.store.Active(sk)
-	if sess == nil {
-		d.sendMessage(chatID, msgID, "Нет активной сессии")
-		return
-	}
-	if mode != "on" && mode != "off" {
-		d.sendMessage(chatID, msgID, d.ttyText(sk, sess))
-		return
-	}
-	if resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend()) != "claude" {
-		d.sendMessage(chatID, msgID, "TTY (только claude)")
-		return
-	}
-	if d.isSessionBusy(sk, sess.KlaxID) {
-		d.sendMessage(chatID, msgID, sessionBusyText)
-		return
-	}
-	on := mode == "on"
-	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-		def.TTY = on
-	})
-	sess = d.store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) {
-		sess.TTY = on
 	})
 	if sess == nil {
 		return
@@ -620,13 +582,6 @@ func (d *daemon) handleCommand(chatID, msgID, text string) {
 			return
 		}
 		d.sendMessage(chatID, msgID, d.thinkText(sk, sess))
-
-	case "/tty":
-		mode := ""
-		if len(args) > 0 {
-			mode = strings.ToLower(args[0])
-		}
-		d.handleTTYSet(chatID, msgID, sk, mode)
 
 	case "/verbose":
 		mode := ""

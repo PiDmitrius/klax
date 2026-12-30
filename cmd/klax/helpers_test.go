@@ -334,13 +334,12 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	parent := "ym:0/0/1ebc83a5-08e2-466e-ab2f-af7b22161adf"
 	parentCWD := d.sessionCWD(parent)
 	d.enableGroupChat(parent, parentCWD)
-	// The parent's own settings, as if set via /backend, /model, /think,
-	// /tty on the group before the thread was ever touched.
+	// The parent's own settings, as if set via /backend, /model, /think on
+	// the group before the thread was ever touched.
 	d.store.UpdateScopeDefaults(parent, func(def *session.ScopeDefaults) {
 		def.Backend = "codex"
 		def.ModelRequested = "gpt-5.6-sol"
 		def.Think = "xhigh"
-		def.TTY = true
 		def.GroupAttachmentMode = "any"
 	})
 
@@ -373,8 +372,7 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	if threadDef.GroupAttachmentMode != "any" {
 		t.Fatalf("thread must inherit the parent's attachment trigger setting, got %+v", threadDef)
 	}
-	if threadDef.Backend != "codex" || threadDef.ModelRequested != "gpt-5.6-sol" || threadDef.Think != "xhigh" ||
-		!threadDef.TTY {
+	if threadDef.Backend != "codex" || threadDef.ModelRequested != "gpt-5.6-sol" || threadDef.Think != "xhigh" {
 		t.Fatalf("thread should inherit the parent's scope defaults, got %+v", threadDef)
 	}
 

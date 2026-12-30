@@ -761,7 +761,6 @@ func (d *daemon) runBackend(msg queuedMsg) {
 		Model:                     sess.ModelRequested,
 		Effort:                    sess.Think,
 		ContextWindowHint:         sess.ContextWindow,
-		ClaudeTTY:                 sess.TTY,
 		SuppressNarrationProgress: !verbose,
 		OnSessionID:               onSessionID,
 	}, del.Progress)

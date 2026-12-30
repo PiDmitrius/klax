@@ -130,7 +130,7 @@ expresses it, so an entry can be checked and can be proven stale.
 17. **`docs/audit-v2.md` + `docs/audit-v2.schema.json` are the external contract** for the audit
     stream. A turn's terminal outcome is carried by `result.status` and `result.error`; blocks are
     a rendering helper, not forensic evidence. Forbidden: changing the meaning or required shape of
-    an existing event inside v2.
+    an existing event inside v2. A field that describes a setting goes with the setting.
 
 ## Backend transcript
 

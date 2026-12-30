@@ -21,8 +21,6 @@ func main() {
 	}
 
 	switch os.Args[1] {
-	case "tty":
-		runTTY(os.Args[2:])
 	case "start":
 		fg := len(os.Args) > 2 && os.Args[2] == "--foreground"
 		if fg {

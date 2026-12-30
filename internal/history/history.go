@@ -20,7 +20,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PiDmitrius/klax/internal/claudetty/transcript"
 	"github.com/PiDmitrius/klax/internal/promptcanon"
 	"github.com/PiDmitrius/klax/internal/runner"
 )
@@ -263,21 +262,38 @@ func (p *claudeParser) publish() []Item { return p.items[:len(p.items):len(p.ite
 
 func (p *claudeParser) enough([]byte) bool { return false }
 
+// claudeLine is what tells the kinds of Claude's records apart. The transcript also holds records
+// that are no part of the conversation (summary, file-history-snapshot, progress and others).
+type claudeLine struct {
+	Type      string `json:"type"`
+	Subtype   string `json:"subtype"`
+	Time      string `json:"timestamp"`
+	Sidechain bool   `json:"isSidechain"` // written by a subagent
+	Meta      bool   `json:"isMeta"`      // a user row that Claude Code adds itself, e.g. an annotation of a viewed image
+	Origin    struct {
+		Kind string `json:"kind"` // "task-notification" for a background task or Monitor report, empty for typed input
+	} `json:"origin"`
+	APIError bool   `json:"isApiErrorMessage"`
+	Error    string `json:"error"`
+	Compact  *struct {
+		Trigger    string `json:"trigger"`
+		PreTokens  int    `json:"preTokens"`
+		PostTokens int    `json:"postTokens"`
+	} `json:"compactMetadata"`
+}
+
 func (p *claudeParser) add(rec rawRecord) {
-	raw := rec.Raw
-	line, ok := transcript.Parse(raw) // skips blanks and sidechains
-	if !ok {
+	raw := json.RawMessage(rec.Raw)
+	var line claudeLine
+	if json.Unmarshal(raw, &line) != nil || line.Sidechain || line.Meta {
 		return
 	}
-	if line.IsMeta {
-		return // SDK-injected internal row (e.g. image-view annotation), never a real message
-	}
-	ts := timeOrEmpty(line.Time)
-	if line.Compact != nil {
+	ts := claudeTime(line.Time)
+	if line.Subtype == "compact_boundary" && line.Compact != nil {
 		p.append(Item{Role: "tool", Text: compactToolText(line.Compact.Trigger, line.Compact.PreTokens, line.Compact.PostTokens), Time: ts})
 		return
 	}
-	if line.IsAPIError {
+	if line.APIError {
 		// The `error` field carries a machine code; a refusal puts the
 		// sentence that names the cause, and the request id support asks
 		// for, in the message text beside it. Show that when it exists.
@@ -290,11 +306,11 @@ func (p *claudeParser) add(rec rawRecord) {
 	}
 	switch line.Type {
 	case "user":
-		if text, ok := claudeTaskNotificationText(line); ok {
+		if text, ok := claudeTaskNotificationText(raw, line.Origin.Kind); ok {
 			p.append(Item{Role: "tool", Text: text, Time: ts})
 			return
 		}
-		if text, marker := claudeUserText(line.Raw); text != "" {
+		if text, marker := claudeUserText(raw); text != "" {
 			if marker == "" {
 				if compactText, ok := claudeCompactContinuationToolText(text); ok {
 					p.append(Item{Role: "tool", Text: compactText, Time: ts})
@@ -304,10 +320,10 @@ func (p *claudeParser) add(rec rawRecord) {
 					return
 				}
 			}
-			p.append(Item{Role: "user", Text: text, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: claudeUserDigest(line.Raw)})
+			p.append(Item{Role: "user", Text: text, Marker: marker, Time: ts, Event: rec.Event, RecordDigest: rec.digest(), PromptDigest: claudeUserDigest(raw)})
 		}
 	case "assistant":
-		it := claudeAssistant(line.Raw)
+		it := claudeAssistant(raw)
 		if it.Text != "" || len(it.Tools) > 0 {
 			it.Time = ts
 			p.append(it)
@@ -369,10 +385,10 @@ func claudeUserText(raw json.RawMessage) (clean, marker string) {
 
 // Claude reports background task and Monitor events as role=user rows. They belong to the
 // running turn, so they render as a tool-style line instead of a user message.
-func claudeTaskNotificationText(line transcript.Line) (string, bool) {
-	s, ok := claudeUserPayload(line.Raw)
+func claudeTaskNotificationText(raw json.RawMessage, origin string) (string, bool) {
+	s, ok := claudeUserPayload(raw)
 	s = strings.TrimSpace(s)
-	if !ok || line.OriginKind != "task-notification" && !strings.HasPrefix(s, "<task-notification>") {
+	if !ok || origin != "task-notification" && !strings.HasPrefix(s, "<task-notification>") {
 		return "", false
 	}
 	summary, event, status := xmlTag(s, "summary"), xmlTag(s, "event"), xmlTag(s, "status")
@@ -1143,8 +1159,10 @@ func codexWebSearchTool(raw json.RawMessage) (ToolCall, bool) {
 	return ToolCall{}, false
 }
 
-func timeOrEmpty(t time.Time) string {
-	if t.IsZero() {
+// claudeTime returns a record's own time, "" when it has none.
+func claudeTime(s string) string {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
 		return ""
 	}
 	return t.Format(time.RFC3339Nano)

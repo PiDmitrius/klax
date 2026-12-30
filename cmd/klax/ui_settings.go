@@ -32,12 +32,10 @@ type uiSettings struct {
 	// from the requested default) and the backend session id. Both empty until the first response.
 	ModelUsed     string               `json:"model_used,omitempty"`
 	BackendID     string               `json:"backend_id,omitempty"`
-	TTY           bool                 `json:"tty"`
 	CWD           string               `json:"cwd"` // absolute; the UI abbreviates it with home
 	Busy          bool                 `json:"busy"`
 	BackendLocked bool                 `json:"backend_locked"` // first message already sent
 	CWDLocked     bool                 `json:"cwd_locked"`     // first message already sent
-	TTYAvailable  bool                 `json:"tty_available"`  // backend == claude
 	Backends      []uiSettingsOption   `json:"backends"`
 	Models        []modelcatalog.Model `json:"models"`
 	// Groups this session belongs to. The set of EXISTING names is deliberately not sent: the client
@@ -55,7 +53,6 @@ type uiSettingsPatch struct {
 	Backend        *string `json:"backend"`
 	ModelRequested *string `json:"model_requested"`
 	Think          *string `json:"think"`
-	TTY            *bool   `json:"tty"`
 	CWD            *string `json:"cwd"`
 	// Groups is a whole-set replacement (the settings field edits the list as one value), so an
 	// empty non-nil slice clears every group.
@@ -96,7 +93,7 @@ func settingsFail(w http.ResponseWriter, err error) {
 // apply after creation (an all-nil patch means "just create with defaults").
 func draftHasFields(p uiSettingsPatch) bool {
 	return p.Name != nil || p.Backend != nil || p.ModelRequested != nil || p.Think != nil ||
-		p.TTY != nil || p.CWD != nil || p.Groups != nil
+		p.CWD != nil || p.Groups != nil
 }
 
 func validOption(entries []modelEntry, value string) bool {
@@ -124,12 +121,10 @@ func (d *daemon) uiSessionSettings(sk string, klaxID string) (*uiSettings, bool)
 		Think:          sess.Think,
 		ModelUsed:      sess.ModelUsed,
 		BackendID:      sess.BackendID,
-		TTY:            sess.TTY,
 		CWD:            sess.CWD,
 		Busy:           d.isSessionBusy(sk, klaxID),
 		BackendLocked:  sess.Messages > 0,
 		CWDLocked:      sess.Messages > 0,
-		TTYAvailable:   backend == "claude",
 		Backends:       []uiSettingsOption{{Value: "claude", Label: "Claude"}, {Value: "codex", Label: "Codex"}},
 		Models:         d.models.Models(backend),
 		Groups:         append([]string{}, sess.Groups...),
@@ -138,7 +133,7 @@ func (d *daemon) uiSessionSettings(sk string, klaxID string) (*uiSettings, bool)
 
 // uiDraftSettings builds the settings view for the "new session" draft dialog — a
 // session that does not exist yet (no klax_id). It mirrors exactly what createSession
-// would seed (scope-default backend/model/think/tty + the default cwd), so
+// would seed (scope-default backend/model/think + the default cwd), so
 // "confirm with no changes" produces the same session the old immediate-create did.
 // backendOverride previews a different backend's option lists while the draft is open;
 // switching backends resets the model/think choices (they are backend-specific).
@@ -149,26 +144,21 @@ func (d *daemon) uiDraftSettings(sk, chatID, backendOverride string) *uiSettings
 	// deleting that session, so a new draft never falls back to some other surviving tab's settings.
 	def := d.scopeDefaults(sk)
 	backend := resolveSessionBackend(nil, def, d.cfg.GetDefaultBackend())
-	model, think, tty := def.ModelRequested, def.Think, def.TTY
+	model, think := def.ModelRequested, def.Think
 	if backendOverride == "claude" || backendOverride == "codex" {
 		if backendOverride != backend {
 			// A previewed backend that differs: its model/think lists don't apply, so reset
 			// those (mirrors the server's backend-switch reset for a real session).
-			model, think, tty = "", "", false
+			model, think = "", ""
 		}
 		backend = backendOverride
-	}
-	if backend != "claude" {
-		tty = false
 	}
 	return &uiSettings{
 		Name:           "",
 		Backend:        backend,
 		ModelRequested: model,
 		Think:          think,
-		TTY:            tty,
 		CWD:            d.defaultSessionCWD(chatID, sk),
-		TTYAvailable:   backend == "claude",
 		Backends:       []uiSettingsOption{{Value: "claude", Label: "Claude"}, {Value: "codex", Label: "Codex"}},
 		Models:         d.models.Models(backend),
 		Groups:         []string{},
@@ -253,7 +243,7 @@ func (d *daemon) validateSettingsPatch(cur *session.Session, backend string, bus
 			return r, &uiErr{status: http.StatusBadRequest, msg: "Имя не может быть пустым"}
 		}
 	}
-	touchesRun := p.Backend != nil || p.ModelRequested != nil || p.Think != nil || p.TTY != nil || p.CWD != nil
+	touchesRun := p.Backend != nil || p.ModelRequested != nil || p.Think != nil || p.CWD != nil
 	if touchesRun && busy {
 		return r, &uiErr{status: http.StatusConflict, code: "session-busy", msg: "Сессия занята — параметры запуска нельзя менять до завершения."}
 	}
@@ -286,9 +276,6 @@ func (d *daemon) validateSettingsPatch(cur *session.Session, backend string, bus
 		empty := ""
 		r.p.Think = &empty
 	}
-	if p.TTY != nil && *p.TTY && r.backend != "claude" {
-		return r, &uiErr{status: http.StatusBadRequest, msg: "TTY доступен только для claude"}
-	}
 	if p.CWD != nil {
 		if cur.Messages > 0 {
 			return r, &uiErr{status: http.StatusConflict, code: "cwd-locked", msg: "Рабочую директорию нельзя изменить после первого сообщения."}
@@ -317,15 +304,12 @@ func applySettingsPatch(cur *session.Session, r resolvedPatch) {
 	cur.Name = r.name
 	if r.backendChanged {
 		cur.Backend = r.backend
-		// model/think are backend-specific — reset unless this same patch sets them; TTY is claude-only.
+		// model/think are backend-specific — reset unless this same patch sets them.
 		if p.ModelRequested == nil {
 			cur.ModelRequested = ""
 		}
 		if p.Think == nil {
 			cur.Think = ""
-		}
-		if r.backend != "claude" {
-			cur.TTY = false
 		}
 	}
 	if p.ModelRequested != nil {
@@ -333,9 +317,6 @@ func applySettingsPatch(cur *session.Session, r resolvedPatch) {
 	}
 	if p.Think != nil {
 		cur.Think = *p.Think
-	}
-	if p.TTY != nil {
-		cur.TTY = *p.TTY
 	}
 	if p.CWD != nil {
 		cur.CWD = r.cwd

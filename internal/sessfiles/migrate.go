@@ -37,7 +37,6 @@ type legacySession struct {
 	ModelOverride          string   `json:"model_override"`
 	ThinkOverride          string   `json:"think_override"`
 	EffortOverride         string   `json:"effort_override"`
-	ClaudeTTY              bool     `json:"claude_tty"`
 	ContextWindow          int      `json:"ctx_window"`
 	ContextUsed            int      `json:"ctx_used"`
 	Messages               int      `json:"messages"`
@@ -52,7 +51,6 @@ type legacyDefaults struct {
 	Backend             string `json:"backend"`
 	Model               string `json:"model"`
 	Think               string `json:"think"`
-	ClaudeTTY           bool   `json:"claude_tty"`
 	CWD                 string `json:"cwd"`
 	GroupMode           *bool  `json:"group_mode"`
 	GroupVerbose        *bool  `json:"group_verbose"`
@@ -262,7 +260,7 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 				KlaxID: mapping[key][i].KlaxID, BackendID: o.ID, Name: o.Name, CWD: o.CWD,
 				LastUsed: o.LastUsed, Active: o.Active, Backend: o.Backend,
 				ModelUsed: o.Model, ModelRequested: o.ModelOverride, Think: think,
-				TTY: o.ClaudeTTY, ContextWindow: o.ContextWindow, ContextUsed: o.ContextUsed,
+				ContextWindow: o.ContextWindow, ContextUsed: o.ContextUsed,
 				Messages: o.Messages, Groups: o.Groups,
 				ReadPos:   session.FormatReadPos(o.ReadThroughTurn, o.ReadThroughBlock),
 				ReadPosRO: session.FormatReadPos(o.ReaderReadThroughTurn, o.ReaderReadThroughBlock),
@@ -278,7 +276,7 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 		}
 		scope[key] = &session.ScopeDefaults{
 			Backend: o.Backend, ModelRequested: o.Model, Think: o.Think,
-			TTY: o.ClaudeTTY, CWD: o.CWD, GroupMode: o.GroupMode, GroupVerbose: o.GroupVerbose,
+			CWD: o.CWD, GroupMode: o.GroupMode, GroupVerbose: o.GroupVerbose,
 			GroupAttachmentMode: mode,
 		}
 	}

@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/PiDmitrius/klax/internal/claudetty/hook"
 	"github.com/PiDmitrius/klax/internal/config"
 	"github.com/PiDmitrius/klax/internal/inbound"
 	"github.com/PiDmitrius/klax/internal/max"
@@ -333,9 +332,9 @@ func (d *daemon) removeSessionStore(sk string, klaxID string) {
 }
 
 // isSessionBusy reports whether the session has work in flight or queued.
-// Settings that feed into RunOptions (backend, model, think, cwd,
-// tty) are frozen while this returns true so messages already committed to
-// the session run with the configuration the user expected.
+// Settings that feed into RunOptions (backend, model, think, cwd) are frozen
+// while this returns true so messages already committed to the session run
+// with the configuration the user expected.
 func (d *daemon) isSessionBusy(sk string, klaxID string) bool {
 	sr := d.lookupRunner(sk, klaxID)
 	if sr == nil {
@@ -484,11 +483,6 @@ func ensurePath() {
 
 func runDaemon() {
 	ensurePath()
-	// Reclaim claudetty temp dirs orphaned by a hard kill of a tty wrapper;
-	// every graceful path cleans up after itself (see hook.SweepStaleTmpDirs).
-	if n := hook.SweepStaleTmpDirs(); n > 0 {
-		log.Printf("swept %d stale claudetty temp dir(s)", n)
-	}
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("cannot load config: %v\nRun 'klax setup' first.", err)
@@ -1354,7 +1348,7 @@ func (d *daemon) isMAXAllowed(id int64) bool {
 // space — its own session list and own /groups on|off from the moment it's
 // first seen, but seeded from the parent: the SAME working directory (not a
 // new groups/<...> sibling) and the parent's current scope defaults (backend,
-// model, thinking, tty — the exact set Store.New/Ensure already uses
+// model, thinking — the exact set Store.New/Ensure already uses
 // to seed any brand-new session, just sourced from the parent chat here
 // instead of the built-in fallback). This happens once, right here, the
 // first time this thread's chatID is encountered; after that the two evolve
@@ -1849,7 +1843,7 @@ func isGroupCommand(text string) bool {
 	switch cmd {
 	case "/status", "/?", "/sessions", "/session", "/s", "/new", "/name",
 		"/settings", "/setting", "/backend", "/model", "/models", "/m",
-		"/think", "/thinking", "/t", "/tty", "/abort", "/help", "/h", "/start":
+		"/think", "/thinking", "/t", "/abort", "/help", "/h", "/start":
 		return true
 	}
 	// Clickable shortcuts from menus (/s5, /backend_codex).
@@ -1857,9 +1851,6 @@ func isGroupCommand(text string) bool {
 		return true
 	}
 	if strings.HasPrefix(cmd, "/backend_") && len(cmd) > len("/backend_") {
-		return true
-	}
-	if strings.HasPrefix(cmd, "/tty_") && len(cmd) > len("/tty_") {
 		return true
 	}
 	return false

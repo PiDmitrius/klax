@@ -165,12 +165,10 @@ func TestValidateSettingsPatchTreatsGroupsAsFreeWhileBusy(t *testing.T) {
 	}
 
 	str := func(s string) *string { return &s }
-	on := true
 	runAffecting := map[string]uiSettingsPatch{
 		"backend": {Backend: str("codex")},
 		"model":   {ModelRequested: str("")},
 		"think":   {Think: str("")},
-		"tty":     {TTY: &on},
 		"cwd":     {CWD: str(t.TempDir())},
 	}
 	for name, patch := range runAffecting {

@@ -46,7 +46,6 @@ type Execution struct {
 	CWD            string `json:"cwd"`
 	ModelRequested string `json:"model_requested,omitempty"`
 	Think          string `json:"think,omitempty"`
-	TTY            bool   `json:"tty"`
 }
 
 type Tokens struct {

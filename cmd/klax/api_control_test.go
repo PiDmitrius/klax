@@ -371,7 +371,7 @@ func TestAPIRejectsMalformedRequestsWithoutMutations(t *testing.T) {
 	for _, c := range []struct{ path, fields string }{
 		{"/api/new", `"model":"wrong"`},
 		{"/api/settings", `"model":"wrong"`},
-		{"/api/settings", `"tty":null`},
+		{"/api/settings", `"think":1`},
 		{"/api/settings", `"groups":null`},
 		{"/api/settings", `"groups":[null]`},
 		{"/api/send", `"text":"hello","session":"wrong"`},

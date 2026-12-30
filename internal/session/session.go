@@ -21,7 +21,6 @@ type ScopeDefaults struct {
 	Backend        string `json:"backend,omitempty"`
 	ModelRequested string `json:"model_requested,omitempty"`
 	Think          string `json:"think,omitempty"`
-	TTY            bool   `json:"tty,omitempty"` // drive Claude through klax tty
 	CWD            string `json:"cwd,omitempty"` // working directory for the next new session
 	// YM threads inherit group mode once, then evolve independently. Keep that
 	// per-thread state with the thread's sessions instead of materializing every
@@ -42,7 +41,6 @@ type Session struct {
 	ModelUsed      string `json:"model_used,omitempty"`      // model the backend last reported
 	ModelRequested string `json:"model_requested,omitempty"` // model the user selected
 	Think          string `json:"think,omitempty"`
-	TTY            bool   `json:"tty,omitempty"` // drive Claude through klax tty
 	ContextWindow  int    `json:"ctx_window,omitempty"`
 	ContextUsed    int    `json:"ctx_used,omitempty"`
 	Messages       int    `json:"messages"` // user message count
@@ -237,7 +235,7 @@ func IsLegacy(data []byte) bool {
 	var scope map[string]map[string]json.RawMessage
 	json.Unmarshal(top["scope_defaults"], &scope)
 	for _, def := range scope {
-		for _, k := range []string{"model", "claude_tty", "group_attachments"} {
+		for _, k := range []string{"model", "group_attachments"} {
 			if _, ok := def[k]; ok {
 				return true
 			}
@@ -580,7 +578,6 @@ func (s *Store) Ensure(chatID, name, cwd string, defaults ScopeDefaults) *Sessio
 		Backend:        def.Backend,
 		ModelRequested: def.ModelRequested,
 		Think:          def.Think,
-		TTY:            def.TTY,
 	}
 	cs.Sessions = append(cs.Sessions, sess)
 	return cloneSession(sess)
@@ -605,7 +602,6 @@ func (s *Store) New(chatID, name, cwd string, defaults ScopeDefaults) *Session {
 		Backend:        def.Backend,
 		ModelRequested: def.ModelRequested,
 		Think:          def.Think,
-		TTY:            def.TTY,
 	}
 	cs.Sessions = append(cs.Sessions, sess)
 	return cloneSession(sess)

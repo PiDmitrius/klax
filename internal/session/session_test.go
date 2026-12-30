@@ -98,7 +98,6 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 		def.Backend = "codex"
 		def.ModelRequested = "gpt-5.6-sol"
 		def.Think = "high"
-		def.TTY = true
 	})
 
 	sess := store.New("user:alice", "main", "/tmp/project", *store.ScopeDefaults("user:alice"))
@@ -111,15 +110,11 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 	if sess.Think != "high" {
 		t.Fatalf("think = %q, want high", sess.Think)
 	}
-	if !sess.TTY {
-		t.Fatal("claude tty default was not copied to new session")
-	}
 
 	store.UpdateScopeDefaults("user:alice", func(def *ScopeDefaults) {
 		def.Backend = "claude"
 		def.ModelRequested = "sonnet"
 		def.Think = "medium"
-		def.TTY = false
 	})
 
 	sess = store.Active("user:alice")
@@ -134,9 +129,6 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 	}
 	if sess.Think != "high" {
 		t.Fatalf("snapshot think changed to %q", sess.Think)
-	}
-	if !sess.TTY {
-		t.Fatal("snapshot claude tty changed")
 	}
 }
 

@@ -119,7 +119,6 @@ func newAuditTurn(msg queuedMsg, store *sessfiles.Store, sess *session.Session, 
 		Execution: turnaudit.Execution{
 			Backend: backend, BackendID: sess.BackendID, CWD: sess.CWD,
 			ModelRequested: sess.ModelRequested, Think: sess.Think,
-			TTY: sess.TTY,
 		},
 	}, nil
 }

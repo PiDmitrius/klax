@@ -239,7 +239,6 @@ func (d *daemon) createUISessionAtomic(sk, chatID string, patch uiSettingsPatch)
 		Backend:        backend,
 		ModelRequested: def.ModelRequested,
 		Think:          def.Think,
-		TTY:            def.TTY && backend == "claude",
 		CWD:            d.defaultSessionCWD(chatID, sk),
 	}
 	if draftHasFields(patch) {
@@ -253,7 +252,6 @@ func (d *daemon) createUISessionAtomic(sk, chatID string, patch uiSettingsPatch)
 		Backend:             resolveSessionBackend(sess, def, d.cfg.GetDefaultBackend()),
 		ModelRequested:      sess.ModelRequested,
 		Think:               sess.Think,
-		TTY:                 sess.TTY,
 		CWD:                 def.CWD,
 		GroupMode:           def.GroupMode,
 		GroupVerbose:        def.GroupVerbose,

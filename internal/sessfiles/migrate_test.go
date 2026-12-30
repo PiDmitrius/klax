@@ -18,7 +18,7 @@ const legacyStoreJSON = `{
   "chats": {
     "user:alice": {"sessions": [
       {"id": "89c19fb7", "name": "work", "cwd": "/w", "created": 1775462460, "active": true, "backend": "claude",
-       "model": "claude-sonnet-x", "model_override": "sonnet", "think_override": "high", "claude_tty": true,
+       "model": "claude-sonnet-x", "model_override": "sonnet", "think_override": "high",
        "ctx_window": 200000, "ctx_used": 1000, "messages": 3, "groups": ["dev"],
        "read_through_turn": 42, "read_through_block": 3, "reader_read_through_turn": 40, "reader_read_through_block": 1,
        "rl_status": "allowed"},
@@ -28,7 +28,7 @@ const legacyStoreJSON = `{
     "mx:1": {"sessions": [{"id": "t1", "name": "mx", "cwd": "/m", "created": 5}]}
   },
   "scope_defaults": {
-    "user:alice": {"backend": "claude", "model": "opus", "think": "high", "claude_tty": true, "cwd": "/w"},
+    "user:alice": {"backend": "claude", "model": "opus", "think": "high", "cwd": "/w"},
     "ym:g#t": {"group_attachments": true}
   }
 }`
@@ -99,7 +99,7 @@ func checkMigrated(t *testing.T, dir string) {
 	}
 	w := alice[0]
 	if w.BackendID != "89c19fb7" || w.ModelUsed != "claude-sonnet-x" || w.ModelRequested != "sonnet" || w.Think != "high" ||
-		!w.TTY || w.ContextWindow != 200000 || w.ReadPos != "42.3" || w.ReadPosRO != "40.1" ||
+		w.ContextWindow != 200000 || w.ReadPos != "42.3" || w.ReadPosRO != "40.1" ||
 		w.Messages != 3 || len(w.Groups) != 1 || !w.Active {
 		t.Fatalf("converted session = %+v", w)
 	}
@@ -107,7 +107,7 @@ func checkMigrated(t *testing.T, dir string) {
 		t.Fatalf("effort_override not folded: %+v", alice[1])
 	}
 	def := store.ScopeDefaults("user:alice")
-	if def.ModelRequested != "opus" || !def.TTY || def.Think != "high" {
+	if def.ModelRequested != "opus" || def.Think != "high" {
 		t.Fatalf("scope defaults = %+v", def)
 	}
 	if mode := store.ScopeDefaults("ym:g#t").GroupAttachmentMode; mode != "any" {
@@ -216,7 +216,7 @@ func TestMigrateStoreRefusesToOverwrite(t *testing.T) {
 func TestMigrateStoreScopeOnly(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("KLAX_DATA_DIR", dir)
-	os.WriteFile(filepath.Join(dir, "sessions.json"), []byte(`{"chats":{},"scope_defaults":{"user:a":{"model":"opus","claude_tty":true}}}`), 0600)
+	os.WriteFile(filepath.Join(dir, "sessions.json"), []byte(`{"chats":{},"scope_defaults":{"user:a":{"model":"opus"}}}`), 0600)
 	if err := MigrateStore(); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestMigrateStoreScopeOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if def := store.ScopeDefaults("user:a"); def.ModelRequested != "opus" || !def.TTY {
+	if def := store.ScopeDefaults("user:a"); def.ModelRequested != "opus" {
 		t.Fatalf("scope defaults = %+v", def)
 	}
 }
