@@ -75,10 +75,10 @@ expresses it, so an entry can be checked and can be proven stale.
    use the actual unread positions throughout.
 
 7. **Each chat serializes live animation.** Every live trigger goes through `Chat.commitLive`
-   guarded by that chat's `liveBusy` (`cmd/klax/ui_static/app.js`), which accumulates instead of stacking.
+   guarded by that chat's `liveBusy` (`cmd/klax/ui_static/chat.js`), which accumulates instead of stacking.
    Forbidden: rendering live outside it.
 
-8. **Dropdowns belong to their dialog or panel** (`cmd/klax/ui_static/modal.js`, `settings.js`, `system.js`, `app.js`).
+8. **Dropdowns belong to their dialog or panel** (`cmd/klax/ui_static/modal.js`, `settings.js`, `system.js`, `scope.js`).
    Background refreshes must preserve an open menu. Escape dismisses the menu first.
 
 9. **A row's visual class is computed once.** `blockCls` (`cmd/klax/ui_static/render.js`) maps a
@@ -157,14 +157,14 @@ expresses it, so an entry can be checked and can be proven stale.
 ## Web UI layout
 
 20. **A preset arranges modules.** `mountLayout` (`cmd/klax/ui_static/layout.js`) mounts the roots
-    supplied by `index.html`. Each chat owns its selection, scroll position and animations. The
-    page owns the live stream and the session model. Drafts and pending sends belong to the
-    session (`compose.js`). An attachment is read once, when it is added: a send carries what its
+    supplied by `index.html`. Each chat owns its selection, scroll position and animations
+    (`chat.js`). The page owns the live stream and what it holds of the sessions (`sessions.js`).
+    Drafts and pending sends belong to the session (`compose.js`). An attachment is read once, when it is added: a send carries what its
     chip shows. A change of focus must never redirect a send, cancellation or abort.
     Switching layouts keeps the chat and composer mounted on the same DOM nodes. A chat at its
     end stays there. Above it, the first visible line keeps its place, as far as the chat can
     scroll. So it is while a docked panel slides or its border is dragged, in a window of
-    another size, and when a session is opened again in another width (`follow` in `app.js`).
+    another size, and when a session is opened again in another width (`follow` in `chat.js`).
     Grouping, filtering and sorting sessions do not change the open session or publish a tab
     order.
     The sidebar presets use activity order at every level. Activity is the latest time the
@@ -201,7 +201,7 @@ expresses it, so an entry can be checked and can be proven stale.
     it accessible. Hiding the panel and opening the drawer are separate states, so a change
     of width does not turn one into the other. A newly selected session appears as soon as its
     history is available, even while the drawer closes. A covered chat goes on with its live
-    updates, and only its read progress waits (`Chat.setCovered` in `app.js`).
+    updates, and only its read progress waits (`Chat.setCovered` in `chat.js`).
 
 22. **The innermost scrolling pane owns the gesture.** The browser scrolls overflowing content
     vertically in the folder panel (`#tabswrap`) and horizontally in the tab strip (`#tabs`).
@@ -227,9 +227,9 @@ expresses it, so an entry can be checked and can be proven stale.
     close in, in one movement. Messages at rest are drawn the same throughout. Forbidden:
     animating the `transform` or `opacity` of a message in a live update. That puts it, and what
     lies over it, on layers where text looks different (`--fade` in `app.css`). Trimming the
-    history of a chat on the screen moves nothing (`Chat.room` in `app.js`).
+    history of a chat on the screen moves nothing (`Chat.room` in `chat.js`).
     Another session waits for its history for up to 250 ms before the previous one goes
-    (`selectSession` in `app.js`). What is out of sight changes at once (`sight` in `motion.js`),
+    (`selectSession` in `chat.js`). What is out of sight changes at once (`sight` in `motion.js`),
     except rows that enter or leave a list: their places open and close together.
 
 25. **The app leaves the on-screen keyboard its part of the page.** While the composer has the

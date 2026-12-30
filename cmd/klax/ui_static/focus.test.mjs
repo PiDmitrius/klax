@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { TurnModel } from "./model.js";
 
 function harness(coarse){
   const calls = [];
@@ -11,9 +10,8 @@ function harness(coarse){
     blur(){ calls.push(["blur"]); document.activeElement = null; },
   };
   const document = { visibilityState: "visible", activeElement: null, getElementById: () => input };
-  const source = readFileSync(new URL("./app.js", import.meta.url), "utf8")
-    .replace(/^import .*;\n/gm, "").split('\nconst modules = mountLayout(')[0];
-  const context = vm.createContext({ TurnModel, document, hasCoarsePointer: () => coarse });
+  const source = readFileSync(new URL("./chat.js", import.meta.url), "utf8").replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+  const context = vm.createContext({ document, hasCoarsePointer: () => coarse });
   const chat = vm.runInContext(source + "\nnew Chat({querySelector: () => null})", context);
   chat.editor = {input};
   return { calls, input, document, select: () => chat.focusComposer(), show: () => chat.resetMobileComposerFocus() };

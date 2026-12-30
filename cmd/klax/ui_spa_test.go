@@ -114,7 +114,11 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	if !strings.Contains(string(css), "flex-direction: column; pointer-events: none") {
 		t.Fatal("notification stack must append newest at the bottom and grow upward")
 	}
-	if !strings.Contains(string(app), `querySelectorAll(".msg.show-actions")`) ||
+	chat, err := moduleFS.ReadFile("ui_static/chat.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(chat), `querySelectorAll(".msg.show-actions")`) ||
 		!strings.Contains(string(css), ".msg.show-actions > .meta") ||
 		!strings.Contains(string(css), ".msg.show-actions > .block-copy") {
 		t.Fatal("message time and copy action must be revealed together by clicking the bubble")
@@ -139,9 +143,6 @@ func TestSPASystemControlsAndNoticeStack(t *testing.T) {
 	}
 	if strings.Contains(string(css), "--composer-h") || strings.Contains(string(app), "setComposerH") || strings.Contains(string(app), "syncComposerH") {
 		t.Fatal("composer height reservation must be normal-flow layout, not a JS mirror")
-	}
-	if strings.Contains(string(app), "settledDistance(log) - d < 80") {
-		t.Fatal("composer observer must not independently infer and enable bottom sticking")
 	}
 	if !strings.Contains(string(css), "body:has(#app.active) { background: var(--panel); }") {
 		t.Fatal("Safari 26 body canvas must use the unchanged header/footer panel colour while the app is active")

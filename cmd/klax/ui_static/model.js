@@ -1,7 +1,7 @@
-// model.js — the per-session read model, the single client-side source of truth. A session holds
-// the server's turn groups (a user row with its blocks, plus the standalone rows that follow it)
-// ordered by `ord`, and the start of the range it holds. Windows and pages replace a range; group
-// events patch one group. turns() is the flat row list render works on. Pure data; no DOM, no fetch.
+// model.js — the read model of a session, the single client-side source of truth. It holds the
+// server's turn groups (a user row with its blocks, plus the standalone rows that follow it)
+// ordered by `ord`, and the start of the range they cover. A page replaces a range, a group event
+// patches one group. rows() is the flat list render works on. Pure data; no DOM, no fetch.
 
 // ord is a group's place in the feed: "<turn_seq>.<event>" (the transcript record of the turn, or of
 // the transcript turn a queued one stands before), or "<turn_seq>" for a turn with no record after it,
@@ -10,7 +10,7 @@ function ordParts(o){
   const i = o.indexOf(".");
   return i < 0 ? { last: true, event: 0, seq: +o } : { last: false, event: +o.slice(i + 1), seq: +o.slice(0, i) };
 }
-export function ordEvent(o){ const p = ordParts(o); return p.last ? null : p.event; }
+function ordEvent(o){ const p = ordParts(o); return p.last ? null : p.event; }
 export function ordLess(a, b){
   if(b === null) return false;
   if(a === null) return true;
@@ -40,60 +40,52 @@ function applyArray(arr, d){
   return out;
 }
 
+const byOrd = (a, b) => ordLess(a.ord, b.ord) ? -1 : 1;
+
 export class TurnModel {
-  constructor(){ this.bySession = {}; }
-
-  has(klaxId){ return this.bySession[klaxId] !== undefined; }
-  drop(klaxId){ delete this.bySession[klaxId]; }
-  rangeStart(klaxId){ const s = this.bySession[klaxId]; return s ? s.from : null; }
-
-  turns(klaxId){
-    const s = this.bySession[klaxId];
-    if(!s) return [];
-    if(!s.rows){
-      s.rows = [];
-      for(const g of s.groups){
-        if(g.head) s.rows.push({ ...g.head, blocks: g.blocks });
-        g.rows.forEach((r, i) => s.rows.push({ ...r, key: g.key + ":" + i }));
-      }
-    }
-    return s.rows;
+  // A new model holds the newest window.
+  constructor(w){
+    this.groups = (w.groups || []).map(normGroup);
+    this.from = w.from ?? null;
+    this.flat = null;
   }
 
-  // loadWindow replaces a session with the newest window.
-  loadWindow(klaxId, w){
-    this.bySession[klaxId] = { groups: (w.groups || []).map(normGroup), from: w.from ?? null, rows: null };
+  rows(){
+    if(!this.flat){
+      this.flat = [];
+      for(const g of this.groups){
+        if(g.head) this.flat.push({ ...g.head, blocks: g.blocks });
+        g.rows.forEach((r, i) => this.flat.push({ ...r, key: g.key + ":" + i }));
+      }
+    }
+    return this.flat;
   }
 
   // loadPage merges an older page: it replaces every held group inside [from, to) and every held
   // copy of a key the page carries (a group that moved into the page's range).
-  loadPage(klaxId, w){
-    const s = this.bySession[klaxId];
-    if(!s) return;
+  loadPage(w){
     const from = w.from ?? null;
     const inside = o => !ordLess(o, from) && (!w.to || ordLess(o, w.to));
     const keys = new Set((w.groups || []).map(g => g.key));
-    s.groups = s.groups.filter(g => !inside(g.ord) && !keys.has(g.key)).concat((w.groups || []).map(normGroup));
-    s.groups.sort((a, b) => ordLess(a.ord, b.ord) ? -1 : 1);
-    if(ordLess(from, s.from)) s.from = from;
-    s.rows = null;
+    this.groups = this.groups.filter(g => !inside(g.ord) && !keys.has(g.key)).concat((w.groups || []).map(normGroup));
+    if(ordLess(from, this.from)) this.from = from;
+    this.groups.sort(byOrd);
+    this.flat = null;
   }
 
   // applyGroup applies one group event — a full create, or patches of the head, blocks and rows;
-  // returns false when the session lost track of that group (a patch for a group it should hold but
-  // does not) and needs a fresh window.
-  applyGroup(klaxId, d){
-    const s = this.bySession[klaxId];
-    if(!s) return true;
-    const i = s.groups.findIndex(g => g.key === d.key);
+  // returns false when the model lost track of that group (a patch for a group it should hold but
+  // does not) and the session needs a fresh window.
+  applyGroup(d){
+    const i = this.groups.findIndex(g => g.key === d.key);
     if(i < 0){
-      if(ordLess(d.ord, s.from)) return true;
+      if(ordLess(d.ord, this.from)) return true;
       if(!d.create) return false;
-      s.groups.push(normGroup({ key: d.key, ord: d.ord, ...d.create }));
+      this.groups.push(normGroup({ key: d.key, ord: d.ord, ...d.create }));
     } else {
-      const g = s.groups[i];
-      if(ordLess(d.ord, s.from)) return false; // a held group moved below the range: the history was renumbered
-      if(d.create) s.groups[i] = normGroup({ key: d.key, ord: d.ord, ...d.create });
+      const g = this.groups[i];
+      if(ordLess(d.ord, this.from)) return false; // a held group moved below the range: the history was renumbered
+      if(d.create) this.groups[i] = normGroup({ key: d.key, ord: d.ord, ...d.create });
       else {
         const blocks = applyArray(g.blocks, d.blocks), rows = applyArray(g.rows, d.rows);
         if(!blocks || !rows) return false;
@@ -103,37 +95,34 @@ export class TurnModel {
         g.rows = rows;
       }
     }
-    s.groups.sort((a, b) => ordLess(a.ord, b.ord) ? -1 : 1);
-    s.rows = null;
+    this.groups.sort(byOrd);
+    this.flat = null;
     return true;
   }
 
-  applyRemoved(klaxId, key){
-    const s = this.bySession[klaxId];
-    if(!s) return;
-    const i = s.groups.findIndex(g => g.key === key);
-    if(i >= 0){ s.groups.splice(i, 1); s.rows = null; }
+  applyRemoved(key){
+    this.groups = this.groups.filter(g => g.key !== key);
+    this.flat = null;
   }
 
   // evictTop drops whole groups covered by the oldest n rows (windowing — early history unloaded to
   // keep a long session responsive) and raises the range start. Returns the rows actually removed.
-  evictTop(klaxId, n){
-    const s = this.bySession[klaxId];
-    if(!s || n <= 0) return 0;
+  evictTop(n){
     let groups = 0, rows = 0;
-    while(groups < s.groups.length - 1){
-      const g = s.groups[groups], size = (g.head ? 1 : 0) + g.rows.length;
+    while(groups < this.groups.length - 1){
+      const g = this.groups[groups], size = (g.head ? 1 : 0) + g.rows.length;
       if(rows + size > n) break;
       rows += size; groups++;
     }
     // The range starts at a transcript position: not at a queued turn, which sorts last or shares
     // the event of the transcript turn after it.
-    const queued = i => ordEvent(s.groups[i].ord) === null || (i + 1 < s.groups.length && ordEvent(s.groups[i].ord) === ordEvent(s.groups[i + 1].ord));
+    const event = i => ordEvent(this.groups[i].ord);
+    const queued = i => event(i) === null || (i + 1 < this.groups.length && event(i) === event(i + 1));
     while(groups > 0 && queued(groups)) groups--;
     if(!groups) return 0;
-    s.groups = s.groups.slice(groups);
-    s.from = s.groups[0].ord;
-    s.rows = null;
+    this.groups = this.groups.slice(groups);
+    this.from = this.groups[0].ord;
+    this.flat = null;
     return rows;
   }
 }

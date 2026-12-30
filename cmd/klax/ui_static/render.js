@@ -135,7 +135,7 @@ function metaHTML(time){
   return tm ? '<span class="meta">'+tm+'</span>' : "";
 }
 // bubble carries the PRIMARY text on the node (`_raw`): the whole-message copy button
-// puts the model text on the clipboard, never the rendered HTML (app.js delegate).
+// puts the model text on the clipboard, never the rendered HTML (chat.js delegate).
 function bubble(cls, html, time, dataPos, raw){
   const d = document.createElement("div");
   updateBubble(d, cls, html, time, dataPos, raw);

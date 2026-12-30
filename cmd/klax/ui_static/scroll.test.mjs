@@ -25,19 +25,20 @@ function harness(){
     cancelAnimationFrame(id){ timers.delete(id); },
     clearTimeout(id){ timers.delete(id); },
   });
-  const source = readFileSync(new URL("./app.js", import.meta.url), "utf8")
-    .replace(/^import .*;\n/gm, "").split('\nconst modules = mountLayout(')[0];
+  const source = ["sessions.js", "chat.js", "app.js"].map(name => readFileSync(new URL(name, import.meta.url), "utf8")
+    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "")).join("\n").split("\nconst modules = mountLayout(")[0];
   vm.runInContext(source + `
-    setDegraded = () => {};
+    refreshStrip = () => {};
+    const page = {onSelect: () => refreshStrip(), onCounts: () => refreshStrip(), onHealth(){}};
     const root = {
       querySelector: s => document.getElementById(s.slice(1)),
       getBoundingClientRect: () => document.getElementById("log").getBoundingClientRect()
     };
-    const chat = new Chat(root, () => refreshStrip());
+    const sessions = new Sessions(page), chat = sessions.chat = new Chat(root, sessions, page);
     let draft = 0; // the composer, which lies below the log
     chat.composer = {getBoundingClientRect: () => ({bottom: root.getBoundingClientRect().bottom + draft})};
     chat.editor = {input:null, saveDraft(){}, loadDraft(){}};
-    chat.active = 1; loaded[1] = loaded[2] = true; readThrough[1] = 0;
+    chat.active = 1; sessions.hold(1).loaded = sessions.hold(2).loaded = true; sessions.of(1).read = 0;
     chat.shownSession = 1;
     globalThis.show = (...bounds) => {
       chat.col.querySelectorAll = () => bounds.map(([top,bottom], i) => ({
@@ -52,16 +53,15 @@ function harness(){
       chat.sampleRead(manual && chat.readItems);
       chat.scheduleReadProgress();
     };
-    globalThis.reportReadActual = reportRead;
+    globalThis.reportReadActual = sessions.reportRead;
     globalThis.commitLiveActual = chat.commitLive;
     globalThis.rerenderStructuralActual = chat.rerenderStructural;
-    capWindow = () => { calls.push("cap"); return 0; };
-    refreshStrip = () => {};
-    reportRead = () => {};
+    sessions.cap = () => { calls.push("cap"); return 0; };
+    sessions.reportRead = () => {};
     chat.rerenderStructural = () => calls.push("render");
     chat.commitLive = () => calls.push("animate");
-    globalThis.startTurn = () => model.loadWindow(1, { from: "0.-1", groups: [{ key: "t:1:1", ord: "1.0", head: { turn_seq: 1, role: "user", state: "run", read:true } }] });
-    globalThis.addBlock = text => { const n = model.turns(1)[0].blocks.length; model.applyGroup(1, { key: "t:1:1", ord: "1.0", blocks: { start: n, append: [{ text }] } }); };
+    globalThis.startTurn = () => { sessions.of(1).turns = new TurnModel({ from: "0.-1", groups: [{ key: "t:1:1", ord: "1.0", head: { turn_seq: 1, role: "user", state: "run", read:true } }] }); };
+    globalThis.addBlock = text => { const n = sessions.rows(1)[0].blocks.length; sessions.of(1).turns.applyGroup({ key: "t:1:1", ord: "1.0", blocks: { start: n, append: [{ text }] } }); };
   `, context);
   vm.runInContext(source.match(/document.addEventListener\("visibilitychange", \(\) => \{[\s\S]*?\n  \}\);/)[0], context);
   function tick(ms){
@@ -145,15 +145,15 @@ test("near-bottom reading is not bottom-following; fractional bottom and short l
 test("a failed read-marker save displays the server error, while success is quiet", async () => {
   const h = harness();
   h.run(`
-    readThrough[1] = pos(2, 3);
+    sessions.hold(1).read = pos(2, 3);
     showNotice = text => calls.push(text);
     api = async () => ({ ok: false, json: async () => ({ error: { code: "read-save-failed", message: "Не удалось сохранить отметку прочитанного" } }) });
-    flushRead(1);
+    sessions.flushRead(1);
   `);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(h.calls, ["Не удалось сохранить отметку прочитанного"]);
   h.calls.length = 0;
-  h.run("api = async () => ({ ok: true }); flushRead(1)");
+  h.run("api = async () => ({ ok: true }); sessions.flushRead(1)");
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(h.calls, []);
 });
@@ -161,16 +161,16 @@ test("a failed read-marker save displays the server error, while success is quie
 test("read reports skip positions in flight and confirmed by the server", async () => {
   const h = harness();
   h.run(`
-    readThrough[1] = pos(2, 3);
+    sessions.hold(1).read = pos(2, 3);
     globalThis.readResponses = [];
     api = (url, opts) => { calls.push(opts); return new Promise(resolve => readResponses.push(resolve)); };
-    flushRead(1); flushRead(1);
+    sessions.flushRead(1); sessions.flushRead(1);
   `);
   assert.equal(h.calls.length, 1);
   assert.equal(h.calls[0].keepalive, true);
   h.run("readResponses[0]({ ok: true })");
   await new Promise(resolve => setImmediate(resolve));
-  h.run("flushRead(1); flushRead(1)");
+  h.run("sessions.flushRead(1); sessions.flushRead(1)");
   assert.equal(h.calls.length, 1);
 });
 
@@ -180,14 +180,14 @@ test("new read progress is sent while an older report is in flight", async () =>
     h.run(`
       globalThis.readResponses = [];
       api = (url, opts) => { calls.push(JSON.parse(opts.body).read_pos); return new Promise(resolve => readResponses.push(resolve)); };
-      readThrough[1] = pos(2, 3); flushRead(1);
-      readThrough[1] = pos(2, 4); flushRead(1);
+      sessions.hold(1).read = pos(2, 3); sessions.flushRead(1);
+      sessions.hold(1).read = pos(2, 4); sessions.flushRead(1);
     `);
     assert.deepEqual(h.calls, ["2.3", "2.4"]);
     for(const i of order){
       h.run(`readResponses[${i}]({ ok: true })`);
       await new Promise(resolve => setImmediate(resolve));
-      h.run("flushRead(1)");
+      h.run("sessions.flushRead(1)");
       assert.equal(h.calls.length, 2);
     }
   }
@@ -196,23 +196,23 @@ test("new read progress is sent while an older report is in flight", async () =>
 test("read reports wait for the live channel and send the latest position on its recovery", async () => {
   const h = harness();
   h.run(`
-    reportRead = reportReadActual;
-    readThrough[1] = pos(2, 3);
+    sessions.reportRead = reportReadActual;
+    sessions.hold(1).read = pos(2, 3);
     globalThis.failRead = true;
     api = (url, opts) => {
       calls.push(JSON.parse(opts.body).read_pos);
       return failRead ? Promise.reject(new Error("offline")) : Promise.resolve({ ok: true });
     };
-    flushRead(1);
+    sessions.flushRead(1);
   `);
   await new Promise(resolve => setImmediate(resolve));
-  h.run("host.onHealth(false, 1); readThrough[1] = pos(2, 4); reportRead(1)");
+  h.run("sessions.onHealth(false); sessions.hold(1).read = pos(2, 4); sessions.reportRead(1)");
   h.tick(60000);
   assert.deepEqual(h.calls, ["2.3"]);
-  h.run("failRead = false; host.onHealth(true, 0)");
+  h.run("failRead = false; sessions.onHealth(true)");
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(h.calls, ["2.3", "2.4"]);
-  h.run("host.onHealth(true, 0)");
+  h.run("sessions.onHealth(true)");
   h.tick(60000);
   assert.equal(h.calls.length, 2);
 });
@@ -220,17 +220,17 @@ test("read reports wait for the live channel and send the latest position on its
 test("a failed read holds later progress until the next live response", async () => {
   const h = harness();
   h.run(`
-    reportRead = reportReadActual;
+    sessions.reportRead = reportReadActual;
     showNotice = () => {};
-    readThrough[1] = pos(2, 3);
+    sessions.hold(1).read = pos(2, 3);
     api = async (url, opts) => { calls.push(JSON.parse(opts.body).read_pos); return { ok: false, status: 503 }; };
-    flushRead(1);
+    sessions.flushRead(1);
   `);
   await new Promise(resolve => setImmediate(resolve));
-  h.run("readThrough[1] = pos(2, 4); reportRead(1)");
+  h.run("sessions.hold(1).read = pos(2, 4); sessions.reportRead(1)");
   h.tick(60000);
   assert.deepEqual(h.calls, ["2.3"]);
-  h.run("host.onHealth(true, 0)");
+  h.run("sessions.onHealth(true)");
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(h.calls, ["2.3", "2.4"]);
 });
@@ -239,16 +239,16 @@ for(const [status, retries] of [[408, true], [429, true], [503, true], [400, fal
   test(`read reports ${retries ? "retry" : "stop after"} HTTP ${status}`, async () => {
     const h = harness();
     h.run(`
-      reportRead = reportReadActual;
+      sessions.reportRead = reportReadActual;
       showNotice = () => {};
-      readThrough[1] = pos(2, 3);
+      sessions.hold(1).read = pos(2, 3);
       api = async () => { calls.push("read"); return { ok: false, status: ${status} }; };
-      flushRead(1);
+      sessions.flushRead(1);
     `);
     await new Promise(resolve => setImmediate(resolve));
     h.tick(60000);
     assert.equal(h.calls.length, 1);
-    h.run("host.onHealth(true, 0)");
+    h.run("sessions.onHealth(true)");
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.calls.length, retries ? 2 : 1);
   });
@@ -258,21 +258,21 @@ test("forgetting a session stops pending and in-flight read retries", async () =
   for(const pending of [true, false]){
     const h = harness();
     h.run(`
-      reportRead = reportReadActual;
-      readThrough[1] = pos(2, 3);
+      sessions.reportRead = reportReadActual;
+      sessions.hold(1).read = pos(2, 3);
       api = () => { calls.push("read"); return new Promise((_, reject) => { globalThis.rejectRead = reject; }); };
-      flushRead(1);
+      sessions.flushRead(1);
     `);
     if(pending){
       h.run('rejectRead(new Error("offline"))');
       await new Promise(resolve => setImmediate(resolve));
     }
-    h.run("forgetSession(1)");
+    h.run("sessions.forget(1)");
     if(!pending){
       h.run('rejectRead(new Error("offline"))');
       await new Promise(resolve => setImmediate(resolve));
     }
-    h.run("host.onHealth(true, 0)");
+    h.run("sessions.onHealth(true)");
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(h.calls, ["read"]);
   }
@@ -281,18 +281,18 @@ test("forgetting a session stops pending and in-flight read retries", async () =
 test("hiding the browser tab flushes every session's pending read progress", async () => {
   const h = harness();
   h.run(`
-    reportRead = reportReadActual;
-    readThrough[1] = pos(2, 3); reportRead(1);
-    readThrough[2] = pos(4, 0); reportRead(2);
-    readThrough[3] = readSaved[3] = pos(1, 0);
-    readThrough[4] = readSending[4] = pos(1, 0);
+    sessions.reportRead = reportReadActual;
+    sessions.hold(1).read = pos(2, 3); sessions.reportRead(1);
+    sessions.hold(2).read = pos(4, 0); sessions.reportRead(2);
+    sessions.hold(3).read = sessions.hold(3).saved = pos(1, 0);
+    sessions.hold(4).read = sessions.hold(4).sending = pos(1, 0);
     chat.active = 2; chat.stick = false;
     api = async (url, opts) => { calls.push(opts); return { ok: true }; };
     document.visibilityState = "hidden";
   `);
   h.documentEvents.visibilitychange();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(h.calls.map(opts => JSON.parse(opts.body).klax_id), ["1", "2"]);
+  assert.deepEqual(h.calls.map(opts => JSON.parse(opts.body).klax_id), [1, 2]);
   assert.ok(h.calls.every(opts => opts.keepalive));
   h.tick(60000);
   h.documentEvents.visibilitychange();
@@ -302,24 +302,24 @@ test("hiding the browser tab flushes every session's pending read progress", asy
 test("read reports collect the latest position for 250 ms and allow an immediate flush", async () => {
   const h = harness();
   h.run(`
-    reportRead = reportReadActual;
-    readThrough[1] = pos(2, 3);
+    sessions.reportRead = reportReadActual;
+    sessions.hold(1).read = pos(2, 3);
     api = async (url, opts) => { calls.push(JSON.parse(opts.body).read_pos); return { ok: true }; };
-    reportRead(1);
+    sessions.reportRead(1);
   `);
   h.tick(200);
-  h.run("readThrough[1] = pos(2, 4); reportRead(1)");
+  h.run("sessions.hold(1).read = pos(2, 4); sessions.reportRead(1)");
   h.tick(49);
   assert.deepEqual(h.calls, []);
   h.tick(1);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(h.calls, ["2.4"]);
-  h.run("readThrough[1] = pos(3, 0); reportRead(1)");
+  h.run("sessions.hold(1).read = pos(3, 0); sessions.reportRead(1)");
   h.tick(100);
-  h.run("flushRead(1)");
+  h.run("sessions.flushRead(1)");
   await new Promise(resolve => setImmediate(resolve));
   h.tick(250);
-  h.run("flushRead(1)");
+  h.run("sessions.flushRead(1)");
   assert.deepEqual(h.calls, ["2.4", "3.0"]);
 });
 
@@ -386,10 +386,10 @@ test("content behind the floating header stays unread until its start is visible
     startTurn(); addBlock("answer"); show([1360,1460]);
   `);
   h.tick(2000);
-  assert.equal(h.run("rawUnreadCount(1)"), 1);
+  assert.equal(h.run("sessions.unread(1)"), 1);
   h.run("scroll(1300)");
   h.tick(1600);
-  assert.equal(h.run("rawUnreadCount(1)"), 0);
+  assert.equal(h.run("sessions.unread(1)"), 0);
 });
 
 test("a visible answer above the queue ages independently of later blocks", () => {
@@ -398,11 +398,11 @@ test("a visible answer above the queue ages independently of later blocks", () =
   h.tick(1000);
   h.run('addBlock("second"); show([1360,1400],[1400,1460])');
   h.tick(599);
-  assert.equal(h.run("readThrough[1]"), 0);
+  assert.equal(h.run("sessions.hold(1).read"), 0);
   h.tick(1);
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
   h.tick(1000);
-  assert.equal(h.run("readThrough[1]"), pos(1,1));
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,1));
   assert.deepEqual(h.calls, ["animate","animate"]);
 });
 
@@ -413,8 +413,8 @@ function badgeHarness(){
     globalThis.counts = [];
     refreshStrip = () => counts.push(badgeCount(1));
     globalThis.arrive = () => {
-      const start = model.turns(1)[0].blocks.length;
-      applySessionEvents(1, [{group:{key:"t:1:1",ord:"1.0",blocks:{start,append:[{text:"answer"}]}}}]);
+      const start = sessions.rows(1)[0].blocks.length;
+      sessions.applySessionEvents(1, [{group:{key:"t:1:1",ord:"1.0",blocks:{start,append:[{text:"answer"}]}}}]);
       refreshStrip();
     };
   `);
@@ -424,12 +424,12 @@ function badgeHarness(){
 test("short live replies never flash a badge, including a stream longer than the delay", () => {
   const h = badgeHarness();
   for(let i=0; i<7; i++){
-    h.run('arrive(); show(...model.turns(1)[0].blocks.map(()=>[1400,1500]))');
-    assert.ok(h.run("rawUnreadCount(1)") > 0);
+    h.run('arrive(); show(...sessions.rows(1)[0].blocks.map(()=>[1400,1500]))');
+    assert.ok(h.run("sessions.unread(1)") > 0);
     h.tick(600);
   }
   h.tick(3000);
-  assert.equal(h.run("readThrough[1]"), pos(1,6));
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,6));
   assert.ok(h.run("counts.every(n => n === 0)"));
 });
 
@@ -439,13 +439,13 @@ test("the oldest remaining unread sets the deadline even as more blocks arrive",
   h.tick(1000);
   h.run('arrive(); show([1400,1450],[2100,2300])');
   h.tick(2100);
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
   h.run('arrive(); show([1400,1450],[2100,2300],[2300,2400])');
   h.tick(299);
   assert.ok(h.run("counts.every(n => n === 0)"));
   h.tick(1);
   assert.equal(h.run("counts.at(-1)"), 2);
-  assert.equal(h.run("rawUnreadCount(1)"), 2);
+  assert.equal(h.run("sessions.unread(1)"), 2);
   h.run("arrive()");
   assert.equal(h.run("counts.at(-1)"), 3);
 });
@@ -454,7 +454,7 @@ test("existing unread, background sessions and covered chats never lose a badge"
   for(const setup of ['addBlock("existing")','chat.active = 2','chat.setCovered(true)','document.visibilityState = "hidden"']){
     const h = badgeHarness();
     h.run(setup + "; arrive()");
-    assert.equal(h.run("counts.at(-1)"), h.run("rawUnreadCount(1)"));
+    assert.equal(h.run("counts.at(-1)"), h.run("sessions.unread(1)"));
   }
 });
 
@@ -473,7 +473,7 @@ test("leaving the visible chat reveals unread immediately and cancels its timer"
     const updates = h.run("counts.length");
     h.tick(3000);
     assert.equal(h.run("counts.length"), updates);
-    assert.equal(h.run("readThrough[1]"), 0);
+    assert.equal(h.run("sessions.hold(1).read"), 0);
   }
 });
 
@@ -481,11 +481,11 @@ test("navigation targets the first unread block when the line still marks the ba
   const h = harness();
   h.run(`
     startTurn(); addBlock("first"); addBlock("next");
-    chat.dividerAfter = readThrough[1];
+    chat.dividerAfter = sessions.hold(1).read;
     show([1360,1400],[1400,1460]);
   `);
   assert.equal(h.run('chat.unreadTarget("line")'), "line");
-  h.run("readThrough[1] = pos(1,0); show([1360,1400],[1400,1460])");
+  h.run("sessions.hold(1).read = pos(1,0); show([1360,1400],[1400,1460])");
   assert.equal(h.run('chat.unreadTarget("line").getBoundingClientRect().top'), 50);
 });
 
@@ -497,7 +497,7 @@ test("inertial scroll, held touch and live motion defer the divider change", () 
     assert.deepEqual(h.calls, []);
   }
   h.tick(160);
-  assert.equal(h.run("readThrough[1]"), 0);
+  assert.equal(h.run("sessions.hold(1).read"), 0);
   h.run("chat.readTouching = false; chat.liveBusy = true; chat.scheduleReadProgress()"); h.tick(500);
   assert.deepEqual(h.calls, []);
   h.run("chat.liveBusy = false; chat.flushReadProgress()");
@@ -510,12 +510,12 @@ test("a tall answer needs both edges in either order, never the middle", () => {
     h.log.scrollTop = from;
     h.run('startTurn(); addBlock("long"); show([30,1940])');
     h.tick(5000);
-    assert.equal(h.run("readThrough[1]"), 0);
+    assert.equal(h.run("sessions.hold(1).read"), 0);
     h.run("scroll("+to+")");
     h.tick(1599);
-    assert.equal(h.run("readThrough[1]"), 0);
+    assert.equal(h.run("sessions.hold(1).read"), 0);
     h.tick(1);
-    assert.equal(h.run("readThrough[1]"), pos(1,0));
+    assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
   }
 });
 
@@ -531,10 +531,10 @@ test("a fast wheel scroll counts an event crossed before the passive listener ru
     if(delayed) h.tick(300);
     h.run("chat.sampleRead(chat.gestureItems); chat.scheduleReadProgress()");
     h.tick(200);
-    assert.equal(h.run("readThrough[1]"), 0);
+    assert.equal(h.run("sessions.hold(1).read"), 0);
     h.logEvents.scrollend();
     h.tick(200);
-    assert.equal(h.run("readThrough[1]"), pos(1,0));
+    assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
   }
 });
 
@@ -544,13 +544,13 @@ test("a fling counts only events crossed by the user after arrival", () => {
     h.log.scrollTop = 0;
     h.run('startTurn(); addBlock("skipped"); show([700,800]); scroll(1100,'+manual+')');
     h.tick(200);
-    assert.equal(h.run("readThrough[1]"), manual ? pos(1,0) : 0);
+    assert.equal(h.run("sessions.hold(1).read"), manual ? pos(1,0) : 0);
     h.run('addBlock("above"); show([700,800],[820,900]); scroll(1250)');
     h.tick(3000);
-    assert.equal(h.run("rawUnreadCount(1)"), manual ? 1 : 2);
+    assert.equal(h.run("sessions.unread(1)"), manual ? 1 : 2);
     h.run("scroll(400)");
     h.tick(1600);
-    assert.equal(h.run("rawUnreadCount(1)"), 0);
+    assert.equal(h.run("sessions.unread(1)"), 0);
   }
 });
 
@@ -563,11 +563,11 @@ test("a manual arrival at the bottom dismisses earlier events but not a late ins
   h.logEvents.wheel();
   h.run('chat.sampleRead(chat.gestureItems); chat.scheduleReadProgress()');
   h.tick(2000);
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
-  assert.equal(h.run("rawUnreadCount(1)"), 1);
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
+  assert.equal(h.run("sessions.unread(1)"), 1);
   h.run("scroll(1390); scroll(1400)");
   h.tick(200);
-  assert.equal(h.run("rawUnreadCount(1)"), 0);
+  assert.equal(h.run("sessions.unread(1)"), 0);
 });
 
 test("a single passive wheel event can observe a scroll that already reached the bottom", () => {
@@ -577,7 +577,7 @@ test("a single passive wheel event can observe a scroll that already reached the
   h.logEvents.wheel();
   h.run("chat.sampleRead(chat.gestureItems); chat.scheduleReadProgress()");
   h.tick(200);
-  assert.equal(h.run("rawUnreadCount(1)"), 0);
+  assert.equal(h.run("sessions.unread(1)"), 0);
   assert.equal(h.run("chat.gestureItems"), null);
 });
 
@@ -587,7 +587,7 @@ test("only deliberate bottom navigation dismisses an unseen start", () => {
     h.run('startTurn(); addBlock("above"); show([200,400]); chat.toggleToBottom = () => {}');
     h.run(manual ? "chat.jumpToBottom()" : "scroll(1400,false)");
     h.tick(2400);
-    assert.equal(h.run("rawUnreadCount(1)"), manual?0:1);
+    assert.equal(h.run("sessions.unread(1)"), manual?0:1);
   }
 });
 
@@ -614,7 +614,7 @@ test("a touch ends for the reader even if its message was rendered anew under th
 test("a new text in the place of a seen one starts its own reading", () => {
   const h = harness();
   h.run(`
-    readThrough[1] = 0;
+    sessions.hold(1).read = 0;
     globalThis.fill = (text, top, bottom) => {
       const el = { dataset: { pos: String(pos(1,0)) }, textContent: text, querySelector: () => null, getBoundingClientRect: () => ({ top, bottom }) };
       chat.col.querySelectorAll = () => [el];
@@ -635,15 +635,15 @@ test("a new text in the place of a seen one starts its own reading", () => {
 test("reading finished while its history was refreshed is reported afterwards", () => {
   const h = harness();
   h.run(`
-    startTurn(); addBlock("a"); model.turns(1)[0].state = "done"; readThrough[1] = pos(1,-1);
-    refreshing[1] = 1;
+    startTurn(); addBlock("a"); sessions.rows(1)[0].state = "done"; sessions.hold(1).read = pos(1,-1);
+    sessions.of(1).refreshing = 1;
     chat.readItems = new Map([[pos(1,0), { done: true, el: { getBoundingClientRect: () => ({ top: 10, bottom: 20 }) } }]]);
     chat.flushReadProgress();
   `);
-  assert.equal(h.run("readThrough[1]"), pos(1,-1));
-  h.run("delete refreshing[1]; chat.up = { classList: { toggle(){} } }; chat.resumeRead()");
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,-1));
+  h.run("sessions.of(1).refreshing = 0; chat.up = { classList: { toggle(){} } }; chat.resumeRead()");
   h.tick(200);
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
 });
 
 test("hiding a page or covering a chat interrupts dwell without marking the tail", () => {
@@ -657,12 +657,12 @@ test("hiding a page or covering a chat interrupts dwell without marking the tail
       h.documentEvents.visibilitychange();
     } else h.run("chat.setCovered(true)");
     h.tick(2000);
-    assert.equal(h.run("readThrough[1]"), 0);
+    assert.equal(h.run("sessions.hold(1).read"), 0);
     h.run('document.visibilityState = "visible"; chat.setCovered(false); chat.sampleRead()');
     h.tick(1599);
-    assert.equal(h.run("readThrough[1]"), 0);
+    assert.equal(h.run("sessions.hold(1).read"), 0);
     h.tick(1);
-    assert.equal(h.run("readThrough[1]"), pos(1,0));
+    assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
   }
 });
 
@@ -678,10 +678,10 @@ test("on a shifted page the reading goes by its part in sight", () => {
       startTurn(); addBlock("above the screen"); show([${seen - 200},${seen - 100}]);
     `);
     h.tick(3000);
-    assert.equal(h.run("readThrough[1]"), 0);
+    assert.equal(h.run("sessions.hold(1).read"), 0);
     h.run(`show([${seen + 60},${seen + 400}])`);
     h.tick(3000);
-    assert.equal(h.run("readThrough[1]"), pos(1,0));
+    assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
   }
 });
 
@@ -825,7 +825,7 @@ test("the last line in sight goes up along with the composer, and comes down onc
     h.run("finish()");
     assert.deepEqual([h.log.scrollTop, h.run("aim"), h.run("chat.stick")], [up, from, from === 1400]);
     h.glide(.5);
-    assert.deepEqual([h.log.scrollTop, h.run("chat.stick"), h.run("chat.scrollTopFor[1]"), h.run("chat.down.hidden")], [from + 168, from === 1400, from, from === 1400]);
+    assert.deepEqual([h.log.scrollTop, h.run("chat.stick"), h.run("chat.view(1).top"), h.run("chat.down.hidden")], [from + 168, from === 1400, from, from === 1400]);
     h.glide();
     assert.deepEqual([JSON.parse(JSON.stringify(h.run("state()"))), h.run("room")], [[from, 600, 0, null], 0]);
   }
@@ -1001,7 +1001,7 @@ test("whatever comes on the way of the keyboard, the chat stays where it is seen
     const switched = on ? lifting(900) : down(900);
     if(on) switched.lift(true);
     switched.run(`chat.rememberScroll(1); chat.active = chat.shownSession = 2; chat.log.scrollTop = ${place}; chat.stick = false`);
-    assert.equal(switched.run("chat.scrollTopFor[1]"), 900);
+    assert.equal(switched.run("chat.view(1).top"), 900);
     assert.deepEqual([...switched.land(), switched.run("chat.stick")], [place, height, 0, null, following]);
   }
   const answered = lifting(1400);
@@ -1068,9 +1068,9 @@ test("two visible timelines advance independently without editor focus", () => {
   const h = harness();
   h.run(`
     startTurn(); addBlock("left"); show([1360,1400]);
-    model.loadWindow(2, {groups:[{key:"second",ord:"3",head:{role:"user",turn_seq:3,state:"done"}}]});
-    readThrough[2] = 0;
-    const other = new Chat(root);
+    sessions.of(2).turns = new TurnModel({groups:[{key:"second",ord:"3",head:{role:"user",turn_seq:3,state:"done"}}]});
+    sessions.hold(2).read = 0;
+    const other = new Chat(root, sessions, page);
     other.active = other.shownSession = 2;
     other.commitLive = id => calls.push(id);
     other.col.querySelectorAll = () => [{
@@ -1081,8 +1081,8 @@ test("two visible timelines advance independently without editor focus", () => {
     other.sampleRead();
   `);
   h.tick(1600);
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
-  assert.equal(h.run("readThrough[2]"), pos(3,-1));
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
+  assert.equal(h.run("sessions.hold(2).read"), pos(3,-1));
 });
 
 test("messages in the queue do not keep the running turn unread and count once their turns begin", () => {
@@ -1090,35 +1090,35 @@ test("messages in the queue do not keep the running turn unread and count once t
   h.run(`
     startTurn();
     const queued = (seq, head) => ({key:"queued" + seq,ord:String(seq),...head});
-    for(const seq of [2,3]) model.applyGroup(1, queued(seq, {create:{head:{role:"user",turn_seq:seq,state:"enq"}}}));
+    for(const seq of [2,3]) sessions.of(1).turns.applyGroup(queued(seq, {create:{head:{role:"user",turn_seq:seq,state:"enq"}}}));
     addBlock("arrived above");
   `);
-  assert.equal(h.run("rawUnreadCount(1)"), 1);
+  assert.equal(h.run("sessions.unread(1)"), 1);
   h.run("chat.readItems.set(pos(1,0), {done:true}); chat.flushReadProgress()");
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
-  assert.equal(h.run("rawUnreadCount(1)"), 0);
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
+  assert.equal(h.run("sessions.unread(1)"), 0);
   h.run(`
-    model.applyGroup(1, queued(3, {head:{state:"err"},blocks:{start:0,append:[{role:"system",kind:"cancelled",text:"Отменено"}]}}));
+    sessions.of(1).turns.applyGroup(queued(3, {head:{state:"err"},blocks:{start:0,append:[{role:"system",kind:"cancelled",text:"Отменено"}]}}));
   `);
-  assert.equal(h.run("rawUnreadCount(1)"), 0, "taken off the queue");
+  assert.equal(h.run("sessions.unread(1)"), 0, "taken off the queue");
   h.run(`
-    model.applyGroup(1, {key:"t:1:1",ord:"1.0",head:{state:"done"}});
-    model.applyGroup(1, queued(2, {head:{state:"run"}}));
+    sessions.of(1).turns.applyGroup({key:"t:1:1",ord:"1.0",head:{state:"done"}});
+    sessions.of(1).turns.applyGroup(queued(2, {head:{state:"run"}}));
   `);
-  assert.equal(h.run("rawUnreadCount(1)"), 1);
+  assert.equal(h.run("sessions.unread(1)"), 1);
   h.run("chat.readItems.set(pos(2,-1), {done:true}); chat.flushReadProgress()");
-  assert.equal(h.run("readThrough[1]"), pos(2,-1));
+  assert.equal(h.run("sessions.hold(1).read"), pos(2,-1));
 });
 
 test("a queue dropped by an abort cannot acknowledge the last blocks of the running turn", () => {
   const h = harness();
   h.run(`
     startTurn();
-    model.applyGroup(1, {key:"dropped",ord:"2",create:{head:{role:"user",turn_seq:2,state:"err"},blocks:[{role:"error",text:"Прервано"}]}});
+    sessions.of(1).turns.applyGroup({key:"dropped",ord:"2",create:{head:{role:"user",turn_seq:2,state:"err"},blocks:[{role:"error",text:"Прервано"}]}});
     for(const block of [-1,0]) chat.readItems.set(pos(2,block), {done:true});
     chat.flushReadProgress();
   `);
-  assert.equal(h.run("readThrough[1]"), 0);
+  assert.equal(h.run("sessions.hold(1).read"), 0);
 });
 
 test("a pending read cannot mutate a different session or a hidden page", () => {
@@ -1135,12 +1135,12 @@ test("fully visible unread content settles without a scroll event or stick inten
   h.run('chat.stick = false; startTurn(); addBlock("answer"); show([100,300])');
   h.tick(1600);
   assert.deepEqual(h.calls, ["cap", "animate"]);
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
 });
 
 test("large histories are capped after reaching bottom, not in the approach zone", () => {
   const h = harness();
-  h.run('capWindow = () => { calls.push("cap"); return 10; }');
+  h.run('sessions.cap = () => { calls.push("cap"); return 10; }');
   h.run("chat.scheduleReadProgress()"); h.tick(200);
   assert.deepEqual(h.calls, []);
   h.calls.length = 0; h.log.scrollTop = 1400;
@@ -1153,7 +1153,7 @@ test("window trimming at the bottom preserves the divider fade before collapse",
   h.log.scrollTop = 1400;
   h.run(`
     chat.commitLive = commitLiveActual;
-    capWindow = () => { calls.push("cap"); return calls.length === 1 ? 10 : 0; };
+    sessions.cap = () => { calls.push("cap"); return calls.length === 1 ? 10 : 0; };
     fadeOutDivider = () => { calls.push("fade"); return true; };
     DIVIDER_FADE_MS = 250;
     chat.rerender = () => { calls.push("collapse"); };
@@ -1372,19 +1372,19 @@ test("the chat is drawn off its way along with the keyboard and goes on from the
 test("under the drawer or a dialog the chat shows new answers and follows them, but leaves them unread", () => {
   const h = drawing();
   h.run(`
-    startTurn(); addBlock("first"); readThrough[1] = pos(1,0);
+    startTurn(); addBlock("first"); sessions.hold(1).read = pos(1,0);
     chat.setCovered(true);
-    for(const text of ["new", "next"]){ addBlock(text); host.onAffected(new Set([1])); }
+    for(const text of ["new", "next"]){ addBlock(text); sessions.changed.add(1); sessions.flushChanged(); }
   `);
   h.tick(100);
   assert.deepEqual(h.calls, [1]);
   assert.equal(h.log.scrollTop, 1500);
-  h.run('addBlock("last"); host.onAffected(new Set([1])); chat.scheduleReadProgress()');
+  h.run('addBlock("last"); sessions.changed.add(1); sessions.flushChanged(); chat.scheduleReadProgress()');
   h.tick(3000);
   assert.deepEqual(h.calls, [1, 1]);
   assert.equal(h.log.scrollTop, 1600);
-  assert.equal(h.run("rawUnreadCount(1)"), 3);
-  assert.equal(h.run("readThrough[1]"), pos(1,0));
+  assert.equal(h.run("sessions.unread(1)"), 3);
+  assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
 });
 
 test("messages taken off the top leave their room, so the others stay where they are", () => {
@@ -1407,7 +1407,7 @@ test("messages taken off the top leave their room, so the others stay where they
     document.createElement = () => ({dataset:{}, style:{}, height:30, addEventListener(){}, get nextElementSibling(){ return col.children[1]; }});
     globalThis.renderSession = () => { col.children = rows.slice(held); };
     globalThis.top = () => place(rows[1]).top;
-    globalThis.held = 0; moreFor[1] = true; chat.stick = false; chat.log.scrollTop = 900.25;
+    globalThis.held = 0; sessions.of(1).more = true; chat.stick = false; chat.log.scrollTop = 900.25;
     chat.rerenderStructural(1, true);
   `);
   const at = h.run("top()");
@@ -1431,9 +1431,9 @@ test("a jump does not mark unrendered arrivals read", () => {
     startTurn();
     addBlock("first"); chat.jumpToBottom();`);
   h.tick(100);
-  h.run('addBlock("next"); host.onAffected(new Set([1]))');
+  h.run('addBlock("next"); sessions.changed.add(1); sessions.flushChanged()');
   h.tick(3000);
-  assert.equal(h.run("rawUnreadCount(1)"), 2);
+  assert.equal(h.run("sessions.unread(1)"), 2);
 });
 
 test("send interrupts the jump without a later frame scrolling back up", () => {
