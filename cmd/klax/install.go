@@ -3,13 +3,13 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/pathutil"
 )
 
@@ -24,7 +24,11 @@ func runInstall() {
 	binDir := filepath.Join(home, ".local", "bin")
 	os.MkdirAll(binDir, 0755)
 	dst := filepath.Join(binDir, "klax")
-	if err := copyFile(exe, dst, 0755); err != nil {
+	binary, err := os.ReadFile(exe)
+	if err == nil {
+		err = durable.WriteFile(dst, binary, 0755)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot install: %v\n", err)
 		os.Exit(1)
 	}
@@ -48,7 +52,7 @@ func runInstall() {
 			os.Exit(1)
 		}
 	}
-	if err := os.WriteFile(unitPath, []byte(unit), 0644); err != nil {
+	if err := durable.WriteFile(unitPath, []byte(unit), 0644); err != nil {
 		fmt.Fprintf(os.Stderr, "cannot install service unit: %v\n", err)
 		os.Exit(1)
 	}
@@ -80,41 +84,6 @@ func runUninstall() {
 	os.Remove(filepath.Join(home, ".config", "systemd", "user", "klax.service"))
 	exec.Command("systemctl", "--user", "daemon-reload").Run()
 	fmt.Println("uninstalled")
-}
-
-func copyFile(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.CreateTemp(filepath.Dir(dst), ".klax-install-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(out.Name())
-	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	if err := out.Chmod(mode); err != nil {
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(dst))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	if err := os.Rename(out.Name(), dst); err != nil {
-		return err
-	}
-	return dir.Sync()
 }
 
 func renderServiceUnit(binPath string) string {

@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/PiDmitrius/klax/internal/config"
@@ -466,5 +469,26 @@ func TestModelCommandRejectsAmbiguousOrMissing(t *testing.T) {
 	f.d.handleCommand(f.s.chatID("test"), "", "/m_"+token)
 	if got := f.d.store.Get("user:test", f.klaxID).ModelRequested; got != "custom-model" {
 		t.Fatal(got)
+	}
+}
+
+// Settings changed at the same time by different chats all reach the config file.
+func TestConcurrentConfigSavesKeepEachOther(t *testing.T) {
+	d := newTestDaemon(t)
+	d.disabled = map[string]bool{"vk": true}
+	const groups = 8
+	var wg sync.WaitGroup
+	for i := range groups {
+		wg.Go(func() { d.enableGroupChat(fmt.Sprintf("tg:-%d", i+1), "/tmp") })
+	}
+	wg.Go(d.saveDisabled)
+	wg.Go(func() { d.setRich(true) })
+	wg.Wait()
+	c, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.GroupChats) != groups || !slices.Equal(c.DisabledTransports, []string{"vk"}) || !c.TelegramRich {
+		t.Fatalf("groups %d of %d, disabled %v, rich %v", len(c.GroupChats), groups, c.DisabledTransports, c.TelegramRich)
 	}
 }

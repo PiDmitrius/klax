@@ -759,7 +759,7 @@ func (s *uiServer) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only the window's own transcript is waited for, and before the detector is locked.
 	backend := resolveSessionBackend(sess, s.d.scopeDefaults(sk), s.d.cfg.GetDefaultBackend())
-	_, _ = history.Load(backend, sess.BackendID, sess.CWD) // a failure is reported by the detector
+	_, _ = history.Load(backend, sess.BackendID) // a failure is reported by the detector
 	var resp struct {
 		At     string    `json:"at"`
 		From   *uiOrd    `json:"from,omitempty"` // absent when the window starts at the history start

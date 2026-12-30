@@ -76,8 +76,7 @@ func newSyncFixture(t *testing.T) *syncFixture {
 	}
 	store.Chats, store.Scope = d.store.Chats, d.store.Scope
 	d.store = store
-	const cwd = "/tmp/proj"
-	dir := filepath.Join(home, ".claude", "projects", strings.NewReplacer("/", "-", ".", "-", "_", "-").Replace(cwd))
+	dir := filepath.Join(home, ".claude", "projects", "-tmp-proj")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -554,7 +553,7 @@ func TestSyncActivityMatchesReload(t *testing.T) {
 			t.Fatal(err)
 		}
 		record("user", `"queued"`, later())
-		if !f.d.reconcileBindings("user:alice", f.klaxID, "claude", "s1", "/tmp/proj") {
+		if !f.d.reconcileBindings("user:alice", f.klaxID, "claude", "s1") {
 			t.Fatal("the turn is not bound to its record")
 		}
 		check("started", accepted)
@@ -817,7 +816,7 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 
 	indexed := make(chan error, 1)
 	go func() {
-		_, err := history.Load("codex", "big", f.dir)
+		_, err := history.Load("codex", "big")
 		indexed <- err
 	}()
 	notIndexed := func(step string) {

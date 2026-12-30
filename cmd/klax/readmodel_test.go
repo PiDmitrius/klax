@@ -253,7 +253,6 @@ func TestReadModelContextFromToolOnlyBlock(t *testing.T) {
 func TestGroupTurnsKeepsTaskNotificationsInTurn(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	const cwd = "/tmp/proj"
 	dir := filepath.Join(home, ".claude", "projects", "-tmp-proj")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -269,7 +268,7 @@ func TestGroupTurnsKeepsTaskNotificationsInTurn(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "s1.jsonl"), []byte(lines), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	items, err := history.Load("claude", "s1", cwd)
+	items, err := history.Load("claude", "s1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,4 +617,53 @@ func TestReadModelMemoRetriesUnpublishedAttachment(t *testing.T) {
 	if got := build(&rowMemo{prev: first.next}); !strings.Contains(got, "/api/file?ref=") {
 		t.Fatalf("attachment not linked once links were writable: %q", got)
 	}
+}
+
+// An idle session without a transcript is not searched for one on every pass, only after its queue
+// has changed or when the build is repeated.
+func TestReadModelLooksForMissingTranscript(t *testing.T) {
+	f := newSyncFixture(t)
+	key := uiUnreadKey{sk: "user:alice", klaxID: f.klaxID}
+	rows := func(step string, want int) {
+		t.Helper()
+		model, ok := f.d.readModelBuild(key.sk, f.d.store.Get(key.sk, key.klaxID))
+		if !ok || len(model.rows) != want {
+			t.Fatalf("%s: %d rows (%v), want %d", step, len(model.rows), ok, want)
+		}
+	}
+	lose := func() {
+		t.Helper()
+		if err := os.Remove(filepath.Join(f.dir, "s1.jsonl")); err != nil {
+			t.Fatal(err)
+		}
+		rows("transcript removed", 0)
+		f.write("s1", "answer")
+		rows("transcript back, nothing ran", 0)
+	}
+	f.write("s1", "answer")
+	if _, err := history.Load("claude", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	rows("transcript there", 1)
+	lose()
+	e := f.d.uiHub.rm[key]
+	e.builtAt = e.builtAt.Add(-uiDegradedRetry)
+	f.d.uiHub.rm[key] = e
+	if _, err := history.Load("claude", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	rows("build repeated", 1)
+	lose()
+	st := f.d.getRunner(key.sk, key.klaxID).store
+	seq, _, _, _, err := st.Enqueue("ui:alice", "", "", "question", nil)
+	if err == nil {
+		err = st.MarkDone(seq, 0)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history.Load("claude", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	rows("queue changed", 2)
 }

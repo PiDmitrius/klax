@@ -25,8 +25,9 @@ type uiTurn struct {
 	Role      string    `json:"role"`               // user|system|assistant|tool|notice
 	Text      string    `json:"text,omitempty"`
 	Time      string    `json:"time,omitempty"`
-	State     string    `json:"state,omitempty"` // user turns: enq|run|done|err
-	Kind      string    `json:"kind,omitempty"`  // standalone: error
+	State     string    `json:"state,omitempty"`   // user turns: enq|run|done|err
+	Storing   bool      `json:"storing,omitempty"` // state run after the run: a linked file is being stored
+	Kind      string    `json:"kind,omitempty"`    // standalone: error
 	Blocks    []uiBlock `json:"blocks,omitempty"`
 	CtxUsed   int       `json:"ctx_used,omitempty"`
 	CtxWindow int       `json:"ctx_window,omitempty"`
@@ -272,8 +273,9 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 }
 
 // userRow builds one user turn's row: durable text and time, answer blocks, and
-// the klax-side error and hook-warning blocks. keep is false when an attachment or a local file
-// link could not be published and its outcome not recorded, which a later build may still do.
+// the klax-side error and hook-warning blocks. keep is false when a later build may do more: an
+// attachment or a local file link could not be published and its outcome not recorded, or a linked
+// file is still being stored.
 func (d *daemon) userRow(store *sessfiles.Store, sk string, klaxID string, g groupedTurn, matched sessfiles.Turn, ok bool, seq int64, state, reason string) (ut uiTurn, keep bool) {
 	keep = true
 	text, turnAt := g.lead.Text, g.lead.Time
@@ -296,8 +298,12 @@ func (d *daemon) userRow(store *sessfiles.Store, sk string, klaxID string, g gro
 	for _, b := range g.blocks {
 		if b.Role == "assistant" {
 			if b.Text != "" || len(b.Tools) == 0 {
-				text, published := d.rewriteOutboundForUI(sk, klaxID, seq, b.Text)
-				keep = keep && published
+				text, links := d.rewriteOutboundForUI(sk, klaxID, seq, b.Text)
+				if links == linksStoring { // the answer goes on once its file is stored
+					ut.State, ut.Storing = "run", state != "run"
+					return ut, false
+				}
+				keep = keep && links == linksFinal
 				ut.Blocks = append(ut.Blocks, uiBlock{Role: "assistant", Text: text, Time: b.Time})
 			}
 			for _, tc := range b.Tools {
@@ -340,8 +346,8 @@ func (d *daemon) userRow(store *sessfiles.Store, sk string, klaxID string, g gro
 // transcript index generation. A row is a pure function of its rowKey — transcript blocks are
 // append-only apart from the last one's usage, and the durable text, time and published
 // file links of a seq never change — so a transcript append rebuilds only the turns it touched.
-// A row with a file link whose outcome could not be recorded is not kept, and marks the build
-// degraded. A nil memo builds every row.
+// A row without the final outcome of a file link is not kept, and marks the build degraded. A nil
+// memo builds every row.
 type rowMemo struct {
 	prev, next map[rowKey]uiTurn
 	degraded   bool

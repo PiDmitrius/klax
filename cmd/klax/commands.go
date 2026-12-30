@@ -932,12 +932,12 @@ func (d *daemon) runChatOp(chatID, msgID, subcmd, progressText string) {
 // saveDisabled persists the disabled transports set to config.
 func (d *daemon) saveDisabled() {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	list := make([]string, 0, len(d.disabled))
 	for name := range d.disabled {
 		list = append(list, name)
 	}
 	sort.Strings(list)
-	d.mu.Unlock()
 	d.cfg.DisabledTransports = list
 	if err := config.Save(d.cfg); err != nil {
 		log.Printf("save config: %v", err)

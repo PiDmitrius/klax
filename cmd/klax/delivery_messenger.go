@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -10,15 +11,14 @@ import (
 
 	"github.com/PiDmitrius/klax/internal/mdhtml"
 	"github.com/PiDmitrius/klax/internal/runner"
+	"github.com/PiDmitrius/klax/internal/transport"
 )
 
-// messengerDelivery streams a turn to a Telegram/MAX/VK chat. It is the
-// edit-streaming machinery that used to live inline in runBackend, moved behind
-// the Delivery interface verbatim: it sets up the progress message chain
-// (reusing the "В очереди" notification when nothing else happened in the chat),
-// runs a rate-limited worker that edits that chain as cumulative progress
-// snapshots arrive, and on Final renders the answer (or error) and flushes it
-// to the chain. Nothing about its behaviour changed in the extraction.
+// messengerDelivery streams a turn to a Telegram/MAX/VK chat. Its worker sets up
+// the progress message chain (reusing the "В очереди" notice when nothing else
+// happened in the chat) and edits it, rate-limited, as cumulative progress
+// snapshots arrive. Final renders the answer (or error) and flushes it to the
+// chain.
 type messengerDelivery struct {
 	d            *daemon
 	ctx          context.Context // run context; /abort cancels it to unblock edits
@@ -41,74 +41,67 @@ type messengerDelivery struct {
 
 func (d *daemon) newMessengerDelivery(ctx context.Context, msg queuedMsg, verbose bool) *messengerDelivery {
 	t, _, _ := d.transportFor(msg.chatID)
-	chatFmt := d.answerFormat(msg.chatID)
-	// Rich messages have their own message type: a Rich Message can only be
-	// edit-streamed from a message that was *born* rich (editMessageText with
-	// rich_message). So in rich mode we never reuse the plain/HTML queued
-	// notification, and the placeholder itself is created as rich.
-	richMode := chatFmt == "rich"
-
 	m := &messengerDelivery{
 		d:            d,
 		ctx:          ctx,
 		chatID:       msg.chatID,
 		replyTo:      msg.msgID,
-		chatFmt:      chatFmt,
+		chatFmt:      d.answerFormat(msg.chatID),
 		verbose:      verbose,
 		hasTransport: t != nil,
 		progressCh:   make(chan []runner.ProgressEvent, 1),
 		progressDone: make(chan struct{}),
 		workerDone:   make(chan struct{}),
 	}
-
-	// Progress message — edit in place. If this message was queued and nothing
-	// happened in the chat since then, reuse the queue notification. Otherwise
-	// point to the new answer below.
-	var progressChain *messageChain
-	reuseQueuedProgress := !richMode && d.shouldReuseQueuedProgress(msg)
-	needsRedirectMarker := !reuseQueuedProgress && msg.progressID != ""
-	if reuseQueuedProgress {
-		progressChain = newMessageChain(msg.progressID)
-		// The queued placeholder was created (in enqueueToSession) as a reply
-		// to msg.msgID — record that so its first edit here resends it too
-		// (ym needs reply_message_id on every edit or it drops the link).
-		progressChain.replyTos[msg.progressID] = msg.msgID
-		progressChain.lastCreateActivity = msg.progressSeq
-	}
-	if t != nil {
-		var err error
-		placeholder, placeFmt := "...", ""
-		if richMode {
-			placeholder, placeFmt = "<p>…</p>", "rich"
-		}
-		progressChain, err = d.syncMessageChain(ctx, msg.chatID, msg.msgID, progressChain, placeholder, placeFmt)
-		if err != nil {
-			progressChain = nil
-		} else if needsRedirectMarker {
-			markerCtx, markerCancel := withDeliveryTimeout(ctx)
-			_, _ = d.performTransportOp(markerCtx, transportOp{
-				fullChatID: msg.chatID,
-				messageID:  msg.progressID,
-				replyTo:    msg.msgID,
-				text:       "↓",
-				format:     "",
-			})
-			markerCancel()
-		}
-	}
-	m.chain = progressChain
-	m.startWorker()
+	m.startWorker(msg)
 	return m
 }
 
-// startWorker runs the rate-limited edit loop. onProgress hands it cumulative
-// logItems snapshots via the mailbox channel and this goroutine — not the
-// runner's stdout goroutine — does the network edits, so reading stdout never
-// blocks on Telegram latency.
-func (m *messengerDelivery) startWorker() {
+// open puts the turn's progress message into the chat. The notice about the queue becomes that
+// message when nothing has happened in the chat since. Otherwise it points to the new one below.
+func (m *messengerDelivery) open(msg queuedMsg) {
+	if !m.hasTransport {
+		return
+	}
+	d := m.d
+	// Rich messages have their own message type: a Rich Message can only be
+	// edit-streamed from a message that was *born* rich (editMessageText with
+	// rich_message). So in rich mode the plain notice is never reused, and the
+	// placeholder itself is created as rich.
+	placeholder, format := "...", ""
+	if m.chatFmt == "rich" {
+		placeholder, format = "<p>…</p>", "rich"
+	}
+	id, activity := msg.notice.take()
+	reuse := id != "" && m.chatFmt != "rich" && d.chatActivity(m.chatID) == activity
+	if reuse {
+		m.chain = newMessageChain(id)
+		// The notice was created as a reply to msg.msgID — record that so its
+		// first edit here resends it too (ym needs reply_message_id on every
+		// edit or it drops the link).
+		m.chain.replyTos[id] = m.replyTo
+		m.chain.lastCreateActivity = activity
+	}
+	chain, err := d.syncMessageChain(m.ctx, m.chatID, m.replyTo, m.chain, placeholder, format)
+	var refused *transport.APIError
+	if errors.As(err, &refused) {
+		chain = nil // Final starts anew instead of editing what cannot be edited
+	}
+	m.chain = chain
+	if id != "" && !reuse {
+		go d.markQueuedMessages([]queuedMsg{msg}, "↓")
+	}
+}
+
+// startWorker opens the progress message and runs the rate-limited edit loop.
+// onProgress hands it cumulative logItems snapshots via the mailbox channel and
+// this goroutine does the network edits, so neither the start of the run nor
+// reading its stdout waits for the messenger.
+func (m *messengerDelivery) startWorker(msg queuedMsg) {
 	d := m.d
 	go func() {
 		defer close(m.workerDone)
+		m.open(msg)
 		var lastSentText string
 		for {
 			var snapshot []runner.ProgressEvent

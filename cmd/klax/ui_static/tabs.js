@@ -4,7 +4,7 @@ import { api, apiError, copyText, flashCopied, tildePath } from "./base.js";
 import { esc } from "./markdown.js";
 import { isReadOnly } from "./auth.js";
 import { openDialog, closeDialog, setMenuOpen, uiConfirm } from "./modal.js";
-import { MOTION_MS, places, slide, move, flow, turn, resize, dissolve, retext } from "./motion.js";
+import { MOTION_MS, sight, places, slide, move, flow, turn, resize, dissolve, retext } from "./motion.js";
 import { TOUCH_TAP_PX } from "./scroll.js";
 import { titlePrefix, currentScope, sameScope, isRoot, knownGroups, showCount, SCOPE_GLYPH } from "./scope.js";
 
@@ -98,7 +98,7 @@ export function groupFolders(sessions, unread, query, filter, keepRead, sections
 // highlight tints the words behind the texts. As the query changes, a tint grows where the match goes on
 // and dissolves where it does not. A text too long for its place moves to keep the first match in sight.
 const tinted = new WeakMap(); // text → the words, the string and the width its tints lie for
-function highlight(texts, words){
+function highlight(texts, words, inSight){
   const source = words.map(word => word.source).join("|"), find = source && new RegExp(source, "gi"), lines = [];
   for(const el of texts){
     if(el.closest(".leaving, .hidden, .ghost")) continue;
@@ -109,7 +109,7 @@ function highlight(texts, words){
     if(tinted.get(el) === now && tints.size === hits.length) continue;
     tinted.set(el, now);
     const scale = Math.round(1000 * el.getBoundingClientRect().width / room) / 1000 || 1; // a grabbed item is drawn larger
-    lines.push({el, hits, tints, room, scale});
+    lines.push({el, hits, tints, room, scale, seen: inSight(el.closest("section, .tab"))});
   }
   for(const {el} of lines) el.style.textOverflow = "clip"; // WebKit has no place for what an ellipsis hides
   const range = new Range();
@@ -126,18 +126,19 @@ function highlight(texts, words){
     const [first] = line.places; // 16 px are for the ellipsis on the right and the fading edge on the left
     line.shift = first && over > 1 && first.left + first.width > room - 16 ? Math.max(0, Math.min(first.left - 16, Math.ceil(over))) : 0;
   }
-  for(const {el, tints, places, full, shift, room} of lines){
+  for(const {el, tints, places, full, shift, room, seen} of lines){
     el.style.textOverflow = "";
     el.style.textIndent = -shift + "px";
     el.style.width = places.length ? full + .1 + "px" : ""; // the indent must not narrow it, a tenth is for rounding
     el.classList.toggle("shifted", shift > 0);
     for(const {at, left, width} of places){
       const tint = tints.get(at) || el.appendChild(document.createElement("i"));
-      if(!tints.delete(at)) tint.animate({opacity: [0, 1]}, MOTION_MS);
+      if(!tints.delete(at) && seen) tint.animate({opacity: [0, 1]}, MOTION_MS);
       tint.dataset.at = at;
       Object.assign(tint.style, {left: left - shift + "px", width: width + "px"});
     }
     for(const tint of tints.values()){
+      if(!seen){ tint.remove(); continue; }
       tint.classList.add("leaving");
       tint.animate({opacity: 0}, {duration: MOTION_MS, fill: "forwards"}).onfinish = () => tint.remove();
     }
@@ -335,6 +336,7 @@ export class TabStrip {
     const hidden = new Set(Array.from(root.querySelectorAll(".collapsed > .folder-rows")).filter(body => getComputedStyle(body).visibility === "hidden"));
     const seen = first || shape === this.renderedShape ? []
       : places(Array.from(root.querySelectorAll("section, .tab")).filter(el => el !== grabbed && !hidden.has(el.closest(".collapsed > .folder-rows"))));
+    this.inSight = sight(this.wrap, seen);
     this.renderedShape = shape;
     const entering = [], leaving = [];
     // `still` is out of sight and changes at once. What is `folding` up gets its new rows when it opens.
@@ -378,7 +380,7 @@ export class TabStrip {
           this.updateTab(node, item.s, item.n, key === active, item.path);
           continue;
         }
-        showCount(node.querySelector(".scopecount"), item.unread);
+        showCount(node.querySelector(".scopecount"), item.unread, () => this.inSight(node));
         node.querySelector("[aria-expanded]").disabled = !item.rows.length;
         const body = node.lastElementChild, unseen = still || fresh || hidden.has(body), closed = this.closed.has(id);
         renderLevel(body, item, depth + 1, key, id, unseen, !unseen && (folding || closed));
@@ -387,11 +389,11 @@ export class TabStrip {
     };
     renderLevel(root, list, 0, null, null, first);
     if(first) for(const el of root.children) el.animate({opacity: [0, 1]}, MOTION_MS);
-    this.tint(root.querySelectorAll(".sought"));
+    this.tint(root.querySelectorAll(".sought"), this.inSight);
     root.classList.toggle("vacant", this.known && !list.groups.size);
     flow(leaving, true, el => el.remove());
     flow(entering, false); // measured without those leaving
-    slide(seen);
+    slide(seen, this.inSight);
     this.grabbed?.hold();
     if(this.renderedActive !== active || !this.renderedScope || !sameScope(this.renderedScope, currentScope())) this.seeking = this.known;
     this.renderedActive = active;
@@ -402,7 +404,7 @@ export class TabStrip {
   }
 
   // tint shows in the texts of the list what the search has found.
-  tint(texts){ highlight(texts, finder(this.folders.search.querySelector("input").value)); }
+  tint(texts, inSight = sight(this.wrap)){ highlight(texts, finder(this.folders.search.querySelector("input").value), inSight); }
 
   // The row of the open session comes into view as soon as it is in the list.
   showActive(behavior){
@@ -569,14 +571,17 @@ export class TabStrip {
     const viewportRight = viewportLeft + strip.clientWidth;
     const before = anchor && anchor.getBoundingClientRect();
     const hold = before && before.left >= viewportLeft - 1 && before.left + before.width <= viewportRight + 1;
+    const shown = sight(strip);
     // What decides the places and widths of the tabs. A count keeps its place until it has faded out.
-    const fading = badge => badge.getAnimations().some(a => a.id === "fading");
+    const fading = badge => !badge.classList.contains("gone") && badge.getAnimations().some(a => a.id === "fading");
     const digits = this.sessions.map((s, i) => {
       const badge = !counts[i] && existing.get(s.klax_id)?.querySelector(".badge");
-      return badge && (!badge.classList.contains("hidden") || fading(badge)) ? badge.textContent.length : String(counts[i] || "").length;
+      return badge && (!badge.classList.contains("hidden") || fading(badge)) && shown(badge)
+        ? badge.textContent.length : String(counts[i] || "").length;
     });
     const shape = JSON.stringify(this.sessions.map((s, i) => [s.klax_id, sessionName(s), digits[i]]));
     const seen = shape === this.renderedShape ? [] : places(tabs);
+    this.inSight = sight(strip, seen);
     this.renderedShape = shape;
     const keep = new Set(this.sessions.map(s => s.klax_id));
     // A closed tab leaves the row at once. Its node stays, so its colours change on.
@@ -611,7 +616,7 @@ export class TabStrip {
       el.style.left = x + strip.scrollLeft + "px";
       el.animate({opacity: 0}, MOTION_MS).onfinish = () => el.remove();
     }
-    slide(seen);
+    slide(seen, this.inSight);
     this.renderedActive = activeKey;
     this.renderedScope = currentScope();
     requestAnimationFrame(() => {
@@ -624,7 +629,7 @@ export class TabStrip {
   updateTab(t, s, unread, active, path){
     const badge = t.querySelector(".badge"), dot = t.querySelector(".dot"), worked = t.classList.contains("busy") && !s.busy;
     const read = !unread && !!this.folders && this.filter === "unread", count = unread ? String(unread) : read ? "Прочитано" : "";
-    const pulse = worked && getComputedStyle(dot).opacity;
+    const pulse = worked && this.inSight(t) && getComputedStyle(dot).opacity;
     const set = () => {
       t.classList.toggle("active", active);
       t.classList.toggle("busy", !!s.busy);
@@ -637,11 +642,14 @@ export class TabStrip {
     t.dataset.klax_id = s.klax_id;
     // In the strip the tabs slide to their new widths. In the list the frame follows its parts.
     const widen = (el, change) => { if(this.folders && el.textContent) resize(el, "width", change); else change(); };
-    if(count && !badge.classList.contains("hidden") && (count !== badge.textContent || s.busy !== t.classList.contains("busy"))) widen(badge, () => dissolve(badge, set));
+    if(count && !badge.classList.contains("hidden") && (count !== badge.textContent || s.busy !== t.classList.contains("busy")) && this.inSight(t))
+      widen(badge, () => dissolve(badge, set));
     else set();
     if(pulse) dot.animate({opacity: [pulse, 1]}, MOTION_MS);
     const name = t.querySelector(".tname"), where = t.querySelector(".tpath"), text = sessionName(s);
-    if(name.textContent !== text) widen(name, () => retext(name, text));
+    if(name.textContent !== text){
+      if(name.textContent && this.inSight(t)) widen(name, () => retext(name, text)); else name.textContent = text;
+    }
     where.classList.toggle("hidden", !path); // it keeps the directory while it fades out
     if(path){ where.title = path; retext(where.firstElementChild, path); }
     else { t.querySelector(".frame").style.marginRight = ""; tinted.delete(where.firstElementChild); }

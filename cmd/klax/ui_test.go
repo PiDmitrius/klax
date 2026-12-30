@@ -273,6 +273,22 @@ func TestDeliveryForMirrorsMessengerToUI(t *testing.T) {
 	}
 }
 
+func TestMirrorLearnsTheResultWhileMessengerIsStuck(t *testing.T) {
+	tp := newStuckTransport(t)
+	d := newTestDeliveryDaemon(tp)
+	d.uiHub = newUIHub()
+	del := d.deliveryFor(context.Background(), queuedMsg{chatID: "tg:1", sessKey: "user:alice", klaxID: "s7"}, true)
+	woken := d.uiHub.waitChan("alice")
+	done := make(chan struct{})
+	go func() {
+		del.Final(runner.RunResult{Text: "done"})
+		close(done)
+	}()
+	soon(t, func() { <-woken })
+	tp.release()
+	<-done
+}
+
 // newUIDelivery pokes the CANONICAL user's held polls (user:alice -> "alice"), never the raw messenger id.
 func TestUIDeliveryUsesCanonicalSessionUser(t *testing.T) {
 	h := newUIHub()

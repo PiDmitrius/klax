@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/ids"
 	"github.com/PiDmitrius/klax/internal/session"
 )
@@ -166,7 +167,7 @@ func TestMigrateStoreResumes(t *testing.T) {
 			json.Unmarshal(data, &old)
 			mapping := newMapping(old)
 			buf, _ := json.Marshal(mapping)
-			if err := writeDurable(filepath.Join(dir, "sessions.migrate.json"), buf); err != nil {
+			if err := durable.WriteFile(filepath.Join(dir, "sessions.migrate.json"), buf, 0600); err != nil {
 				t.Fatal(err)
 			}
 			if stop != "journal" {
@@ -181,7 +182,7 @@ func TestMigrateStoreResumes(t *testing.T) {
 			}
 			if stop == "store" {
 				out, _ := json.Marshal(convertStore(old, mapping))
-				if err := writeDurable(filepath.Join(dir, "sessions.json"), out); err != nil {
+				if err := durable.WriteFile(filepath.Join(dir, "sessions.json"), out, 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -200,7 +201,7 @@ func TestMigrateStoreRefusesToOverwrite(t *testing.T) {
 	json.Unmarshal(data, &old)
 	mapping := newMapping(old)
 	buf, _ := json.Marshal(mapping)
-	writeDurable(filepath.Join(dir, "sessions.migrate.json"), buf)
+	durable.WriteFile(filepath.Join(dir, "sessions.migrate.json"), buf, 0600)
 	if err := os.MkdirAll(WorkDir("mx:1", mapping["mx:1"][0].KlaxID), 0700); err != nil {
 		t.Fatal(err)
 	}

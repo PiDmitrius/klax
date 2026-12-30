@@ -60,10 +60,10 @@ func TestExternalUserDigestPreservesTrailingNewline(t *testing.T) {
 
 func TestSnapshotRequiresKnownTranscript(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	if _, _, err := Snapshot("codex", "missing-session", ""); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := Snapshot("codex", "missing-session"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Snapshot error = %v", err)
 	}
-	if items, err := Load("codex", "missing-session", ""); err != nil || items != nil {
+	if items, err := Load("codex", "missing-session"); err != nil || items != nil {
 		t.Fatalf("Load compatibility = %+v, %v", items, err)
 	}
 }

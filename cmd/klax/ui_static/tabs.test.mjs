@@ -8,6 +8,8 @@ import { setMenuOpen } from "./modal.js";
 import { ROOT, setScope } from "./scope.js";
 import * as still from "./still.mjs";
 
+Object.assign(globalThis, { innerWidth: 1280, innerHeight: 800 });
+
 test("folder filters preserve the order within each directory and the window totals", () => {
   const sessions = [
     {klax_id:"3", name:"Build", cwd:"/src", busy:true},
@@ -201,7 +203,7 @@ class Element {
   scrollLeft = 0;
   clientLeft = 0;
   clientWidth = 0;
-  getBoundingClientRect() { return { left: 0, width: 0 }; }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0 }; }
   children = [];
   dataset = {};
   style = {};
@@ -386,6 +388,11 @@ test("badge width changes hold a visible active tab without reclaiming manual br
   assert.equal(strip.scrollLeft, 230);
   faded();
   assert.equal(strip.scrollLeft, 200);
+  context.sight = () => () => false;
+  render('unread.a = 1');
+  render('unread.a = 0');
+  assert.equal(strip.scrollLeft, 200); // out of sight the count is gone at once
+  context.sight = still.sight;
   render('unread.e = 1');
   assert.equal(strip.scrollLeft, 230);
   strip.scrollLeft = 0;
@@ -424,6 +431,7 @@ test("scope changes reconcile tab order in one render and preserve retained node
   const strip = new Element();
   globalThis.document = {
     getElementById: id => id === "tabs" ? strip : null,
+    getAnimations: () => [],
     createElement: () => new Element(),
     title: "klax",
   };
@@ -449,10 +457,30 @@ test("scope changes reconcile tab order in one render and preserve retained node
   }
 });
 
+test("a new session is drawn without a measure of it, which would lay the page out again", () => {
+  const strip = new Element();
+  let measured = 0;
+  globalThis.requestAnimationFrame = () => {};
+  globalThis.document = {
+    title: "klax",
+    getAnimations: () => [],
+    createElement: () => Object.assign(new Element(), { getBoundingClientRect(){ measured++; return strip.getBoundingClientRect(); } }),
+  };
+  try {
+    const nav = new TabStrip({ querySelector: () => strip, classList: strip.classList }, {});
+    nav.reconcileSessions([{ klax_id: "a", name: "A", busy: true }, { klax_id: "b", name: "B" }], "a");
+    assert.deepEqual(strip.children.map(tab => tab.querySelector(".tname").textContent), ["A", "B"]);
+    assert.equal(measured, 0);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.requestAnimationFrame;
+  }
+});
+
 test("active tabs center on entry and scope changes without overriding manual browsing on refresh", () => {
   const strip = new Element();
   Object.assign(strip, { scrollLeft: 0, clientLeft: 0, clientWidth: 300, scrollWidth: 1000 });
-  strip.getBoundingClientRect = () => ({ left: 80, width: 300 });
+  strip.getBoundingClientRect = () => ({ left: 80, top: 0, right: 380, bottom: 40, width: 300 });
   strip.querySelector = () => strip.children.find(t => t.classList.contains("active"));
   const scrolls = [];
   strip.scrollTo = options => { scrolls.push(options); strip.scrollLeft = options.left; };
@@ -460,10 +488,14 @@ test("active tabs center on entry and scope changes without overriding manual br
   globalThis.requestAnimationFrame = fn => frames.push(fn);
   globalThis.document = {
     getElementById: id => id === "tabs" ? strip : null,
+    getAnimations: () => [],
     createElement: () => {
       const tab = new Element();
       const left = () => strip.children.indexOf(tab) * 100;
-      tab.getBoundingClientRect = () => ({ left: 80 + left() - strip.scrollLeft, width: 100 });
+      tab.getBoundingClientRect = () => {
+        const x = 80 + left() - strip.scrollLeft;
+        return { left: x, top: 0, right: x + 100, bottom: 40, width: 100 };
+      };
       return Object.defineProperties(tab, { offsetLeft: { get: left }, offsetWidth: { value: 100 } });
     },
     title: "klax",

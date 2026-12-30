@@ -50,8 +50,10 @@ expresses it, so an entry can be checked and can be proven stale.
    uptime and resource measurements do not advance the cursor or emit events. A cursor from another
    process or behind the ring resyncs. The detector never waits for a session's first index: until
    `warmTranscripts` (`cmd/klax/queue.go`) has read that transcript, the session's tab has no unread
-   count, and only its own `/api/transcript` waits. Forbidden: a separate reload path, per-client state on the
-   server, or a turn row copying a session-level value.
+   count, and only its own `/api/transcript` waits. Nor does it wait for a large linked file: until
+   `storeAside` (`cmd/klax/outbound.go`) has stored it, the turn is shown running, with nothing to
+   stop (`storing` in its head), and ends before the text with that link. Forbidden: a separate
+   reload path, per-client state on the server, or a turn row copying a session-level value.
 
 6. **The unread axis is the durable `(turn_seq, block_seq)`,** carried on the wire and stored as
    `read_pos` `"<turn_seq>.<block_seq>"` and encoded in the client as `pos = turn * POS_MULT + block`
@@ -143,10 +145,10 @@ expresses it, so an entry can be checked and can be proven stale.
 
 19. **A published timeline block never changes.** A turn's blocks come only from appended
     transcript records (`internal/history`) and are final when they first appear: a later record
-    only appends blocks, and a local file link is published or recorded as text at its first build
+    only appends blocks, and by then each local file link is published or recorded as text
     (`MarkUnpublished`, `internal/sessfiles/links.go`). The turn's head — state, context line — is
     what changes; a terminal error block is appended. A build that could not record a link's
-    outcome is not final and is rebuilt (`uiFileLinkRetry`, `cmd/klax/ui.go`). klax's own blocks
+    outcome is not final and is rebuilt (`uiDegradedRetry`, `cmd/klax/ui.go`). klax's own blocks
     (error, cancel, hook warnings) stay last, so a backend record arriving after them shifts them,
     and a backend error replaces klax's generic one (`explainedByTranscript`,
     `cmd/klax/readmodel.go`). Forbidden: amending a published block from a later record, and
@@ -227,7 +229,8 @@ expresses it, so an entry can be checked and can be proven stale.
     lies over it, on layers where text looks different (`--fade` in `app.css`). Trimming the
     history of a chat on the screen moves nothing (`Chat.room` in `app.js`).
     Another session waits for its history for up to 250 ms before the previous one goes
-    (`selectSession` in `app.js`). What is out of sight changes at once.
+    (`selectSession` in `app.js`). What is out of sight changes at once (`sight` in `motion.js`),
+    except rows that enter or leave a list: their places open and close together.
 
 25. **The app leaves the on-screen keyboard its part of the page.** While the composer has the
     focus, `#app` takes what is left above it (`initKeyboard` in `app.js`). The header stays

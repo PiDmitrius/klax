@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
+
+	"github.com/PiDmitrius/klax/internal/durable"
 )
 
 var ErrUpdating = errors.New("model catalog update already running")
@@ -87,26 +88,7 @@ func (s *Store) refresh(ctx context.Context, backend string, fetch func(context.
 	if err != nil {
 		return nil, err
 	}
-	if err = os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return nil, err
-	}
-	f, err := os.CreateTemp(filepath.Dir(s.path), ".models-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if err = os.Rename(f.Name(), s.path); err != nil {
+	if err = durable.WriteFile(s.path, data, 0600); err != nil {
 		return nil, err
 	}
 	s.models = next

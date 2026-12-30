@@ -15,7 +15,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -85,19 +84,19 @@ func StripTurnMarker(text string) (clean, marker string) {
 // Load locates and reads the transcript for a session. A missing file or empty
 // session id yields (nil, nil) so callers degrade to "live only" rather than
 // erroring.
-func Load(backend, sessionID, cwd string) ([]Item, error) {
-	items, _, err := LoadGeneration(backend, sessionID, cwd)
+func Load(backend, sessionID string) ([]Item, error) {
+	items, _, err := LoadGeneration(backend, sessionID)
 	return items, err
 }
 
 // LoadGeneration is Load plus the transcript's index generation, which changes
 // only when the file is re-indexed from zero, never on an append: a cache of
 // rows derived from earlier items stays valid while it is unchanged.
-func LoadGeneration(backend, sessionID, cwd string) ([]Item, uint64, error) {
+func LoadGeneration(backend, sessionID string) ([]Item, uint64, error) {
 	if sessionID == "" {
 		return nil, 0, nil
 	}
-	snap, err := sessionTranscript(backend, sessionID, cwd)
+	snap, err := sessionTranscript(backend, sessionID)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, nil
 	}
@@ -105,18 +104,18 @@ func LoadGeneration(backend, sessionID, cwd string) ([]Item, uint64, error) {
 }
 
 // Snapshot returns rendered items and the next complete physical event number.
-func Snapshot(backend, sessionID, cwd string) ([]Item, int64, error) {
+func Snapshot(backend, sessionID string) ([]Item, int64, error) {
 	if sessionID == "" {
 		return nil, 0, nil
 	}
-	snap, err := sessionTranscript(backend, sessionID, cwd)
+	snap, err := sessionTranscript(backend, sessionID)
 	return snap.items, int64(len(snap.ends)), err
 }
 
 // Indexed reports whether reading the session costs only what was appended since the last
 // read. It is true when there is no transcript to read.
-func Indexed(backend, sessionID, cwd string) bool {
-	path := locate(backend, sessionID, cwd)
+func Indexed(backend, sessionID string) bool {
+	path := runner.SessionFile(backend, sessionID)
 	if path == "" {
 		return true
 	}
@@ -124,18 +123,8 @@ func Indexed(backend, sessionID, cwd string) bool {
 	return ok && x.(*transcriptIndex).indexed.Load()
 }
 
-func locate(backend, sessionID, cwd string) string {
-	switch {
-	case sessionID == "":
-		return ""
-	case backend == "codex":
-		return runner.LocateCodexRollout(sessionID)
-	}
-	return locateClaude(sessionID, cwd)
-}
-
-func sessionTranscript(backend, sessionID, cwd string) (transcriptSnapshot, error) {
-	path := locate(backend, sessionID, cwd)
+func sessionTranscript(backend, sessionID string) (transcriptSnapshot, error) {
+	path := runner.SessionFile(backend, sessionID)
 	if path == "" {
 		return transcriptSnapshot{}, fmt.Errorf("%s transcript %s: %w", backend, sessionID, os.ErrNotExist)
 	}
@@ -155,14 +144,6 @@ type AuditSnapshot struct {
 	ContextWindow int
 }
 
-func TurnAuditSnapshot(backend, sessionID, cwd string, fromEvent int64) (AuditSnapshot, error) {
-	session, err := ReadAuditSession(backend, sessionID, cwd)
-	if err != nil {
-		return AuditSnapshot{}, err
-	}
-	return session.Turn(fromEvent)
-}
-
 // AuditSession is one immutable transcript snapshot used for binding, context,
 // and turn-trace construction.
 type AuditSession struct {
@@ -176,11 +157,11 @@ type AuditSession struct {
 	file os.FileInfo
 }
 
-func ReadAuditSession(backend, sessionID, cwd string) (*AuditSession, error) {
+func ReadAuditSession(backend, sessionID string) (*AuditSession, error) {
 	if sessionID == "" {
 		return nil, errors.New("backend session id is empty")
 	}
-	snap, err := sessionTranscript(backend, sessionID, cwd)
+	snap, err := sessionTranscript(backend, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -237,8 +218,8 @@ func (s *AuditSession) Turn(fromEvent int64) (AuditSnapshot, error) {
 // settings modal, and the messenger all take their context from here (via the stored
 // snapshot), so the number is identical on every surface. window is 0 for Claude (its
 // transcript carries none); the caller falls back to the stream-reported window.
-func LatestContext(backend, sessionID, cwd string) (used, window int) {
-	items, _ := Load(backend, sessionID, cwd)
+func LatestContext(backend, sessionID string) (used, window int) {
+	items, _ := Load(backend, sessionID)
 	return latestContext(items)
 }
 
@@ -254,8 +235,8 @@ func latestContext(items []Item) (used, window int) {
 // Stat returns the transcript file's mod time and size (zero values + ok=false when the session
 // has no file yet). It is a cheap change-detector: a caller that caches something derived from the
 // transcript (e.g. the UI unread-block count) can stat first and skip re-reading an unchanged file.
-func Stat(backend, sessionID, cwd string) (modTime time.Time, size int64, ok bool) {
-	path := locate(backend, sessionID, cwd)
+func Stat(backend, sessionID string) (modTime time.Time, size int64, ok bool) {
+	path := runner.SessionFile(backend, sessionID)
 	if path == "" {
 		return time.Time{}, 0, false
 	}
@@ -267,30 +248,6 @@ func Stat(backend, sessionID, cwd string) (modTime time.Time, size int64, ok boo
 }
 
 // ---- Claude transcript ----
-
-func locateClaude(sessionID, cwd string) string {
-	home, _ := os.UserHomeDir()
-	if home == "" {
-		return ""
-	}
-	// Fast path: Claude Code stores each session under a project dir whose name
-	// is the cwd with path punctuation flattened to '-'.
-	p := filepath.Join(home, ".claude", "projects", encodeProjectDir(cwd), sessionID+".jsonl")
-	if _, err := os.Stat(p); err == nil {
-		return p
-	}
-	// Robust fallback: the session id is globally unique, so find it in any
-	// project dir even if the cwd encoding does not match exactly.
-	matches, _ := filepath.Glob(filepath.Join(home, ".claude", "projects", "*", sessionID+".jsonl"))
-	if len(matches) > 0 {
-		return matches[0]
-	}
-	return ""
-}
-
-func encodeProjectDir(cwd string) string {
-	return strings.NewReplacer("/", "-", ".", "-", "_", "-").Replace(cwd)
-}
 
 type claudeParser struct {
 	items            []Item

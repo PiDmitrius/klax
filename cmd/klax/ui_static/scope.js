@@ -98,9 +98,12 @@ export function knownGroups(list){
 export const SCOPE_GLYPH = '<i class="scopeicon" aria-hidden="true"><i></i><i></i><i></i></i>';
 
 // showCount puts the number `n` into a count or hides it. On its way out it keeps the last number.
-export function showCount(el, n){
+export function showCount(el, n, inSight = () => true){
   const text = String(n);
-  if(n && el.textContent !== text) resize(el, "width", () => retext(el, text));
+  if(n && el.textContent !== text){
+    if(inSight()) resize(el, "width", () => retext(el, text));
+    else el.textContent = text;
+  }
   el.classList.toggle("hidden", !n);
 }
 

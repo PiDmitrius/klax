@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"github.com/PiDmitrius/klax/internal/durable"
 )
 
 // UserIdentity maps platform-specific IDs to a canonical user.
@@ -119,15 +121,15 @@ func Load() (*Config, error) {
 }
 
 func Save(c *Config) error {
-	dir := Dir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(normalize(c), "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "config.json"), data, 0600)
+	path := filepath.Join(Dir(), "config.json")
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target // a linked config stays a link
+	}
+	return durable.WriteFile(path, data, 0600)
 }
 
 func normalize(c *Config) *Config {

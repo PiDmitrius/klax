@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/ids"
 )
 
@@ -306,10 +307,6 @@ func (s *Store) Save() error {
 }
 
 func (s *Store) saveLocked() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
-	path := s.path
 	payload := struct {
 		Chats map[string]*ChatSessions  `json:"chats"`
 		Scope map[string]*ScopeDefaults `json:"scope_defaults,omitempty"`
@@ -328,30 +325,7 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".sessions-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return dir.Sync()
+	return durable.WriteFile(s.path, data, 0600)
 }
 
 func (s *Store) chat(chatID string) *ChatSessions {

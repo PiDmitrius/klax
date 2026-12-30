@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,8 +96,6 @@ func (d *daemon) enqueueToSessionOrigin(chatID, msgID, text, originalText string
 		d.sendMessage(chatID, msgID, "∅")
 		return false
 	}
-	draining := d.isDraining()
-
 	sk := d.sessionKey(chatID)
 	var sess *session.Session
 	if targetKlaxID != "" {
@@ -117,16 +116,36 @@ func (d *daemon) enqueueToSessionOrigin(chatID, msgID, text, originalText string
 		}
 	}
 	sr := d.getRunner(sk, sess.KlaxID)
+	run, err := d.accept(sr, queuedMsg{chatID: chatID, msgID: msgID, text: text, originalText: originalText, sessKey: sk, klaxID: sess.KlaxID, origin: origin}, attachments, nonce, admission)
+	if err != nil {
+		if admission != nil {
+			admission.err = err
+		}
+		if err.Code == "enqueue-failed" {
+			d.sendMessage(chatID, msgID, "❌ Не удалось сохранить сообщение, попробуйте снова.")
+		}
+		return false
+	}
+	d.broadcastSessions(sk) // the detector publishes the turn from the durable log
+	if run {
+		go d.processSessionQueue(sr)
+		go d.syncQueueNotices(sr)
+	}
+	return true
+}
+
+// accept records msg durably and puts it into its session's queue. There is nothing to run when it is
+// a repeated message, or one left to the replay after the restart. Nothing under acceptMu waits for a
+// messenger: the session's page and /abort would wait with it.
+func (d *daemon) accept(sr *sessionRunner, msg queuedMsg, attachments []attachment, nonce string, admission *sendAdmission) (run bool, failure *apiError) {
+	draining := d.isDraining()
 	sr.acceptMu.Lock()
 	defer sr.acceptMu.Unlock()
 	sr.mu.Lock()
 	closing := sr.closing
 	sr.mu.Unlock()
-	if closing || d.store.Get(sk, sess.KlaxID) == nil {
-		if admission != nil {
-			admission.err = apiFailure("session-deleted")
-		}
-		return false
+	if closing || d.store.Get(msg.sessKey, msg.klaxID) == nil {
+		return false, apiFailure("session-deleted")
 	}
 
 	// Durably accept the message BEFORE acking: write its files and append a fsynced
@@ -137,82 +156,121 @@ func (d *daemon) enqueueToSessionOrigin(chatID, msgID, text, originalText string
 	for _, a := range attachments {
 		readers = append(readers, sessfiles.NamedReader{Name: a.filename, R: bytes.NewReader(a.data)})
 	}
-	turnSeq, _, files, duplicate, acceptedAt, err := sr.store.EnqueueOrigin(chatID, msgID, nonce, text, originalText, readers, origin, admission != nil && admission.read)
+	turnSeq, _, files, duplicate, acceptedAt, err := sr.store.EnqueueOrigin(msg.chatID, msg.msgID, nonce, msg.text, msg.originalText, readers, msg.origin, admission != nil && admission.read)
 	if err != nil {
-		if admission != nil {
-			admission.err = apiFailure("enqueue-failed")
-		}
-		log.Printf("durable enqueue (%s/%s): %v", sk, sess.KlaxID, err)
-		d.sendMessage(chatID, msgID, "❌ Не удалось сохранить сообщение, попробуйте снова.")
-		return false
+		log.Printf("durable enqueue (%s/%s): %v", msg.sessKey, msg.klaxID, err)
+		return false, apiFailure("enqueue-failed")
 	}
 
 	sr.mu.Lock()
+	defer sr.mu.Unlock()
 	if sr.results == nil {
 		sr.results = make(map[int64]*turnWait)
 	}
-	completion := sr.results[turnSeq]
+	msg.completion = sr.results[turnSeq]
 	if !duplicate {
-		completion = newTurnWait()
-		sr.results[turnSeq] = completion
+		msg.completion = newTurnWait()
+		sr.results[turnSeq] = msg.completion
 	}
 	if admission != nil {
-		admission.completion = completion
+		admission.completion = msg.completion
 	}
-	sr.mu.Unlock()
-
-	// The enqueued turn is durable, so the live channel's detector publishes it from the durable
-	// log — a poke is all the UI needs; no separate user event.
-	emitEcho := func() { d.broadcastSessions(sk) }
-
+	if duplicate {
+		return false, nil
+	}
 	// Accept-during-drain: the message is persisted but NOT started here — startup
 	// replay re-enqueues it after the restart. No runner is launched, so there is no
 	// drainWg Add-after-Wait race. The user still sees it land in the UI.
-	if duplicate {
-		d.broadcastSessions(sk)
-		return true
-	}
 	if draining {
-		completion.fail("result-unavailable")
-		sr.mu.Lock()
+		msg.completion.fail("result-unavailable")
 		sr.pruneResultsLocked()
-		sr.mu.Unlock()
-		emitEcho()
-		return true
+		return false, nil
 	}
+	msg.turnSeq, msg.files, msg.acceptedAt = turnSeq, files, acceptedAt
+	// The UI streams independently, so only a messenger is told about the queue.
+	if sr.runner.IsBusy() && transportPrefix(msg.chatID) != uiPrefix {
+		msg.notice = newQueueNotice()
+	}
+	sr.queue = append(sr.queue, msg)
+	return true, nil
+}
 
+// queueNotice is the messenger message that shows a queued one its place and then becomes its
+// progress message. Its lock is held while the messenger answers, so it is never taken under
+// acceptMu or sr.mu.
+type queueNotice struct {
+	ctx      context.Context // ends when the message leaves the queue
+	end      context.CancelFunc
+	mu       sync.Mutex
+	id       string // "" until sent
+	text     string
+	activity uint64 // chat activity right after it was sent
+}
+
+func newQueueNotice() *queueNotice {
+	n := &queueNotice{}
+	n.ctx, n.end = context.WithCancel(context.Background())
+	return n
+}
+
+// take returns the notice's message and the chat activity right after it for a message that has left
+// the queue. A request under way is waited for, but not repeated.
+func (n *queueNotice) take() (id string, activity uint64) {
+	if n == nil {
+		return "", 0
+	}
+	n.end()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.id, n.activity
+}
+
+// syncQueueNotice shows a queued message its present place. One that has left the queue is not
+// touched: its notice belongs to whoever took it.
+func (d *daemon) syncQueueNotice(sr *sessionRunner, msg queuedMsg) {
+	n := msg.notice
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	sr.mu.Lock()
-	qm := queuedMsg{completion: completion, chatID: chatID, msgID: msgID, text: text, originalText: originalText, turnSeq: turnSeq, files: files, sessKey: sk, klaxID: sess.KlaxID, acceptedAt: acceptedAt, origin: origin}
-	busy := sr.runner.IsBusy()
-	// The "В очереди" notice is a messenger placeholder later reused as the progress
-	// message; the UI streams independently, so skip it there.
-	if busy && transportPrefix(chatID) != uiPrefix {
-		qlen := len(sr.queue) + 1 // +1 for this message being added
-		ctx, cancel := withDeliveryTimeout(context.Background())
-		res, err := d.performTransportOp(ctx, transportOp{
-			fullChatID: chatID,
-			replyTo:    msgID,
-			text:       fmt.Sprintf("⏳ В очереди: %d", qlen),
-			returnID:   true,
-			format:     "",
-		})
-		cancel()
-		if err == nil {
-			qm.progressID = res.messageID
-			qm.progressSeq = res.activity
-		}
-	}
-	sr.queue = append(sr.queue, qm)
+	place := slices.IndexFunc(sr.queue, func(m queuedMsg) bool { return m.turnSeq == msg.turnSeq }) + 1
 	sr.mu.Unlock()
-
-	emitEcho()
-
-	if busy {
-		return true
+	text := fmt.Sprintf("⏳ В очереди: %d", place)
+	if place == 0 || n.text == text {
+		return
 	}
+	ctx, cancel := withDeliveryTimeout(n.ctx)
+	defer cancel()
+	res, err := d.performTransportOp(ctx, transportOp{
+		fullChatID: msg.chatID,
+		messageID:  n.id,
+		replyTo:    msg.msgID,
+		text:       text,
+		returnID:   true,
+		format:     "",
+	})
+	if err != nil {
+		return
+	}
+	if n.id == "" {
+		n.id, n.activity = res.messageID, res.activity
+	}
+	n.text = text
+}
 
-	go d.processSessionQueue(sr)
-	return true
+// syncQueueNotices shows the waiting messages their places. It runs beside whatever has changed the
+// queue, one pass after another, so that the notices come to a chat in the order of the queue.
+func (d *daemon) syncQueueNotices(sr *sessionRunner) {
+	sr.noticesMu.Lock()
+	defer sr.noticesMu.Unlock()
+	sr.mu.Lock()
+	queue := slices.Clone(sr.queue)
+	sr.mu.Unlock()
+	for _, msg := range queue {
+		d.syncQueueNotice(sr, msg)
+	}
 }
 
 // replayDurableQueues runs once at startup, before transports begin polling (so the
@@ -228,9 +286,10 @@ func (d *daemon) replayDurableQueues() {
 		for _, sess := range cs.Sessions {
 			if sess.BackendID != "" {
 				backend := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
-				warm = append(warm, transcriptRef{sk, backend, sess.BackendID, sess.CWD})
+				warm = append(warm, transcriptRef{sk, backend, sess.BackendID})
 			}
 			sr := d.getRunner(sk, sess.KlaxID)
+			sr.store.RemoveTemps()
 			reenq, recovered, err := sr.store.Replay()
 			if err != nil {
 				log.Printf("durable replay (%s/%s): %v", sk, sess.KlaxID, err)
@@ -243,7 +302,7 @@ func (d *daemon) replayDurableQueues() {
 			if turns, err := sr.store.InboundLog(); err != nil {
 				log.Printf("durable replay queue (%s/%s): %v", sk, sess.KlaxID, err)
 			} else {
-				repair = append(repair, bindingRepairs(sk, sess.KlaxID, sess.CWD, turns)...)
+				repair = append(repair, bindingRepairs(sk, sess.KlaxID, turns)...)
 			}
 			if len(reenq) == 0 {
 				d.dropRunner(sk, sess.KlaxID) // no pending work — don't keep the runner
@@ -269,7 +328,7 @@ func (d *daemon) replayDurableQueues() {
 	go d.warmTranscripts(warm...) // so the first UI request does not wait for its session
 }
 
-type transcriptRef struct{ sk, backend, session, cwd string }
+type transcriptRef struct{ sk, backend, session string }
 
 // transcriptWarmer indexes transcripts nobody waits for, one at a time, smallest first.
 type transcriptWarmer struct {
@@ -288,7 +347,7 @@ func (d *daemon) warmTranscripts(refs ...transcriptRef) {
 	}
 	for _, ref := range refs {
 		if _, ok := w.pending[ref]; !ok {
-			_, w.pending[ref], _ = history.Stat(ref.backend, ref.session, ref.cwd)
+			_, w.pending[ref], _ = history.Stat(ref.backend, ref.session)
 		}
 	}
 	if idle && len(w.pending) > 0 {
@@ -309,7 +368,7 @@ func (d *daemon) runWarmer() {
 			}
 		}
 		w.mu.Unlock()
-		_, err := history.Load(next.backend, next.session, next.cwd)
+		_, err := history.Load(next.backend, next.session)
 		w.mu.Lock()
 		delete(w.pending, next)
 		if err != nil {
@@ -357,15 +416,9 @@ func (d *daemon) processSessionQueue(sr *sessionRunner) {
 		msg := sr.queue[0]
 		sr.queue = sr.queue[1:]
 		lastSK = msg.sessKey
-		// An independent copy, not a reslice of sr.queue's backing array — the
-		// notify below runs after unlock, so aliasing it would race with a
-		// concurrent enqueue appending to the same array (see clearSessionQueue,
-		// which copies for the same reason).
-		remaining := append([]queuedMsg(nil), sr.queue...)
 		sr.mu.Unlock()
-
-		d.notifyQueuePositions(remaining)
 		sr.acceptMu.Unlock()
+		go d.syncQueueNotices(sr)
 
 		// A message just left the queue to run — refresh the queue depth.
 		d.broadcastSessions(msg.sessKey)
@@ -374,27 +427,6 @@ func (d *daemon) processSessionQueue(sr *sessionRunner) {
 		sr.mu.Lock()
 		sr.pruneResultsLocked()
 		sr.mu.Unlock()
-	}
-}
-
-// notifyQueuePositions edits each remaining queued message's "В очереди: N"
-// placeholder to reflect its new position after one message left the queue to
-// run. remaining must be an independent copy (see the caller), not a live
-// reslice of a sessionRunner's queue.
-func (d *daemon) notifyQueuePositions(remaining []queuedMsg) {
-	for i, qm := range remaining {
-		if qm.progressID == "" {
-			continue
-		}
-		ctx, cancel := withDeliveryTimeout(context.Background())
-		_, _ = d.performTransportOp(ctx, transportOp{
-			fullChatID: qm.chatID,
-			messageID:  qm.progressID,
-			replyTo:    qm.msgID,
-			text:       fmt.Sprintf("⏳ В очереди: %d", i+1),
-			format:     "",
-		})
-		cancel()
 	}
 }
 
@@ -462,7 +494,7 @@ func (d *daemon) abortSession(sk string, klaxID string, closing bool) bool {
 	if cancelFn != nil {
 		cancelFn()
 	}
-	d.abortQueuedMessages(queued)
+	go d.abortQueuedMessages(queued)
 	d.broadcastSessions(sk)
 	return hasWork
 }
@@ -497,12 +529,11 @@ func (d *daemon) cancelQueued(sk, klaxID string, seq int64) (found bool, err err
 			break
 		}
 	}
-	remaining := append([]queuedMsg(nil), sr.queue...)
 	sr.pruneResultsLocked()
 	sr.mu.Unlock()
 	qm.completion.fail(turnErrCancelled)
-	d.markQueuedMessages([]queuedMsg{qm}, "❌ Отменено.")
-	d.notifyQueuePositions(remaining)
+	go d.markQueuedMessages([]queuedMsg{qm}, "❌ Отменено.")
+	go d.syncQueueNotices(sr)
 	d.broadcastSessions(sk)
 	return true, nil
 }
@@ -511,29 +542,26 @@ func (d *daemon) abortQueuedMessages(msgs []queuedMsg) {
 	d.markQueuedMessages(msgs, "❌ Прервано.")
 }
 
-// markQueuedMessages rewrites the messenger "В очереди" placeholders of dropped messages.
+// markQueuedMessages rewrites the notices of messages that have left the queue.
 func (d *daemon) markQueuedMessages(msgs []queuedMsg, text string) {
 	for _, qm := range msgs {
-		if qm.progressID == "" {
+		id, _ := qm.notice.take()
+		if id == "" {
 			continue
 		}
 		ctx, cancel := withDeliveryTimeout(context.Background())
 		_, err := d.performTransportOp(ctx, transportOp{
 			fullChatID: qm.chatID,
-			messageID:  qm.progressID,
+			messageID:  id,
 			replyTo:    qm.msgID,
 			text:       text,
 			format:     "",
 		})
 		cancel()
 		if err != nil {
-			log.Printf("failed to mark dropped queued message: %v", err)
+			log.Printf("failed to rewrite a queue notice: %v", err)
 		}
 	}
-}
-
-func (d *daemon) shouldReuseQueuedProgress(msg queuedMsg) bool {
-	return msg.progressID != "" && msg.progressSeq != 0 && d.chatActivity(msg.chatID) == msg.progressSeq
 }
 
 func (d *daemon) runBackend(msg queuedMsg) {
@@ -618,7 +646,7 @@ func (d *daemon) runBackend(msg queuedMsg) {
 	}
 	fromEvent := int64(0)
 	if sess.BackendID != "" {
-		if _, cursor, snapErr := history.Snapshot(backend.Name(), sess.BackendID, sess.CWD); snapErr != nil {
+		if _, cursor, snapErr := history.Snapshot(backend.Name(), sess.BackendID); snapErr != nil {
 			log.Printf("transcript cursor (%s/%s): %v", sk, sess.KlaxID, snapErr)
 			if mErr := sr.store.MarkErr(msg.turnSeq, turnErrRunStartFailed, 0); mErr != nil && !errors.Is(mErr, sessfiles.ErrRemoved) {
 				log.Printf("durable MarkErr (%s/%s): %v", sk, sess.KlaxID, mErr)
@@ -642,7 +670,7 @@ func (d *daemon) runBackend(msg queuedMsg) {
 	if sess.BackendID != "" {
 		// This durable cursor closes the preceding run's interval; reconcile it
 		// before the backend can append this turn's record.
-		d.reconcileBindings(sk, sess.KlaxID, backend.Name(), sess.BackendID, sess.CWD)
+		d.reconcileBindings(sk, sess.KlaxID, backend.Name(), sess.BackendID)
 	}
 	// enq→run is now durable — poke so the tab flips "queued"→"processing" immediately. The turn
 	// has no answer block yet (the backend may "think" for seconds), and the delivery-creation poke
@@ -721,9 +749,9 @@ func (d *daemon) runBackend(msg queuedMsg) {
 		default:
 		}
 		d.uiPoke(uiUserForKey(sk)) // transcript now addressable → let the live channel pick up first-turn content
-		d.reconcileBindings(sk, sess.KlaxID, backend.Name(), id, sess.CWD)
+		d.reconcileBindings(sk, sess.KlaxID, backend.Name(), id)
 	}
-	go d.watchRunTranscript(watchStop, idKnown, backend.Name(), sess.CWD, sk, sess.KlaxID, sess.BackendID)
+	go d.watchRunTranscript(watchStop, idKnown, backend.Name(), sk, sess.KlaxID, sess.BackendID)
 
 	result := sr.runner.Run(ctx, backend, runner.RunOptions{
 		Prompt:                    prompt,
@@ -748,7 +776,7 @@ func (d *daemon) runBackend(msg queuedMsg) {
 	var auditSession *history.AuditSession
 	if auditTurn != nil && effBindID != "" {
 		var snapshotErr error
-		auditSession, snapshotErr = history.ReadAuditSession(backend.Name(), effBindID, sess.CWD)
+		auditSession, snapshotErr = history.ReadAuditSession(backend.Name(), effBindID)
 		if snapshotErr != nil {
 			log.Printf("audit transcript snapshot (%s/%s): %v", sk, sess.KlaxID, snapshotErr)
 		} else {
@@ -756,7 +784,7 @@ func (d *daemon) runBackend(msg queuedMsg) {
 		}
 	}
 	if auditSession == nil {
-		d.reconcileBindings(sk, sess.KlaxID, backend.Name(), effBindID, sess.CWD)
+		d.reconcileBindings(sk, sess.KlaxID, backend.Name(), effBindID)
 	}
 
 	// The context snapshot comes from the SAME source the timeline draws — the transcript's
@@ -781,7 +809,7 @@ func (d *daemon) runBackend(msg queuedMsg) {
 	if result.Error == nil {
 		ctxUsed, ctxWindow = traceCtxUsed, traceCtxWindow
 		if auditSession == nil {
-			ctxUsed, ctxWindow = history.LatestContext(backend.Name(), effID, sess.CWD)
+			ctxUsed, ctxWindow = history.LatestContext(backend.Name(), effID)
 		}
 		if ctxWindow == 0 {
 			ctxWindow = result.Usage.ContextWindow

@@ -19,10 +19,9 @@ import (
 // KLAX_CONFIG_DIR to a fresh t.TempDir(): several code paths reachable from
 // commands (e.g. /groups on -> saveGroupChats -> config.Save) write straight
 // to config.Dir()/config.json with no injected override, so without this a
-// test exercising them clobbers the real ~/.config/klax/config.json on
-// whatever host runs `go test` — which happened for real and took down the
-// live klax service (2026-07-16). Every caller must pass its *testing.T so
-// t.Setenv can register the restore-on-cleanup.
+// test exercising them clobbers the config of whatever host runs `go test`.
+// Every caller must pass its *testing.T so t.Setenv can register the
+// restore-on-cleanup.
 func newTestDaemon(t *testing.T) *daemon {
 	t.Setenv("KLAX_CONFIG_DIR", t.TempDir())
 	data, err := json.Marshal(map[string][]modelcatalog.Model{"codex": {{Value: "gpt-5.6-sol", Label: "gpt-5.6-sol", Default: true, ThinkLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"}}}})

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { crossfade, flow, turn } from "./motion.js";
+import { crossfade, flow, places, sight, slide, turn } from "./motion.js";
 
 // An animation under way: `end` finishes it.
 function play(options = {}){
@@ -71,4 +71,22 @@ test("a crossfade turns back on another press and gives way to the next one", as
     await Promise.all([second, view]);
     assert.deepEqual([done.slice(2), listeners.size], [["dark", "groups"], 0]);
   } finally { delete globalThis.document; }
+});
+
+test("an element slides only where a part of its way is on the screen", t => {
+  Object.assign(globalThis, { document: { getAnimations: () => [] }, innerWidth: 300, innerHeight: 80 });
+  t.after(() => { for(const name of ["document", "innerWidth", "innerHeight"]) delete globalThis[name]; });
+  const box = (top, height) => ({ left: 0, top, right: 50, bottom: top + height, width: 50 });
+  const list = { getBoundingClientRect: () => box(10, 90) }; // the window cuts its last 20 px off
+  const ways = [[-40, -20], [-20, 0], [30, 50], [60, 90], [80, 100], [-40, 120]], slid = [];
+  const rows = ways.map(([from]) => {
+    const row = { parentNode: list, isConnected: true, top: from, getBoundingClientRect: () => box(row.top, 20), animate: () => slid.push(row) };
+    return row;
+  });
+  const seen = places(rows);
+  rows.forEach((row, i) => { row.top = ways[i][1]; });
+  const inSight = sight(list, seen);
+  slide(seen, inSight);
+  assert.deepEqual(slid.map(row => rows.indexOf(row)), [1, 2, 3, 5]);
+  assert.deepEqual(rows.filter(row => inSight(row)).map(row => rows.indexOf(row)), [2, 3]); // where it has been, a change shows
 });

@@ -1,5 +1,6 @@
 // motion.js for sources executed without a page: every change is at its end at once.
 export const MOTION_MS = 0;
+export const sight = () => () => true;
 export const places = els => els.map(el => ({el, x: 0, y: 0, width: 0}));
 export function slide(){}
 export function move(el, list, at){ list.insertBefore(el, at); }

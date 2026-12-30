@@ -37,9 +37,10 @@ import (
 // sessionRunner holds a per-session runner and message queue.
 // Different sessions run Claude in parallel; within a session, messages are serialized.
 type sessionRunner struct {
-	runner   *runner.Runner
-	acceptMu sync.Mutex          // serializes acceptance, boundary registration, dequeue and queue clearing/cancellation
-	results  map[int64]*turnWait // guarded by mu
+	runner    *runner.Runner
+	acceptMu  sync.Mutex          // serializes acceptance, boundary registration, dequeue and queue clearing/cancellation
+	noticesMu sync.Mutex          // held for a pass of syncQueueNotices, so never taken under the other locks
+	results   map[int64]*turnWait // guarded by mu
 	// store is the per-session durable store (files + queue.jsonl). One instance
 	// per (sessionKey, klaxID), owned here so its lock is a true per-session
 	// singleton — distinct from sr.mu and never held across a runner wait.
@@ -447,8 +448,7 @@ type queuedMsg struct {
 	msgID        string // user's message ID (for replyTo)
 	text         string
 	originalText string
-	progressID   string // ID of "В очереди" message to reuse as progress
-	progressSeq  uint64 // chat activity right after the queue message was created
+	notice       *queueNotice // nil when the message came from the web UI or did not have to wait
 	// Durable-queue references (the bytes live in the session's durable store, not
 	// here): turnSeq is the queue/turn id, files are stored names under files/, and
 	turnSeq int64
@@ -1753,6 +1753,7 @@ func (d *daemon) disableGroupChat(chatID string) {
 
 func (d *daemon) saveGroupChats() {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	keys := make([]string, 0, len(d.groupChats))
 	for id := range d.groupChats {
 		keys = append(keys, id)
@@ -1770,7 +1771,6 @@ func (d *daemon) saveGroupChats() {
 		}
 		list = append(list, gc)
 	}
-	d.mu.Unlock()
 	d.cfg.GroupChats = list
 	if err := config.Save(d.cfg); err != nil {
 		log.Printf("save config: %v", err)

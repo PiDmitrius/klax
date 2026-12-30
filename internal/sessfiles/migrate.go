@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/ids"
 	"github.com/PiDmitrius/klax/internal/session"
 )
@@ -102,7 +103,7 @@ func MigrateStore() error {
 	default:
 		mapping = newMapping(old)
 		buf, _ := json.MarshalIndent(mapping, "", "  ")
-		if err := writeDurable(journal, buf); err != nil {
+		if err := durable.WriteFile(journal, buf, 0600); err != nil {
 			return fmt.Errorf("migrate: write %s: %w", journal, err)
 		}
 	}
@@ -118,14 +119,14 @@ func MigrateStore() error {
 		if err != nil {
 			return err
 		}
-		if err := writeDurable(storePath, buf); err != nil {
+		if err := durable.WriteFile(storePath, buf, 0600); err != nil {
 			return fmt.Errorf("migrate: write sessions.json: %w", err)
 		}
 	}
 	if err := os.Rename(journal, filepath.Join(dir, "sessions.migrated.json")); err != nil {
 		return err
 	}
-	return fsyncDir(dir)
+	return durable.SyncDir(dir)
 }
 
 func newMapping(old legacyStore) map[string][]migratedSession {
@@ -179,7 +180,7 @@ func migrateDirs(mapping map[string][]migratedSession) error {
 			}
 		}
 		if moved {
-			if err := fsyncDir(parent); err != nil {
+			if err := durable.SyncDir(parent); err != nil {
 				return err
 			}
 		}
@@ -202,10 +203,10 @@ func migrateQueues(mapping map[string][]migratedSession) error {
 				return err
 			}
 			if out, changed := renameQueueKeys(data); changed {
-				if err := writeDurable(path, out); err != nil {
+				if err := durable.WriteFile(path, out, 0600); err != nil {
 					return fmt.Errorf("migrate: rewrite %s: %w", path, err)
 				}
-			} else if err := fsyncDir(dir); err != nil {
+			} else if err := durable.SyncDir(dir); err != nil {
 				return err
 			}
 		}
@@ -285,33 +286,4 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 		Chats map[string]*session.ChatSessions  `json:"chats"`
 		Scope map[string]*session.ScopeDefaults `json:"scope_defaults,omitempty"`
 	}{chats, scope}
-}
-
-// writeDurable replaces path atomically: temp file → fsync → rename → fsync of the directory.
-func writeDurable(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".migrate-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(f.Name(), 0600); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return fsyncDir(dir)
 }

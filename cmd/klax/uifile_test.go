@@ -62,7 +62,12 @@ func TestHandleFileUsesDisplayNameForDownload(t *testing.T) {
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
 	sess := d.store.New("user:alice", "one", cwd, session.ScopeDefaults{})
 	store := sessfiles.Open("user:alice", sess.KlaxID)
-	stored, _, err := store.Adopt(filepath.Base(src), src)
+	file, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	stored, _, err := store.Adopt(file)
 	if err != nil {
 		t.Fatal(err)
 	}

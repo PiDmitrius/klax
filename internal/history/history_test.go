@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestTurnAuditSnapshotUsesBoundRecordAndExactBytes(t *testing.T) {
+func TestAuditSessionTurnUsesBoundRecordAndExactBytes(t *testing.T) {
 	lines := []string{
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"previous"}]}}`,
 		`{"type":"user","message":{"content":"current"}}`,
@@ -112,8 +112,7 @@ func TestLatestContextUsesLastAssistantUsage(t *testing.T) {
 	// reported usage (input+cache_read+cache_creation). Earlier messages must not win.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	cwd := "/tmp/proj"
-	dir := filepath.Join(home, ".claude", "projects", encodeProjectDir(cwd))
+	dir := filepath.Join(home, ".claude", "projects", "-tmp-proj")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +121,7 @@ func TestLatestContextUsesLastAssistantUsage(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sess-1.jsonl"), []byte(data), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	used, window := LatestContext("claude", "sess-1", cwd)
+	used, window := LatestContext("claude", "sess-1")
 	if used != 208 || window != 0 { // 20+180+8; Claude transcript carries no window
 		t.Fatalf("LatestContext = %d/%d, want 208/0", used, window)
 	}
@@ -414,12 +413,6 @@ func TestReadCodexHistoryToolLabels(t *testing.T) {
 	}
 	if tc := items[10].Tools[0]; tc.Name != "Wait" || tc.Label != "⏳ Wait" {
 		t.Fatalf("wait tool label = %+v", tc)
-	}
-}
-
-func TestEncodeProjectDir(t *testing.T) {
-	if got := encodeProjectDir("/home/alice"); got != "-home-alice" {
-		t.Fatalf("encodeProjectDir = %q, want -home-alice", got)
 	}
 }
 

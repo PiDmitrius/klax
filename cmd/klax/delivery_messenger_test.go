@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/runner"
 )
@@ -79,13 +80,13 @@ func TestMessengerDeliveryReusedQueuedProgressKeepsReplyToOnEdit(t *testing.T) {
 	tp := &fakeTransport{}
 	d := newTestDeliveryDaemon(tp)
 	seq := d.bumpChatActivity("tg:1")
-	msg := queuedMsg{chatID: "tg:1", msgID: "100", progressID: "queued-1", progressSeq: seq, sessKey: "user:x", klaxID: "s1"}
+	msg := queuedMsg{chatID: "tg:1", msgID: "100", notice: sentNotice("queued-1", "", seq), sessKey: "user:x", klaxID: "s1"}
 
 	del := d.newMessengerDelivery(context.Background(), msg, true)
 	del.Final(runner.RunResult{Text: "pong"})
 
-	if tp.editCalls == 0 {
-		t.Fatalf("expected the answer to be delivered via an edit, got 0 edits")
+	if tp.editCalls == 0 || tp.sendCalls != 0 {
+		t.Fatalf("answer not delivered in the queued placeholder: %d edits, %d new messages", tp.editCalls, tp.sendCalls)
 	}
 	for _, call := range tp.editLog {
 		if call.message != "queued-1" {
@@ -102,25 +103,20 @@ func TestMessengerDeliveryReusedQueuedProgressKeepsReplyToOnEdit(t *testing.T) {
 // (pointing at the new answer below). That redirect is itself an edit of a
 // message that was created as a reply, so it must resend replyTo too.
 func TestMessengerDeliveryRedirectMarkerKeepsReplyTo(t *testing.T) {
-	tp := &fakeTransport{}
-	d := newTestDeliveryDaemon(tp)
+	edits := make(chan fakeEditCall, 1)
+	d := newTestDeliveryDaemon(&fakeTransport{onEdit: func(call fakeEditCall) { edits <- call }})
 	seq := d.bumpChatActivity("tg:1")
 	d.bumpChatActivity("tg:1") // more activity since queueing -> reuse condition fails
-	msg := queuedMsg{chatID: "tg:1", msgID: "100", progressID: "queued-1", progressSeq: seq, sessKey: "user:x", klaxID: "s1"}
+	msg := queuedMsg{chatID: "tg:1", msgID: "100", notice: sentNotice("queued-1", "", seq), sessKey: "user:x", klaxID: "s1"}
 
-	d.newMessengerDelivery(context.Background(), msg, true)
+	defer d.newMessengerDelivery(context.Background(), msg, true).Close()
 
-	var found bool
-	for _, call := range tp.editLog {
-		if call.text != "↓" {
-			continue
+	select {
+	case call := <-edits:
+		if want := (fakeEditCall{chatID: "1", message: "queued-1", text: "↓", replyTo: "100"}); call != want {
+			t.Errorf("redirect marker = %+v, want %+v", call, want)
 		}
-		found = true
-		if call.replyTo != "100" {
-			t.Errorf("redirect marker edit lost replyTo, got %q", call.replyTo)
-		}
-	}
-	if !found {
+	case <-time.After(5 * time.Second):
 		t.Fatal("expected a redirect-marker (\"↓\") edit for the unused queued placeholder")
 	}
 }
@@ -134,7 +130,7 @@ func TestMessengerDeliveryFinalSurvivesCancelledRunCtx(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	del := d.newMessengerDelivery(ctx, msg, true)
-	cancel() // simulate /abort after the placeholder exists
+	cancel() // simulate /abort at the start of the run
 
 	del.Final(runner.RunResult{Error: context.Canceled})
 

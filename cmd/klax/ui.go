@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -40,7 +41,7 @@ var uiPollHold = timing.PollHold
 // inactivity deadline, so a connection that died without closing is noticed within that deadline.
 var uiPollBeat = timing.PollBeat
 
-const uiFileLinkRetry = timing.RetryMax
+const uiDegradedRetry = timing.RetryMax
 
 // uiMaxInflightPerUser bounds concurrently-held polls per user — cheap hygiene
 // against a buggy client loop or an abusive token. Excess polls get 429 + client backoff.
@@ -102,7 +103,7 @@ type sessionModel struct {
 }
 
 type readModelEntry struct {
-	tMtime   time.Time
+	tMtime   time.Time // zero without a transcript
 	tSize    int64
 	qMtime   time.Time
 	qSize    int64
@@ -110,9 +111,13 @@ type readModelEntry struct {
 	model    sessionModel
 	memo     map[rowKey]uiTurn
 	gen      uint64 // transcript index generation the memo was built from
-	degraded bool   // a file link's outcome could not be recorded; rebuilt once uiFileLinkRetry has passed
+	degraded bool   // no transcript, or not the final outcome of every file link
 	builtAt  time.Time
+	asides   uint64 // uiHub.asides when it was built
 }
+
+// uiLinkKey names a file link of a session (outboundKey).
+type uiLinkKey struct{ sk, klaxID, link string }
 
 type uiHub struct {
 	mu        sync.Mutex
@@ -122,9 +127,12 @@ type uiHub struct {
 	users     map[string]*uiUserSync
 	polls     map[*uiPoll]struct{}
 	pollsWake chan struct{}
-	rmMu      sync.Mutex // guards rm and rmBuild (separate from mu — off the poll hot path)
+	rmMu      sync.Mutex // guards the fields below (separate from mu — off the poll hot path)
 	rm        map[uiUnreadKey]readModelEntry
 	rmBuild   uint64
+	aside     map[uiLinkKey]linkState // linked files being stored aside; linksRetry when that failed without a record
+	asides    uint64                  // counts the changes of aside
+	asideMu   sync.Mutex              // held while a file is stored aside
 }
 
 func newUIHub() *uiHub {
@@ -135,7 +143,26 @@ func newUIHub() *uiHub {
 		polls:     make(map[*uiPoll]struct{}),
 		pollsWake: make(chan struct{}),
 		rm:        make(map[uiUnreadKey]readModelEntry),
+		aside:     make(map[uiLinkKey]linkState),
 	}
+}
+
+// linkAside is linksFinal for a link that has nothing stored aside or already has a record of it.
+func (h *uiHub) linkAside(link uiLinkKey) linkState {
+	h.rmMu.Lock()
+	defer h.rmMu.Unlock()
+	return h.aside[link]
+}
+
+func (h *uiHub) setLinkAside(link uiLinkKey, state linkState) {
+	h.rmMu.Lock()
+	defer h.rmMu.Unlock()
+	if state == linksFinal {
+		delete(h.aside, link)
+	} else {
+		h.aside[link] = state
+	}
+	h.asides++
 }
 
 // waitChan returns the per-user wake channel, creating it if absent. A poll grabs this BEFORE
@@ -305,31 +332,39 @@ func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, models
 // rows the client renders — and the build they come from. It is a stat-keyed MEMOIZATION of
 // buildReadModel, not a delivery channel: the key is the (mtime,size) of the transcript and of the
 // queue plus busy, and a change of it rebuilds once, reusing the rows of turns it did not touch
-// (rowMemo). A build whose file link outcome could not be recorded is retried once uiFileLinkRetry
-// has passed. ok is false, and nothing is cached, when the history could not be read or is not
-// indexed yet: every session of a user is built in one pass, which must not wait for one.
+// (rowMemo). A build that lacked something is repeated once uiDegradedRetry has passed, and when a
+// linked file has been stored aside. ok is false, and nothing is cached, when the history could not
+// be read or is not indexed yet: every session of a user is built in one pass, which must not wait
+// for one.
 func (d *daemon) readModelBuild(sk string, sess *session.Session) (sessionModel, bool) {
 	st := d.sessionStore(sk, sess.KlaxID)
 	if st == nil {
 		return sessionModel{}, false
 	}
 	backend := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
-	tm, ts, _ := history.Stat(backend, sess.BackendID, sess.CWD)
 	qm, qs := st.QueueStat()
 	busy := d.isSessionBusy(sk, sess.KlaxID)
 	key := uiUnreadKey{sk: sk, klaxID: sess.KlaxID}
 	var prev readModelEntry
+	var hit bool
+	var asides uint64
 	if d.uiHub != nil {
 		h := d.uiHub
 		h.rmMu.Lock()
-		e, hit := h.rm[key]
-		if hit && e.tSize == ts && e.tMtime.Equal(tm) && e.qSize == qs && e.qMtime.Equal(qm) && e.busy == busy &&
-			!(e.degraded && time.Since(e.builtAt) >= uiFileLinkRetry) {
-			h.rmMu.Unlock()
-			return e.model, true
-		}
-		prev = e
+		prev, hit = h.rm[key]
+		asides = h.asides
 		h.rmMu.Unlock()
+	}
+	hit = hit && prev.qSize == qs && prev.qMtime.Equal(qm) && prev.busy == busy &&
+		!(prev.degraded && (prev.asides != asides || time.Since(prev.builtAt) >= uiDegradedRetry))
+	// Only a run writes a transcript, and a run changes the queue: an idle session that had none
+	// is not searched for one on every pass.
+	if hit && !busy && prev.tMtime.IsZero() {
+		return prev.model, true
+	}
+	tm, ts, found := history.Stat(backend, sess.BackendID)
+	if hit && prev.tSize == ts && prev.tMtime.Equal(tm) {
+		return prev.model, true
 	}
 	queueTurns, activity, err := st.InboundSnapshot()
 	if err != nil {
@@ -338,11 +373,11 @@ func (d *daemon) readModelBuild(sk string, sess *session.Session) (sessionModel,
 	}
 	// The queue already knows the activity while the transcript is indexing.
 	prev.model.lastActivity = max(prev.model.lastActivity, activity)
-	if !history.Indexed(backend, sess.BackendID, sess.CWD) {
-		d.warmTranscripts(transcriptRef{sk, backend, sess.BackendID, sess.CWD})
+	if !history.Indexed(backend, sess.BackendID) {
+		d.warmTranscripts(transcriptRef{sk, backend, sess.BackendID})
 		return prev.model, false
 	}
-	items, gen, err := history.LoadGeneration(backend, sess.BackendID, sess.CWD)
+	items, gen, err := history.LoadGeneration(backend, sess.BackendID)
 	if err != nil {
 		log.Printf("ui: transcript load (%s/%s): %v", sk, sess.KlaxID, err)
 		return prev.model, false
@@ -359,7 +394,7 @@ func (d *daemon) readModelBuild(sk string, sess *session.Session) (sessionModel,
 		h.rmBuild++
 		model.build = h.rmBuild
 		h.rm[key] = readModelEntry{tMtime: tm, tSize: ts, qMtime: qm, qSize: qs, busy: busy, model: model,
-			memo: memo.next, gen: gen, degraded: memo.degraded, builtAt: time.Now()}
+			memo: memo.next, gen: gen, degraded: memo.degraded || !found && sess.BackendID != "", builtAt: time.Now(), asides: asides}
 		h.rmMu.Unlock()
 	}
 	return model, true
@@ -380,7 +415,7 @@ func (d *daemon) dropReadModel(sk string, klaxID string) {
 // follows (klax does not own the transcript write, and a stdout event can precede the file append).
 // A brand-new session has no transcript address (id) at run start, so it waits for idKnown first.
 // Polls history.Stat on a short tick until stop is closed (the run returns). No-op when UI is off.
-func (d *daemon) watchRunTranscript(stop <-chan struct{}, idKnown <-chan string, backendName, cwd, sk string, klaxID string, initialID string) {
+func (d *daemon) watchRunTranscript(stop <-chan struct{}, idKnown <-chan string, backendName, sk string, klaxID string, initialID string) {
 	if d.uiHub == nil {
 		return
 	}
@@ -402,9 +437,9 @@ func (d *daemon) watchRunTranscript(stop <-chan struct{}, idKnown <-chan string,
 		case <-stop:
 			return
 		case <-ticker.C:
-			if m, s, ok := history.Stat(backendName, id, cwd); ok && (s != lastS || !m.Equal(lastM)) {
+			if m, s, ok := history.Stat(backendName, id); ok && (s != lastS || !m.Equal(lastM)) {
 				lastM, lastS = m, s
-				d.reconcileBindings(sk, klaxID, backendName, id, cwd)
+				d.reconcileBindings(sk, klaxID, backendName, id)
 				d.uiPoke(user)
 			}
 		}
@@ -1032,9 +1067,16 @@ func (s *uiServer) handleEmoji(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "font/woff2")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	_, _ = w.Write(data)
+	serveAsset(w, r, "font/woff2", "public, max-age=31536000, immutable", data)
+}
+
+// serveAsset serves a part of the page. A browser that asks whether its copy is still good gets no
+// body for the same content.
+func serveAsset(w http.ResponseWriter, r *http.Request, contentType, cacheControl string, data []byte) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, sha256.Sum256(data)))
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 
 // handleSPA serves the single-page app shell at "/" and the SPA's ES modules / stylesheet
@@ -1042,7 +1084,7 @@ func (s *uiServer) handleEmoji(w http.ResponseWriter, r *http.Request) {
 // reach here. Any other path 404s (no SPA-deep-link routing — the UI is one page).
 func (s *uiServer) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/manifest.webmanifest" {
-		s.serveManifest(w)
+		s.serveManifest(w, r)
 		return
 	}
 	if p := r.URL.Path; strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".css") || strings.HasSuffix(p, ".png") {
@@ -1063,16 +1105,13 @@ func (s *uiServer) handleSPA(w http.ResponseWriter, r *http.Request) {
 		"attach_bytes": maxAttachBytes,
 	})
 	page = bytes.ReplaceAll(page, []byte("__KLAX_REQUEST_POLICY__"), policy)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(page)
+	serveAsset(w, r, "text/html; charset=utf-8", "no-cache", page)
 }
 
-func (s *uiServer) serveManifest(w http.ResponseWriter) {
+func (s *uiServer) serveManifest(w http.ResponseWriter, r *http.Request) {
 	title, _ := json.Marshal(s.d.cfg.GetUITitle())
 	data := bytes.ReplaceAll(manifestJSON, []byte("__KLAX_UI_TITLE_JSON__"), title)
-	w.Header().Set("Content-Type", "application/manifest+json")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	_, _ = w.Write(data)
+	serveAsset(w, r, "application/manifest+json", "public, max-age=3600", data)
 }
 
 // serveModule serves one SPA ES module / stylesheet from the embedded ui_static dir. The
@@ -1098,7 +1137,5 @@ func (s *uiServer) serveModule(w http.ResponseWriter, r *http.Request, p string)
 		ct = "image/png"
 		cacheControl = "public, max-age=31536000, immutable"
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", cacheControl)
-	_, _ = w.Write(data)
+	serveAsset(w, r, ct, cacheControl, data)
 }

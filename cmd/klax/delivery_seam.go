@@ -31,9 +31,8 @@ type Delivery interface {
 	Close()
 }
 
-// teeDelivery forwards one turn's stream to two deliveries (a messenger chat AND
-// the web-UI mirror). Both Progress/Final/Close run in order; each is itself
-// non-blocking (messenger hands to a worker, UI emits to the per-user ring).
+// teeDelivery forwards one turn's stream to two deliveries, the web-UI mirror
+// and a messenger chat, in this order: a messenger's Final waits for its answer.
 type teeDelivery struct{ a, b Delivery }
 
 func (t teeDelivery) Progress(ev runner.ProgressEvent) { t.a.Progress(ev); t.b.Progress(ev) }
@@ -54,7 +53,7 @@ func (d *daemon) deliveryFor(ctx context.Context, msg queuedMsg, verbose bool) D
 	}
 	md := d.newMessengerDelivery(ctx, msg, verbose)
 	if d.uiHub != nil && uiUserForKey(msg.sessKey) != "" {
-		return teeDelivery{a: md, b: d.newUIDelivery(ctx, msg)}
+		return teeDelivery{a: d.newUIDelivery(ctx, msg), b: md}
 	}
 	return md
 }

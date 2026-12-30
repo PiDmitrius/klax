@@ -1,7 +1,10 @@
 package runner
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
+	"sync"
 )
 
 // RateLimitInfo holds subscription rate limit status from a backend.
@@ -106,4 +109,40 @@ type Backend interface {
 	// stream. Returns the events and true if the line was recognised, or
 	// false/nil to skip. May mutate per-run state on the backend.
 	ParseEvent(line []byte) ([]Event, bool)
+}
+
+// sessionFiles remembers where session files were found. A file keeps its path once written, so a
+// remembered one goes stale only with the file, which the stat catches.
+var sessionFiles sync.Map // backend session id -> path
+
+// SessionFile returns the file a backend keeps for a session (a Claude transcript, a Codex
+// rollout), "" while there is none. The session id is globally unique and part of the file's name,
+// so the names a backend gives its directories do not matter.
+func SessionFile(backend, id string) string {
+	if id == "" {
+		return ""
+	}
+	if v, ok := sessionFiles.Load(id); ok {
+		path := v.(string)
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+		sessionFiles.Delete(id)
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return ""
+	}
+	dirs, name := ".claude/projects/*", id+".jsonl"
+	if backend == "codex" {
+		dirs, name = ".codex/sessions/*/*/*", "*"+id+".jsonl"
+	}
+	found, _ := filepath.Glob(filepath.Join(home, dirs))
+	for _, dir := range found {
+		if files, _ := filepath.Glob(filepath.Join(dir, name)); len(files) > 0 {
+			sessionFiles.Store(id, files[0])
+			return files[0]
+		}
+	}
+	return ""
 }

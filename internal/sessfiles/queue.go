@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/inbound"
 )
 
@@ -409,7 +410,7 @@ func (s *Store) appendRecord(r record) error {
 	if s.removed {
 		return ErrRemoved // a removed store must not be resurrected by a late append
 	}
-	if err := mkdirAllSync(s.dir); err != nil {
+	if err := durable.MkdirAll(s.dir); err != nil {
 		return err
 	}
 	qp := s.queuePath()
@@ -446,7 +447,7 @@ func (s *Store) appendRecord(r record) error {
 		return err
 	}
 	if newFile {
-		return fsyncDir(s.dir) // make the new queue.jsonl directory entry durable
+		return durable.SyncDir(s.dir) // make the new queue.jsonl directory entry durable
 	}
 	return nil
 }

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"time"
+
+	"github.com/PiDmitrius/klax/internal/durable"
 )
 
 // links.json is a session's file index. Invariants:
@@ -286,37 +288,15 @@ var linksWrites atomic.Int64
 // writeLinks persists lf atomically. Caller holds s.mu.
 func (s *Store) writeLinks(lf linksFile) error {
 	linksWrites.Add(1)
-	if err := mkdirAllSync(s.dir); err != nil {
-		return err
-	}
 	data, err := json.Marshal(lf)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.dir, ".links-*")
-	if err != nil {
+	if err := durable.WriteFile(s.linksPath(), data, 0600); err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, s.linksPath()); err != nil {
-		return err
-	}
-	// The rename is what makes lf the file's contents, so the cache adopts it here; a later
-	// fsync failure is reported without reverting the view.
 	s.cacheLinks(&lf)
-	return fsyncDir(s.dir)
+	return nil
 }
 
 // newToken returns a 128-bit random token as 22-char base64url (no padding).

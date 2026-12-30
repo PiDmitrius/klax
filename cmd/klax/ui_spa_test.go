@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -205,6 +206,37 @@ assert(notifications.children[9].children[1].textContent === "notice 12", "newes
 	}
 	if out, err := exec.Command("node", path).CombinedOutput(); err != nil {
 		t.Fatalf("node notices test failed: %v\n%s", err, out)
+	}
+}
+
+// A browser that has the page asks for its parts again and is sent only what has changed. A proxy
+// that compresses them makes the tag weak.
+func TestPageIsSentOnce(t *testing.T) {
+	cfg := &config.Config{}
+	h := (&uiServer{d: &daemon{cfg: cfg}}).routes()
+	get := func(path, tag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	shell := get("/", "").Header().Get("ETag")
+	for _, path := range []string{"/", "/app.js", "/app.css", "/manifest.webmanifest"} {
+		first := get(path, "")
+		tag := first.Header().Get("ETag")
+		if first.Code != http.StatusOK || first.Body.Len() == 0 || tag == "" {
+			t.Fatalf("%s: code %d, %d bytes, tag %q", path, first.Code, first.Body.Len(), tag)
+		}
+		for _, known := range []string{tag, "W/" + tag} {
+			if again := get(path, known); again.Code != http.StatusNotModified || again.Body.Len() != 0 {
+				t.Fatalf("%s with %s: code %d, %d bytes", path, known, again.Code, again.Body.Len())
+			}
+		}
+	}
+	cfg.UITitle = "other"
+	if renamed := get("/", shell); renamed.Code != http.StatusOK {
+		t.Fatalf("a changed page: code %d", renamed.Code)
 	}
 }
 

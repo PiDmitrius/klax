@@ -4,55 +4,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
-
-func TestCopyFilePreservesBinaryOnWriteFailure(t *testing.T) {
-	if dir := os.Getenv("KLAX_INSTALL_FAIL_TEST"); dir != "" {
-		signal.Ignore(syscall.SIGXFSZ)
-		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 16, Max: 16}); err != nil {
-			t.Fatal(err)
-		}
-		if err := copyFile(filepath.Join(dir, "source"), filepath.Join(dir, "binary"), 0755); err == nil {
-			t.Fatal("copy succeeded beyond the file-size limit")
-		}
-		data, err := os.ReadFile(filepath.Join(dir, "binary"))
-		if err != nil || string(data) != "OLD" {
-			t.Fatalf("installed binary damaged: %q, %v", data, err)
-		}
-		return
-	}
-	dir := t.TempDir()
-	for name, data := range map[string]string{"source": strings.Repeat("NEW", 32), "binary": "OLD"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestCopyFilePreservesBinaryOnWriteFailure$")
-	cmd.Env = append(os.Environ(), "KLAX_INSTALL_FAIL_TEST="+dir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("write-failure subprocess: %v\n%s", err, out)
-	}
-	if err := copyFile(filepath.Join(dir, "source"), filepath.Join(dir, "binary"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "binary"))
-	if err != nil || string(data) != strings.Repeat("NEW", 32) {
-		t.Fatalf("replacement = %q, %v", data, err)
-	}
-	info, err := os.Stat(filepath.Join(dir, "binary"))
-	if err != nil || info.Mode().Perm() != 0755 {
-		t.Fatalf("installed mode: %v, %v", info, err)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("staging files leaked: %v, %v", entries, err)
-	}
-}
 
 func TestShellInstallerReplacesBinaryOnlyAfterDownload(t *testing.T) {
 	const newBinary = "#!/bin/sh\necho 'klax 9.9.9'\n"

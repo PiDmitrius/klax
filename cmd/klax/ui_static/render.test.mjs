@@ -103,6 +103,16 @@ test("unknown outcome shows its note without a stop button", () => {
   assert.equal(h.col.children[0].children.length, 1);
 });
 
+test("a turn that waits only for its file has nothing to stop", () => {
+  const h = harness();
+  const turn = { turn_seq: 1, role: "user", text: "request", state: "run", blocks: [] };
+  const stop = () => h.col.children[0].children.at(-1).querySelector(".stop");
+  h.render(h.col, [turn], undefined, () => true);
+  assert.equal(stop().disabled, false);
+  h.render(h.col, [{ ...turn, storing: true }], undefined, () => true);
+  assert.equal(stop().disabled, true);
+});
+
 test("one unread batch keeps the same divider as its answer grows", () => {
   const h = harness();
   const turn = {turn_seq: 1, role: "user", read: true, state: "run", blocks: [{role:"assistant", text:"first"}]};

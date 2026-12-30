@@ -104,14 +104,13 @@ func unboundBackendSessions(turns []sessfiles.Turn) [][2]string {
 type bindingRepair struct {
 	sk               string
 	klaxID           string
-	cwd              string
 	backend, session string
 }
 
-func bindingRepairs(sk string, klaxID string, cwd string, turns []sessfiles.Turn) []bindingRepair {
+func bindingRepairs(sk string, klaxID string, turns []sessfiles.Turn) []bindingRepair {
 	var out []bindingRepair
 	for _, bs := range unboundBackendSessions(turns) {
-		out = append(out, bindingRepair{sk: sk, klaxID: klaxID, cwd: cwd, backend: bs[0], session: bs[1]})
+		out = append(out, bindingRepair{sk: sk, klaxID: klaxID, backend: bs[0], session: bs[1]})
 	}
 	return out
 }
@@ -123,7 +122,7 @@ func bindingRepairs(sk string, klaxID string, cwd string, turns []sessfiles.Turn
 // safe because Store.Bind is the single one-to-one authority and rejects a conflict.
 func (d *daemon) repairBindings(work []bindingRepair) {
 	for _, w := range work {
-		if d.reconcileBindings(w.sk, w.klaxID, w.backend, w.session, w.cwd) {
+		if d.reconcileBindings(w.sk, w.klaxID, w.backend, w.session) {
 			// A repaired turn changes an already-rendered answer, and unlike the lifecycle
 			// call sites nothing else here wakes the surfaces afterwards.
 			d.broadcastSessions(w.sk)
@@ -132,11 +131,11 @@ func (d *daemon) repairBindings(work []bindingRepair) {
 }
 
 // reconcileBindings reports whether a proposed binding is now durably present.
-func (d *daemon) reconcileBindings(sk string, klaxID string, backend, sessionID, cwd string) bool {
+func (d *daemon) reconcileBindings(sk string, klaxID string, backend, sessionID string) bool {
 	if sessionID == "" {
 		return false
 	}
-	items, end, err := history.Snapshot(backend, sessionID, cwd)
+	items, end, err := history.Snapshot(backend, sessionID)
 	if err != nil {
 		log.Printf("turn binding transcript %s/%s: %v", sk, klaxID, err)
 		return false

@@ -105,7 +105,7 @@ export function renderModel(turns, watermark, ctxWindowHint, readOnly){
       : "";
     const note = t.state === "enq" ? "в очереди · " + queuePos
       : t.state === "unknown" ? "статус неизвестен" : undefined;
-    items.push({ kind: "turn", seq: t.turn_seq, text: t.text || "", time: t.time, userPos, dividerBefore, groups, state: t.state, note, ctxLine, ctxTime: lastGroupTime });
+    items.push({ kind: "turn", seq: t.turn_seq, text: t.text || "", time: t.time, userPos, dividerBefore, groups, state: t.state, storing: t.storing, note, ctxLine, ctxTime: lastGroupTime });
   }
   return items;
 }
@@ -157,7 +157,7 @@ function updateBubble(d, cls, html, time, dataPos, raw){
 // indicator is the per-turn tail dots: null for a settled turn (done/err — err shows its
 // error block); animated + ✕ for run (aborts the whole session); dim note + ✕ for enq (drops
 // only this message); dim note for unknown. onStop(state, seq) resolves false when it failed,
-// re-enabling the button.
+// re-enabling the button. Without onStop there is nothing to stop, or no right to.
 function indicator(state, seq, note, onStop){
   if(state === "done" || state === "err" || state === undefined) return null;
   const animated = state === "run";
@@ -194,7 +194,7 @@ function renderKey(it){ return it.kind === "turn" ? "turn:" + it.seq : "bubble:"
 function renderSig(it){
   if(it.kind === "turn"){
     return JSON.stringify({
-      text: it.text, time: it.time, userPos: it.userPos, dividerBefore: !!it.dividerBefore, state: it.state, note: it.note, ctxLine: it.ctxLine,
+      text: it.text, time: it.time, userPos: it.userPos, dividerBefore: !!it.dividerBefore, state: it.state, storing: it.storing, note: it.note, ctxLine: it.ctxLine,
       groups: it.groups.map(g => ({
         divider: g.divider,
         cls: g.cls, tool: g.tool, time: g.time, startPos: g.startPos, maxPos: g.maxPos,
@@ -292,7 +292,7 @@ function buildTurn(it, onStop, old){
     }));
   }
   if(it.state === "run" || it.state === "enq" || it.state === "unknown"){
-    put("dots", childSig("dots", [it.state, it.note]), () => indicator(it.state, it.seq, it.note, onStop));
+    put("dots", childSig("dots", [it.state, it.storing, it.note]), () => indicator(it.state, it.seq, it.note, it.storing ? null : onStop));
   }
   // The context "cut line" is the turn's final element — below the dots while running, and the last
   // line once the dots are gone (it slides up to close the gap).
