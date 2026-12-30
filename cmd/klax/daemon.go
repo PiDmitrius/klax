@@ -248,17 +248,21 @@ func resolveSessionBackend(sess *session.Session, def *session.ScopeDefaults, gl
 }
 
 func (d *daemon) fallbackScopeDefaults() session.ScopeDefaults {
-	return session.ScopeDefaults{Backend: d.cfg.GetDefaultBackend()}
+	return session.ScopeDefaults{RunSettings: session.RunSettings{Backend: d.cfg.GetDefaultBackend()}}
 }
 
 func (d *daemon) scopeDefaults(chatID string) *session.ScopeDefaults {
 	return d.store.EnsureScopeDefaults(chatID, d.fallbackScopeDefaults())
 }
 
+// backendName is the backend in effect for a session of the chat; nil is one not created yet.
+func (d *daemon) backendName(sk string, sess *session.Session) string {
+	return resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
+}
+
 // backendFor returns the Backend for a given session.
 func (d *daemon) backendFor(sk string, sess *session.Session) runner.Backend {
-	name := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
-	switch name {
+	switch d.backendName(sk, sess) {
 	case "codex":
 		return &runner.CodexBackend{}
 	default:
@@ -1049,7 +1053,7 @@ func (d *daemon) dispatchInbound(chatID, msgID, text string, attachments []attac
 	}
 	if strings.HasPrefix(text, "/") && (allowed || isGroupCommand(text)) {
 		notifyAttachErrs()
-		d.ensureSessionWithCWD(d.sessionKey(chatID), d.sessionCWD(chatID))
+		d.ensureSession(chatID, d.sessionKey(chatID))
 		d.handleCommand(chatID, msgID, text)
 		return
 	}
@@ -1065,7 +1069,7 @@ func (d *daemon) dispatchInbound(chatID, msgID, text string, attachments []attac
 		if !content && len(attachments) == 0 {
 			return
 		}
-		d.ensureSessionWithCWD(d.sessionKey(chatID), d.sessionCWD(chatID))
+		d.ensureSession(chatID, d.sessionKey(chatID))
 		d.enqueueToSessionOrigin(chatID, msgID, prompt, text, attachments, "", "", origin, nil)
 	}
 }
@@ -1874,7 +1878,7 @@ func (d *daemon) handleInbound(in Inbound) bool {
 
 	// Ensure chat has at least one session.
 	sk := d.sessionKey(in.ChatID)
-	d.ensureSessionWithCWD(sk, d.sessionCWD(in.ChatID))
+	d.ensureSession(in.ChatID, sk)
 
 	// Handle built-in commands (allowed users only — enforced by sources). The web
 	// UI opts out (RawMessage): it has no chat commands, so "/"-text is a message.
@@ -1903,25 +1907,4 @@ func (d *daemon) handleInbound(in Inbound) bool {
 
 	// Queue for Claude
 	return d.enqueueToSessionOrigin(in.ChatID, in.MsgID, text, in.Text, in.Attachments, in.TargetKlaxID, in.Nonce, in.Origin, in.admission)
-}
-
-func (d *daemon) ensureSessionWithCWD(sessionKey, forceCWD string) {
-	if d.store.Active(sessionKey) != nil {
-		return
-	}
-	cwd := d.scopeDefaults(sessionKey).CWD
-	if cwd == "" {
-		cwd = forceCWD
-	}
-	if cwd == "" {
-		cwd = d.userDefaultCWD(sessionKey)
-	}
-	if cwd == "" {
-		cwd = d.cfg.DefaultCWD
-	}
-	if cwd == "" {
-		cwd, _ = os.UserHomeDir()
-	}
-	d.store.Ensure(sessionKey, "default", cwd, d.fallbackScopeDefaults())
-	d.saveStore()
 }

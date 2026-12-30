@@ -15,8 +15,16 @@ import (
 	"github.com/PiDmitrius/klax/internal/ym"
 )
 
-// newTestDaemon builds an in-memory daemon for unit tests. It ALWAYS isolates
-// KLAX_CONFIG_DIR to a fresh t.TempDir(): several code paths reachable from
+// addSession adds a session configured by the chat's template and makes it active, without a save.
+func addSession(store *session.Store, sk, name, cwd string, fallback session.ScopeDefaults) *session.Session {
+	for _, sess := range store.SessionsFor(sk) {
+		store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) { sess.Active = false })
+	}
+	return store.Ensure(sk, name, cwd, fallback)
+}
+
+// newTestDaemon builds a daemon for unit tests. It ALWAYS isolates its config
+// and its data to fresh directories: several code paths reachable from
 // commands (e.g. /groups on -> saveGroupChats -> config.Save) write straight
 // to config.Dir()/config.json with no injected override, so without this a
 // test exercising them clobbers the config of whatever host runs `go test`.
@@ -24,6 +32,11 @@ import (
 // restore-on-cleanup.
 func newTestDaemon(t *testing.T) *daemon {
 	t.Setenv("KLAX_CONFIG_DIR", t.TempDir())
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	store, err := session.LoadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
 	data, err := json.Marshal(map[string][]modelcatalog.Model{"codex": {{Value: "gpt-5.6-sol", Label: "gpt-5.6-sol", Default: true, ThinkLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"}}}})
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +52,7 @@ func newTestDaemon(t *testing.T) *daemon {
 	return &daemon{
 		models:     models,
 		cfg:        &config.Config{DefaultBackend: "codex", DefaultCWD: "/tmp"},
-		store:      &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}},
+		store:      store,
 		groupChats: map[string]string{},
 		groupVerb:  map[string]bool{},
 	}
@@ -53,7 +66,7 @@ func TestModelTextHighlightsSelectedModelWithoutDefaultSuffix(t *testing.T) {
 		def.ModelRequested = "gpt-5.6-sol"
 	})
 
-	text := d.modelText(chatID, &session.Session{ModelRequested: "gpt-5.6-sol"})
+	text := d.modelText(chatID, &session.Session{RunSettings: session.RunSettings{ModelRequested: "gpt-5.6-sol"}})
 
 	if !strings.Contains(text, fmt.Sprintf("<b>/m_%s gpt-5.6-sol ✅</b>", d.modelsForBackend("codex")[0].alias)) {
 		t.Fatalf("selected model is not highlighted: %q", text)
@@ -74,7 +87,7 @@ func TestThinkTextHighlightsSelectedEffortWithoutDefaultSuffix(t *testing.T) {
 		def.Think = "high"
 	})
 
-	text := d.thinkText(chatID, &session.Session{Think: "high"})
+	text := d.thinkText(chatID, &session.Session{RunSettings: session.RunSettings{Think: "high"}})
 
 	if !strings.Contains(text, "<b>/t_high high ✅</b>") {
 		t.Fatalf("selected effort is not highlighted: %q", text)
@@ -170,11 +183,7 @@ func TestSettingsTextContainsBackendModelAndThinkSections(t *testing.T) {
 		def.Think = "high"
 	})
 
-	text := d.settingsText(chatID, chatID, &session.Session{
-		Backend:        "codex",
-		ModelRequested: "gpt-5.6-sol",
-		Think:          "high",
-	})
+	text := d.settingsText(chatID, chatID, &session.Session{RunSettings: session.RunSettings{Backend: "codex", ModelRequested: "gpt-5.6-sol", Think: "high"}})
 
 	for _, want := range []string{
 		"⚙️ Движок:",
@@ -214,11 +223,7 @@ func TestSettingsTextShowsGroupModeSectionInGroupChat(t *testing.T) {
 		def.Think = "high"
 	})
 
-	text := d.settingsText(chatID, chatID, &session.Session{
-		Backend:        "codex",
-		ModelRequested: "gpt-5.6-sol",
-		Think:          "high",
-	})
+	text := d.settingsText(chatID, chatID, &session.Session{RunSettings: session.RunSettings{Backend: "codex", ModelRequested: "gpt-5.6-sol", Think: "high"}})
 
 	for _, want := range []string{
 		"<b>Режим группы</b>",
@@ -244,7 +249,7 @@ func TestBackendTextDoesNotShowPinnedHint(t *testing.T) {
 		def.Backend = "codex"
 	})
 
-	text := d.backendText(chatID, &session.Session{Backend: "codex", Messages: 3})
+	text := d.backendText(chatID, &session.Session{Messages: 3, RunSettings: session.RunSettings{Backend: "codex"}})
 
 	if !strings.Contains(text, "<b>/backend_codex ✅</b>") {
 		t.Fatalf("active backend should be highlighted: %q", text)
@@ -259,18 +264,9 @@ func TestSessionCreatedTextIncludesSettingsHint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UserHomeDir: %v", err)
 	}
-	text := sessionCreatedText(
-		&config.Config{DefaultBackend: "codex"},
-		"tg:test",
-		&session.ScopeDefaults{Backend: "codex"},
-		&session.Session{
-			Name:           "session",
-			CWD:            home + "/work",
-			Backend:        "codex",
-			ModelRequested: "gpt-5.6-sol",
-			Think:          "high",
-		},
-	)
+	d := newTestDaemon(t)
+	text := d.sessionCard("✅ Новая сессия", "tg:test", "tg:test", &session.Session{Name: "session", CWD: home + "/work",
+		RunSettings: session.RunSettings{Backend: "codex", ModelRequested: "gpt-5.6-sol", Think: "high"}}, "Настроить: /settings")
 
 	if !strings.Contains(text, "Настроить: /settings") {
 		t.Fatalf("klaxID text should include settings hint: %q", text)
@@ -385,7 +381,7 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	d.enableGroupChat(threadChatID, threadCWD)
 
 	// Simulate the thread having actually received its first message.
-	d.ensureSessionWithCWD(threadChatID, threadCWD)
+	d.ensureSession(threadChatID, threadChatID)
 
 	// From here on the thread is fully independent: turning its group mode
 	// off must not affect the parent, and re-encountering it must not
@@ -423,7 +419,7 @@ func TestYMThreadChatIDKeepsPreMarkerThreadIndependent(t *testing.T) {
 		def.Backend = "claude"
 		def.CWD = parentCWD
 	})
-	d.ensureSessionWithCWD(threadChatID, parentCWD)
+	d.ensureSession(threadChatID, threadChatID)
 
 	d.ymThreadChatID(parent, 77)
 	def := d.scopeDefaults(threadChatID)
@@ -447,7 +443,7 @@ func TestYMThreadChatIDUsesLiveCWDNotStaleGroupRegistry(t *testing.T) {
 	parent := "ym:0/0/1ebc83a5-08e2-466e-ab2f-af7b22161adf"
 	originalCWD := d.sessionCWD(parent)
 	d.enableGroupChat(parent, originalCWD) // registers groupChats[parent] = originalCWD
-	d.ensureSessionWithCWD(d.sessionKey(parent), originalCWD)
+	d.ensureSession(parent, d.sessionKey(parent))
 
 	// Simulate /cwd <newdir>: Session.CWD and ScopeDefaults.CWD change, groupChats is untouched.
 	newCWD := t.TempDir()
@@ -469,7 +465,7 @@ func TestYMThreadChatIDUsesLiveCWDNotStaleGroupRegistry(t *testing.T) {
 
 	// The thread's own first session (created once its first message arrives) must
 	// also land on the override, not the stale registry value.
-	d.ensureSessionWithCWD(d.sessionKey(threadChatID), d.groupCWD(threadChatID))
+	d.ensureSession(threadChatID, d.sessionKey(threadChatID))
 	if got := d.store.Active(d.sessionKey(threadChatID)).CWD; got != newCWD {
 		t.Fatalf("thread session CWD = %q, want the parent's override %q", got, newCWD)
 	}
@@ -483,15 +479,13 @@ func TestCWDOverrideSurvivesNextInboundMessageInGroup(t *testing.T) {
 	sk := d.sessionKey(group)
 	originalCWD := d.sessionCWD(group)
 	d.enableGroupChat(group, originalCWD) // "/groups on": registers groupChats[group] = originalCWD
-	d.ensureSessionWithCWD(sk, originalCWD)
+	d.ensureSession(group, sk)
 
 	// Simulate "/cwd <newdir>": only Session.CWD changes, groupChats registry is untouched.
 	newCWD := t.TempDir()
 	d.store.UpdateSession(sk, d.store.Active(sk).KlaxID, func(sess *session.Session) { sess.CWD = newCWD })
 
-	// Every inbound message in the group re-derives forceCWD from the (now stale)
-	// registry and passes it through ensureSessionWithCWD, exactly like handleInbound does.
-	d.ensureSessionWithCWD(sk, d.sessionCWD(group))
+	d.ensureSession(group, sk) // the next inbound message
 
 	if got := d.store.Active(sk).CWD; got != newCWD {
 		t.Fatalf("session CWD = %q after next inbound message, want the /cwd override %q to survive (stale registry was %q)",
@@ -629,7 +623,7 @@ func TestModelCommandCharactersAndMenuOrder(t *testing.T) {
 	}
 	d := newTestDaemon(t)
 	for _, model := range []string{"", "gpt-5.6-sol"} {
-		text := stripHTML(d.modelText("user:test", &session.Session{Backend: "codex", ModelRequested: model}))
+		text := stripHTML(d.modelText("user:test", &session.Session{RunSettings: session.RunSettings{Backend: "codex", ModelRequested: model}}))
 		lines := strings.Split(strings.TrimSpace(text), "\n")
 		if len(lines) != 3 || !strings.HasPrefix(lines[0], "/m_default ") || lines[1] != "/m_update Обновить список" || !strings.HasPrefix(lines[2], "/m_gpt_5_6_sol ") {
 			t.Fatal(text)
@@ -643,7 +637,7 @@ func TestSettingsShowOverridesMissingFromCatalog(t *testing.T) {
 		if empty {
 			d.models = nil
 		}
-		sess := &session.Session{Backend: "codex", ModelRequested: "custom<model>", Think: "custom<effort>"}
+		sess := &session.Session{RunSettings: session.RunSettings{Backend: "codex", ModelRequested: "custom<model>", Think: "custom<effort>"}}
 		text := d.settingsText("ui:test", "user:test", sess)
 		for _, want := range []string{"<b>custom&lt;model&gt; ✅</b>", "<b>custom&lt;effort&gt; ✅</b>"} {
 			if !strings.Contains(text, want) {

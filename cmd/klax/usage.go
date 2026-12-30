@@ -223,7 +223,7 @@ func (d *daemon) handleUsage(chatID, msgID, sk string) {
 		d.sendMessage(chatID, msgID, "Нет активной сессии")
 		return
 	}
-	backend := effectiveBackendName(d.cfg, d.scopeDefaults(sk), sess)
+	backend := d.backendName(sk, sess)
 	go func() {
 		t, _, fmtStr := d.transportFor(chatID)
 		if t == nil {

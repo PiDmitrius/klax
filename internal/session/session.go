@@ -17,11 +17,17 @@ import (
 	"github.com/PiDmitrius/klax/internal/ids"
 )
 
-type ScopeDefaults struct {
+// RunSettings is what a session runs with, as the user chose it: "" is the default.
+type RunSettings struct {
 	Backend        string `json:"backend,omitempty"`
 	ModelRequested string `json:"model_requested,omitempty"`
 	Think          string `json:"think,omitempty"`
-	CWD            string `json:"cwd,omitempty"` // working directory for the next new session
+}
+
+// ScopeDefaults is a chat's template for its next session, and the state of its group mode.
+type ScopeDefaults struct {
+	RunSettings
+	CWD string `json:"cwd,omitempty"`
 	// YM threads inherit group mode once, then evolve independently. Keep that
 	// per-thread state with the thread's sessions instead of materializing every
 	// discovered thread in config.json's explicit group_chats registry.
@@ -31,19 +37,17 @@ type ScopeDefaults struct {
 }
 
 type Session struct {
-	KlaxID         string `json:"klax_id"`              // opaque session id (internal/ids), unique across the store
-	BackendID      string `json:"backend_id,omitempty"` // backend session identity (claude session / codex thread)
-	Name           string `json:"name"`
-	CWD            string `json:"cwd"`
-	LastUsed       int64  `json:"last_used"` // unix timestamp
-	Active         bool   `json:"active"`    // the chat's selected session
-	Backend        string `json:"backend,omitempty"`
-	ModelUsed      string `json:"model_used,omitempty"`      // model the backend last reported
-	ModelRequested string `json:"model_requested,omitempty"` // model the user selected
-	Think          string `json:"think,omitempty"`
-	ContextWindow  int    `json:"ctx_window,omitempty"`
-	ContextUsed    int    `json:"ctx_used,omitempty"`
-	Messages       int    `json:"messages"` // user message count
+	KlaxID    string `json:"klax_id"`              // opaque session id (internal/ids), unique across the store
+	BackendID string `json:"backend_id,omitempty"` // backend session identity (claude session / codex thread)
+	Name      string `json:"name"`
+	CWD       string `json:"cwd"`
+	LastUsed  int64  `json:"last_used"` // unix timestamp
+	Active    bool   `json:"active"`    // the chat's selected session
+	RunSettings
+	ModelUsed     string `json:"model_used,omitempty"` // model the backend last reported
+	ContextWindow int    `json:"ctx_window,omitempty"`
+	ContextUsed   int    `json:"ctx_used,omitempty"`
+	Messages      int    `json:"messages"` // user message count
 	// Groups label a session for the UI's filtered views (one browser tab per group). A pure view
 	// filter: never a second source of order or session state, and never a place for computed
 	// "is:*" views, which are derived from live facts instead of stored here. A session may belong
@@ -483,27 +487,6 @@ func (s *Store) persistChatLocked(chatID string, edit func() error) error {
 	return err
 }
 
-// SetCWDIfMessages0 re-checks Messages==0 for the session identified by klaxID and,
-// if still true, sets both its CWD and the chat's ScopeDefaults.CWD under one lock —
-// closing the same gap as UpdateSessionPersisted, specifically for /cwd (which
-// writes both fields together, unlike a plain UI settings patch). Returns the updated
-// session and true, or the current session and false if Messages>0 by now.
-func (s *Store) SetCWDIfMessages0(chatID, klaxID string, cwd string) (*Session, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, sess := range s.chat(chatID).Sessions {
-		if sess.KlaxID == klaxID {
-			if sess.Messages > 0 {
-				return cloneSession(sess), false
-			}
-			sess.CWD = cwd
-			s.scope(chatID).CWD = cwd
-			return cloneSession(sess), true
-		}
-	}
-	return nil, false
-}
-
 func (s *Store) UpdateSession(chatID, klaxID string, fn func(*Session)) *Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -529,6 +512,8 @@ func (s *Store) Get(chatID, klaxID string) *Session {
 	return nil
 }
 
+// Ensure returns the chat's active session, adding one configured by the chat's template when there
+// is none.
 func (s *Store) Ensure(chatID, name, cwd string, defaults ScopeDefaults) *Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -542,42 +527,7 @@ func (s *Store) Ensure(chatID, name, cwd string, defaults ScopeDefaults) *Sessio
 			return cloneSession(sess)
 		}
 	}
-	for _, sess := range cs.Sessions {
-		sess.Active = false
-	}
-	sess := &Session{
-		KlaxID:         s.newKlaxID(),
-		Name:           name,
-		CWD:            cwd,
-		Active:         true,
-		Backend:        def.Backend,
-		ModelRequested: def.ModelRequested,
-		Think:          def.Think,
-	}
-	cs.Sessions = append(cs.Sessions, sess)
-	return cloneSession(sess)
-}
-
-func (s *Store) New(chatID, name, cwd string, defaults ScopeDefaults) *Session {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cs := s.chat(chatID)
-	def := s.scope(chatID)
-	if def.Backend == "" {
-		def.Backend = defaults.Backend
-	}
-	for _, sess := range cs.Sessions {
-		sess.Active = false
-	}
-	sess := &Session{
-		KlaxID:         s.newKlaxID(),
-		Name:           name,
-		CWD:            cwd,
-		Active:         true,
-		Backend:        def.Backend,
-		ModelRequested: def.ModelRequested,
-		Think:          def.Think,
-	}
+	sess := &Session{KlaxID: s.newKlaxID(), Name: name, CWD: cwd, Active: true, RunSettings: def.RunSettings}
 	cs.Sessions = append(cs.Sessions, sess)
 	return cloneSession(sess)
 }

@@ -583,7 +583,7 @@ func TestSyncActivityMatchesReload(t *testing.T) {
 func TestSyncRenameSendsOnlyTheName(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
-	f.d.renameSession("user:alice", f.klaxID, "renamed")
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")})
 	c := f.changes(at)
 	if want := `{"name":"renamed"}`; len(c.Events) != 1 || c.Events[0].KlaxID != f.klaxID || string(c.Events[0].Tab) != want {
 		t.Fatalf("rename events = %+v, want %s", c.Events, want)
@@ -600,8 +600,8 @@ func TestSyncTabsReplayEqualsState(t *testing.T) {
 		tabs[s.KlaxID], _ = json.Marshal(s)
 		order = append(order, s.KlaxID)
 	}
-	added := f.d.store.New("user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
-	f.d.renameSession("user:alice", f.klaxID, "renamed")
+	added := addSession(f.d.store, "user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")})
 	f.d.store.UpdateSession("user:alice", f.klaxID, func(s *session.Session) { s.Groups = []string{"g"} })
 	f.d.uiPoke("alice")
 	c := f.changes(at)
@@ -647,7 +647,7 @@ func TestSyncSessionLifecycleEvents(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
 	f.write("s2", "u:old", "a", "u:older", "b")
-	added := f.d.store.New("user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
+	added := addSession(f.d.store, "user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
 	f.attach(added.KlaxID, "s2")
 	c := f.changes(at)
 	for _, ev := range c.Events {
@@ -761,7 +761,7 @@ func TestSyncWindowStartsAtTranscriptPosition(t *testing.T) {
 func TestSyncReadOnlyStripPublishedOnDemand(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
-	f.d.renameSession("user:alice", f.klaxID, "renamed")
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")})
 	f.changes(at)
 	u := f.d.uiHub.userSync("alice")
 	if u.tabs[roleRO] != nil {
@@ -803,7 +803,7 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 		}
 		f.d.store.UpdateSession("user:test", klaxID, func(s *session.Session) { s.BackendID = id })
 	}
-	big := f.d.store.New("user:test", "big", f.dir, session.ScopeDefaults{Backend: "codex"}).KlaxID
+	big := addSession(f.d.store, "user:test", "big", f.dir, session.ScopeDefaults{RunSettings: session.RunSettings{Backend: "codex"}}).KlaxID
 	store := f.d.getRunner("user:test", big).store
 	seq, _, _, _, err := store.Enqueue(sessfiles.Incoming{ChatID: "ui:test", Nonce: "n", Text: "question"})
 	if err == nil {

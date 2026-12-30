@@ -15,7 +15,7 @@ func newStoreWithChat(sk string, names ...string) *session.Store {
 		Scope: make(map[string]*session.ScopeDefaults),
 	}
 	for _, n := range names {
-		st.New(sk, n, "/tmp", session.ScopeDefaults{})
+		addSession(st, sk, n, "/tmp", session.ScopeDefaults{})
 	}
 	return st
 }

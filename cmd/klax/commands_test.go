@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -12,15 +13,6 @@ import (
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
-func TestSessionNameArg(t *testing.T) {
-	if got := sessionNameArg(nil); got != "session" {
-		t.Fatalf("sessionNameArg(nil) = %q, want %q", got, "session")
-	}
-	if got := sessionNameArg([]string{"my", "work"}); got != "my work" {
-		t.Fatalf("sessionNameArg = %q, want %q", got, "my work")
-	}
-}
-
 func TestDeleteInactiveSessions(t *testing.T) {
 	const sk = "tg:1"
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
@@ -28,9 +20,9 @@ func TestDeleteInactiveSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.New(sk, "one", "/tmp", session.ScopeDefaults{})
-	st.New(sk, "two", "/tmp", session.ScopeDefaults{})
-	st.New(sk, "three", "/tmp", session.ScopeDefaults{}) // newest is active
+	addSession(st, sk, "one", "/tmp", session.ScopeDefaults{})
+	addSession(st, sk, "two", "/tmp", session.ScopeDefaults{})
+	addSession(st, sk, "three", "/tmp", session.ScopeDefaults{}) // newest is active
 
 	sessions := st.SessionsFor(sk)
 	if len(sessions) != 3 {
@@ -92,7 +84,7 @@ func TestAbortSessionDetectsProcessingAndFlagsClosing(t *testing.T) {
 		Chats: make(map[string]*session.ChatSessions),
 		Scope: make(map[string]*session.ScopeDefaults),
 	}
-	st.New(sk, "one", "/tmp", session.ScopeDefaults{})
+	addSession(st, sk, "one", "/tmp", session.ScopeDefaults{})
 	klaxID := st.SessionsFor(sk)[0].KlaxID
 
 	d := &daemon{store: st, runners: make(map[runnerKey]*sessionRunner)}
@@ -124,103 +116,49 @@ func TestAbortSessionDetectsProcessingAndFlagsClosing(t *testing.T) {
 	}
 }
 
-func TestCreateSessionUsesUserDefaultCWD(t *testing.T) {
-	userCWD := t.TempDir()
-	st := &session.Store{
-		Chats: make(map[string]*session.ChatSessions),
-		Scope: make(map[string]*session.ScopeDefaults),
-	}
-	d := &daemon{
-		cfg: &config.Config{
-			DefaultCWD: "/tmp/global",
-			Users: []config.UserIdentity{
-				{ID: "alice", CWD: userCWD},
-			},
-		},
-		store: st,
-	}
-
-	sess, _ := d.createSession("ui:alice", "user:alice", "main")
-
-	if sess.CWD != userCWD {
-		t.Fatalf("session cwd = %q, want user default", sess.CWD)
+func TestNewSessionUsesUserDefaultCWD(t *testing.T) {
+	userCWD, globalCWD := t.TempDir(), t.TempDir()
+	for configured, want := range map[string]string{userCWD: userCWD, "/no/such/klax/cwd": globalCWD} {
+		d := newTestDaemon(t)
+		d.cfg.DefaultCWD = globalCWD
+		d.cfg.Users = []config.UserIdentity{{ID: "alice", CWD: configured}}
+		if sess, err := d.createSession("user:alice", "ui:alice", settingsPatch{}); err != nil || sess.CWD != want {
+			t.Fatalf("user cwd %q: created %+v, %v; want cwd %q", configured, sess, err, want)
+		}
 	}
 }
 
-func TestCreateSessionFallsBackWhenUserDefaultCWDIsInvalid(t *testing.T) {
-	globalCWD := t.TempDir()
-	st := &session.Store{
-		Chats: make(map[string]*session.ChatSessions),
-		Scope: make(map[string]*session.ScopeDefaults),
+// The first session of a chat is configured like any other; one that is there is left alone.
+func TestEnsureSessionConfiguresOnlyANewOne(t *testing.T) {
+	d := newTestDaemon(t)
+	userCWD, chosen := t.TempDir(), t.TempDir()
+	d.cfg.Users = []config.UserIdentity{{ID: "alice", CWD: userCWD}}
+	d.store.UpdateScopeDefaults("user:bob", func(def *session.ScopeDefaults) { def.CWD = chosen })
+	for sk, want := range map[string]string{"user:alice": userCWD, "user:bob": chosen} {
+		d.ensureSession("ui:"+strings.TrimPrefix(sk, "user:"), sk)
+		sess := d.store.Active(sk)
+		if sess == nil || sess.CWD != want {
+			t.Fatalf("%s: first session = %+v, want cwd %q", sk, sess, want)
+		}
 	}
-	d := &daemon{
-		cfg: &config.Config{
-			DefaultCWD: globalCWD,
-			Users: []config.UserIdentity{
-				{ID: "alice", CWD: "/no/such/klax/cwd"},
-			},
-		},
-		store: st,
-	}
-
-	sess, _ := d.createSession("ui:alice", "user:alice", "main")
-
-	if sess.CWD != globalCWD {
-		t.Fatalf("session cwd = %q, want global fallback", sess.CWD)
+	first := d.store.Active("user:alice")
+	d.store.UpdateSession("user:alice", first.KlaxID, func(sess *session.Session) { sess.CWD = "/tmp/custom-session" })
+	d.ensureSession("ui:alice", "user:alice")
+	if sess := d.store.Active("user:alice"); sess.KlaxID != first.KlaxID || sess.CWD != "/tmp/custom-session" {
+		t.Fatalf("existing session changed: %+v", sess)
 	}
 }
 
-func TestEnsureSessionUsesUserDefaultOnlyForNewSession(t *testing.T) {
-	userCWD := t.TempDir()
-	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	st, err := session.LoadStore()
-	if err != nil {
-		t.Fatalf("LoadStore: %v", err)
-	}
-	d := &daemon{
-		cfg: &config.Config{
-			DefaultCWD: "/tmp/global",
-			Users: []config.UserIdentity{
-				{ID: "alice", CWD: userCWD},
-			},
-		},
-		store: st,
-	}
-
-	d.ensureSessionWithCWD("user:alice", "")
-	sess := st.Active("user:alice")
-	if sess == nil || sess.CWD != userCWD {
-		t.Fatalf("new session = %+v, want user cwd", sess)
-	}
-
-	st.UpdateSession("user:alice", st.Active("user:alice").KlaxID, func(sess *session.Session) {
-		sess.CWD = "/tmp/custom-session"
-	})
-	d.ensureSessionWithCWD("user:alice", "")
-	sess = st.Active("user:alice")
-	if sess.CWD != "/tmp/custom-session" {
-		t.Fatalf("existing session cwd = %q, want preserved custom cwd", sess.CWD)
-	}
-}
-
-// A brand-new session (none active yet) must prefer an explicit ScopeDefaults.CWD over
-// whatever forceCWD the caller derived — otherwise a chat whose sessions were all deleted
-// loses its /cwd default the moment the next message recreates one.
-func TestEnsureSessionWithCWDPrefersScopeDefaultOverForceCWD(t *testing.T) {
-	userCWD := t.TempDir()
-	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	st, err := session.LoadStore()
-	if err != nil {
-		t.Fatalf("LoadStore: %v", err)
-	}
-	d := &daemon{cfg: &config.Config{DefaultCWD: "/tmp/global"}, store: st}
-	st.UpdateScopeDefaults("user:alice", func(def *session.ScopeDefaults) { def.CWD = userCWD })
-
-	d.ensureSessionWithCWD("user:alice", "/tmp/some-other-forced-cwd")
-
-	sess := st.Active("user:alice")
-	if sess == nil || sess.CWD != userCWD {
-		t.Fatalf("new session = %+v, want ScopeDefaults.CWD %q to win over forceCWD", sess, userCWD)
+// What only a menu shortcut stands for cannot be typed, with or without arguments.
+func TestShortcutNamesCannotBeTyped(t *testing.T) {
+	for _, shortcut := range []string{"/m_x", "/t_high", "/v_1_2_3", "/s1", "/d1"} {
+		name, args := parseCommand(shortcut)
+		if len(args) != 1 || !strings.Contains(name, " ") {
+			t.Fatalf("%s = %q %q, want a name with a space and one argument", shortcut, name, args)
+		}
+		if typed, _ := parseCommand("/" + name); typed == name {
+			t.Fatalf("%q can be typed", name)
+		}
 	}
 }
 
@@ -328,7 +266,10 @@ func TestCWDCommandBecomesNewSessionDefault(t *testing.T) {
 	}
 
 	// /new should pick up the /cwd override, not some other stale default.
-	sess, _ := d.createSession(chatID, sk, "second")
+	sess, err := d.createSession(sk, chatID, settingsPatch{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if sess.CWD != newCWD {
 		t.Fatalf("new session CWD = %q, want the /cwd override %q", sess.CWD, newCWD)
 	}
@@ -376,12 +317,12 @@ func TestGroupsOnReplacesActiveSessionWhenItDoesNotMatchGroupCWD(t *testing.T) {
 
 	groupCWD := d.sessionCWD(chatID)
 	d.enableGroupChat(chatID, groupCWD)
-	d.store.New(sk, "group", groupCWD, d.fallbackScopeDefaults())
+	addSession(d.store, sk, "group", groupCWD, d.fallbackScopeDefaults())
 
 	// A second session (e.g. from the Web UI) takes over as active with an unrelated
 	// cwd, leaving the first (matching the group's cwd) inactive but not deleted.
 	otherCWD := t.TempDir()
-	d.store.New(sk, "other", otherCWD, d.fallbackScopeDefaults())
+	addSession(d.store, sk, "other", otherCWD, d.fallbackScopeDefaults())
 
 	d.handleCommand(chatID, "m1", "/groups on")
 
@@ -389,6 +330,39 @@ func TestGroupsOnReplacesActiveSessionWhenItDoesNotMatchGroupCWD(t *testing.T) {
 	if active == nil || active.CWD != groupCWD {
 		t.Fatalf("active session after /groups on = %+v, want CWD=%q (the group's), not left on the unrelated %q",
 			active, groupCWD, otherCWD)
+	}
+}
+
+// A command changes the active session and the template of the next one alike; a refused one
+// changes neither.
+func TestRunCommandsConfigureTheTemplateToo(t *testing.T) {
+	d := newTestDaemon(t)
+	const sk = "tg:1"
+	d.ensureSession(sk, sk)
+	// The page has configured this session by itself, past the template.
+	if _, err := d.changeSettings(sk, d.store.Active(sk).KlaxID, settingsPatch{Backend: str2("claude")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		command string
+		want    session.RunSettings
+	}{
+		{"/backend codex", session.RunSettings{Backend: "codex"}},
+		{"/model gpt-5.6-sol", session.RunSettings{Backend: "codex", ModelRequested: "gpt-5.6-sol"}},
+		{"/t_ultra", session.RunSettings{Backend: "codex", ModelRequested: "gpt-5.6-sol", Think: "ultra"}},
+		{"/t_absent", session.RunSettings{Backend: "codex", ModelRequested: "gpt-5.6-sol", Think: "ultra"}},
+		{"/backend absent", session.RunSettings{Backend: "codex", ModelRequested: "gpt-5.6-sol", Think: "ultra"}},
+		{"/model unlisted", session.RunSettings{Backend: "codex", ModelRequested: "unlisted"}},
+		{"/backend claude", session.RunSettings{Backend: "claude"}},
+	} {
+		d.handleCommand(sk, "", step.command)
+		if sess, def := d.store.Active(sk).RunSettings, d.scopeDefaults(sk).RunSettings; sess != step.want || def != step.want {
+			t.Fatalf("%s: session %+v, template %+v, want both %+v", step.command, sess, def, step.want)
+		}
+	}
+	d.handleCommand(sk, "", "/new")
+	if sess := d.store.Active(sk); len(d.store.SessionsFor(sk)) != 2 || sess.RunSettings != (session.RunSettings{Backend: "claude"}) {
+		t.Fatalf("new session = %+v, want the template's settings", sess)
 	}
 }
 

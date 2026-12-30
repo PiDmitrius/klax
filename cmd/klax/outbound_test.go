@@ -33,7 +33,7 @@ func TestRewriteOutboundForUI(t *testing.T) {
 
 	d := newTestDeliveryDaemon(&fakeTransport{})
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
-	d.store.New("tg:1", "one", cwd, session.ScopeDefaults{})
+	addSession(d.store, "tg:1", "one", cwd, session.ScopeDefaults{})
 	d.runners = make(map[runnerKey]*sessionRunner)
 	d.uiHub = newUIHub() // UI on: the file-link rewrite is enabled
 	klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
@@ -90,7 +90,7 @@ func TestRewriteOutboundSurvivesADeletedOriginal(t *testing.T) {
 
 	d := newTestDeliveryDaemon(&fakeTransport{})
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
-	d.store.New("tg:1", "one", cwd, session.ScopeDefaults{})
+	addSession(d.store, "tg:1", "one", cwd, session.ScopeDefaults{})
 	d.runners = make(map[runnerKey]*sessionRunner)
 	d.uiHub = newUIHub()
 	klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
@@ -125,7 +125,7 @@ func TestRewriteOutboundCapturesEachTurnsVersion(t *testing.T) {
 
 	d := newTestDeliveryDaemon(&fakeTransport{})
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
-	d.store.New("tg:1", "one", cwd, session.ScopeDefaults{})
+	addSession(d.store, "tg:1", "one", cwd, session.ScopeDefaults{})
 	d.runners = make(map[runnerKey]*sessionRunner)
 	d.uiHub = newUIHub()
 	klaxID := d.store.SessionsFor("tg:1")[0].KlaxID

@@ -277,7 +277,7 @@ func (d *daemon) effortsForModel(backend, model string) []modelEntry {
 }
 
 func (d *daemon) backendText(sk string, sess *session.Session) string {
-	current := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
+	current := d.backendName(sk, sess)
 	backends := []string{"claude", "codex"}
 	var sb strings.Builder
 	for _, name := range backends {
@@ -291,8 +291,7 @@ func (d *daemon) backendText(sk string, sess *session.Session) string {
 }
 
 func (d *daemon) modelText(sk string, sess *session.Session) string {
-	def := d.scopeDefaults(sk)
-	backend := resolveSessionBackend(sess, def, d.cfg.GetDefaultBackend())
+	backend := d.backendName(sk, sess)
 	models := d.modelsForBackend(backend)
 
 	var sb strings.Builder
@@ -317,8 +316,7 @@ func (d *daemon) modelText(sk string, sess *session.Session) string {
 }
 
 func (d *daemon) thinkText(sk string, sess *session.Session) string {
-	def := d.scopeDefaults(sk)
-	backend := resolveSessionBackend(sess, def, d.cfg.GetDefaultBackend())
+	backend := d.backendName(sk, sess)
 	efforts := d.effortsForModel(backend, sess.ModelRequested)
 
 	var sb strings.Builder
@@ -513,7 +511,7 @@ func (d *daemon) statusText(chatID string) string {
 		}
 	}
 
-	backend := resolveSessionBackend(sess, d.scopeDefaults(chatID), d.cfg.GetDefaultBackend())
+	backend := d.backendName(chatID, sess)
 	model := sess.ModelUsed
 	if model == "" {
 		model = sess.ModelRequested
@@ -573,7 +571,7 @@ func timeAgo(t time.Time) string {
 func (d *daemon) hasMultipleBackends(sk string, sessions []*session.Session) bool {
 	seen := ""
 	for _, s := range sessions {
-		b := effectiveBackendName(d.cfg, d.scopeDefaults(sk), s)
+		b := d.backendName(sk, s)
 		if seen == "" {
 			seen = b
 		} else if seen != b {
@@ -594,7 +592,7 @@ func (d *daemon) formatSessionLine(sk string, sb *strings.Builder, i int, s *ses
 	}
 	backendSuffix := ""
 	if showBackend {
-		b := effectiveBackendName(d.cfg, d.scopeDefaults(sk), s)
+		b := d.backendName(sk, s)
 		backendSuffix = fmt.Sprintf(" (%s)", b)
 	}
 	if s.Active {

@@ -60,7 +60,7 @@ func TestHandleFileUsesDisplayNameForDownload(t *testing.T) {
 
 	d := newTestDeliveryDaemon(&fakeTransport{})
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
-	sess := d.store.New("user:alice", "one", cwd, session.ScopeDefaults{})
+	sess := addSession(d.store, "user:alice", "one", cwd, session.ScopeDefaults{})
 	store := sessfiles.Open("user:alice", sess.KlaxID)
 	file, err := os.Open(src)
 	if err != nil {
@@ -205,14 +205,14 @@ func TestNewSessionAfterDeleteGetsFreshStore(t *testing.T) {
 	d.store = &session.Store{Chats: map[string]*session.ChatSessions{}, Scope: map[string]*session.ScopeDefaults{}}
 	sk := "user:alice"
 
-	a := d.store.New(sk, "a", "/tmp", session.ScopeDefaults{})
+	a := addSession(d.store, sk, "a", "/tmp", session.ScopeDefaults{})
 	if _, err := d.sessionStore(sk, a.KlaxID).Commit(sessfiles.LinkRecord{Blob: "000001-01-x.png", Name: "x.png", ContentType: "image/png"}); err != nil {
 		t.Fatal(err)
 	}
 	d.removeSessionStore(sk, a.KlaxID) // marks a's canonical Store removed
 	delete(d.store.Chats, sk)
 
-	b := d.store.New(sk, "b", "/tmp", session.ScopeDefaults{})
+	b := addSession(d.store, sk, "b", "/tmp", session.ScopeDefaults{})
 	if b.KlaxID == a.KlaxID {
 		t.Fatalf("klax_id reused after delete: %s", b.KlaxID)
 	}

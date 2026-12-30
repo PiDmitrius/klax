@@ -271,7 +271,7 @@ func (d *daemon) replayDurableQueues() {
 	for sk, cs := range d.store.Chats {
 		for _, sess := range cs.Sessions {
 			if sess.BackendID != "" {
-				backend := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
+				backend := d.backendName(sk, sess)
 				warm = append(warm, transcriptRef{sk, backend, sess.BackendID})
 			}
 			sr := d.getRunner(sk, sess.KlaxID)

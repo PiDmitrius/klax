@@ -55,13 +55,13 @@ cat >/dev/null
 	if !strings.Contains(text, "new-model[1m]") || strings.Contains(text, "New &lt;Model&gt;") {
 		t.Fatal(text)
 	}
-	if _, err = f.d.validateSettingsPatch(sess, "claude", false, uiSettingsPatch{ModelRequested: str2("opus")}); err != nil {
+	if _, err = validate(f.d, sess, "claude", false, settingsPatch{ModelRequested: str2("opus")}); err != nil {
 		t.Fatal("existing choice rejected", err)
 	}
-	if _, err = f.d.validateSettingsPatch(sess, "claude", false, uiSettingsPatch{ModelRequested: str2("new-model[1m]")}); err != nil {
+	if _, err = validate(f.d, sess, "claude", false, settingsPatch{ModelRequested: str2("new-model[1m]")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.d.validateSettingsPatch(sess, "codex", false, uiSettingsPatch{ModelRequested: str2("new-model[1m]")}); err == nil {
+	if _, err = validate(f.d, sess, "codex", false, settingsPatch{ModelRequested: str2("new-model[1m]")}); err == nil {
 		t.Fatal("backend catalogs mixed")
 	}
 	selected := f.d.modelsForBackend("claude")[0]
@@ -202,7 +202,7 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if got := f.d.store.Get("user:test", f.klaxID).Think; got != "ultra" {
 				t.Fatal(got)
 			}
-			if err = f.d.applyUISessionSettings("user:test", f.klaxID, uiSettingsPatch{ModelRequested: str2("small")}); err != nil {
+			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{ModelRequested: str2("small")}); err != nil {
 				t.Fatal(err)
 			}
 			sess := f.d.store.Get("user:test", f.klaxID)
@@ -213,7 +213,7 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if !strings.Contains(text, "/t_high") || strings.Contains(text, "/t_ultra") {
 				t.Fatal(text)
 			}
-			if err = f.d.applyUISessionSettings("user:test", f.klaxID, uiSettingsPatch{Think: str2("ultra")}); err == nil {
+			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{Think: str2("ultra")}); err == nil {
 				t.Fatal("unsupported effort accepted")
 			}
 			f.d.handleCommand(chatID, "", "/t_ultra")
@@ -270,14 +270,13 @@ func TestConcurrentModelEffortSettings(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		f.d.store.UpdateSession("user:test", f.klaxID, func(s *session.Session) { s.Backend = "codex"; s.ModelRequested = "large"; s.Think = "high" })
 		start, done := make(chan struct{}), make(chan error, 2)
-		go func() {
+		change := func(p settingsPatch) {
 			<-start
-			done <- f.d.applyUISessionSettingsCore("user:test", f.klaxID, uiSettingsPatch{ModelRequested: str2("small")})
-		}()
-		go func() {
-			<-start
-			done <- f.d.applyUISessionSettingsCore("user:test", f.klaxID, uiSettingsPatch{Think: str2("ultra")})
-		}()
+			_, err := f.d.changeSettings("user:test", f.klaxID, p)
+			done <- err
+		}
+		go change(settingsPatch{ModelRequested: str2("small")})
+		go change(settingsPatch{Think: str2("ultra")})
 		close(start)
 		a, b := <-done, <-done
 		s := f.d.store.Get("user:test", f.klaxID)

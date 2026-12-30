@@ -9,11 +9,20 @@ import (
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
-func TestValidateSettingsPatchLocksCWDAfterFirstMessage(t *testing.T) {
+// validate checks a patch against cur the way changeSettings and createSession do.
+func validate(d *daemon, cur *session.Session, backend string, busy bool, p settingsPatch) (resolvedPatch, error) {
+	r, err := resolvePatch(p)
+	if err == nil {
+		err = d.checkPatch(&r, cur, backend, busy)
+	}
+	return r, err
+}
+
+func TestPatchLocksCWDAfterFirstMessage(t *testing.T) {
 	newCWD := t.TempDir()
 	cur := &session.Session{CWD: t.TempDir(), Messages: 1}
 
-	_, err := (&daemon{}).validateSettingsPatch(cur, "claude", false, uiSettingsPatch{CWD: &newCWD})
+	_, err := validate(&daemon{}, cur, "claude", false, settingsPatch{CWD: &newCWD})
 
 	uerr, ok := err.(*uiErr)
 	if !ok || uerr == nil {
@@ -24,11 +33,11 @@ func TestValidateSettingsPatchLocksCWDAfterFirstMessage(t *testing.T) {
 	}
 }
 
-func TestValidateSettingsPatchAllowsCWDBeforeFirstMessage(t *testing.T) {
+func TestPatchAllowsCWDBeforeFirstMessage(t *testing.T) {
 	newCWD := t.TempDir()
 	cur := &session.Session{CWD: t.TempDir(), Messages: 0}
 
-	r, err := (&daemon{}).validateSettingsPatch(cur, "claude", false, uiSettingsPatch{CWD: &newCWD})
+	r, err := validate(&daemon{}, cur, "claude", false, settingsPatch{CWD: &newCWD})
 
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
@@ -38,10 +47,8 @@ func TestValidateSettingsPatchAllowsCWDBeforeFirstMessage(t *testing.T) {
 	}
 }
 
-// applyUISessionSettingsCore must re-check the cwd lock itself, not rely solely on the
-// snapshot validateSettingsPatch validated earlier — closing the gap where a message
-// starts and finishes between that snapshot and the actual mutation.
-func TestApplyUISessionSettingsCoreRejectsCWDOnceMessagesStarted(t *testing.T) {
+// The cwd lock is checked against the stored session at the moment of the change.
+func TestChangeSettingsRejectsCWDOnceMessagesStarted(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "tg:test"
 	sk := d.sessionKey(chatID)
@@ -49,7 +56,7 @@ func TestApplyUISessionSettingsCoreRejectsCWDOnceMessagesStarted(t *testing.T) {
 	d.store.UpdateSession(sk, sess.KlaxID, func(s *session.Session) { s.Messages = 1 })
 
 	newCWD := t.TempDir()
-	err := d.applyUISessionSettingsCore(sk, sess.KlaxID, uiSettingsPatch{CWD: &newCWD})
+	_, err := d.changeSettings(sk, sess.KlaxID, settingsPatch{CWD: &newCWD})
 
 	uerr, ok := err.(*uiErr)
 	if !ok || uerr.status != 409 {
@@ -63,7 +70,7 @@ func TestApplyUISessionSettingsCoreRejectsCWDOnceMessagesStarted(t *testing.T) {
 func TestSettingsOfAnUnknownSessionAreNotFound(t *testing.T) {
 	d := newTestDaemon(t)
 	cwd := t.TempDir()
-	if err := d.applyUISessionSettingsCore("tg:test", "unknown", uiSettingsPatch{CWD: &cwd}); err != session.ErrSessionNotFound {
+	if _, err := d.changeSettings("tg:test", "unknown", settingsPatch{CWD: &cwd}); err != session.ErrSessionNotFound {
 		t.Fatalf("err = %v, want session.ErrSessionNotFound (reported as session-not-found)", err)
 	}
 }
@@ -83,25 +90,18 @@ func TestSettingsFailReportsVanishedSession(t *testing.T) {
 	}
 }
 
-// createUISessionAtomic replaces the WHOLE ScopeDefaults record (Store.AddWithDefaults does
-// `*s.scope(chatID) = *defaults`) — an already-set /cwd default must survive confirming a
-// Web UI "new session" draft with no explicit cwd override, not get reset to "".
-func TestCreateUISessionAtomicPreservesExistingCWDDefault(t *testing.T) {
+// createSession replaces the whole template of the chat: a /cwd default already there must survive
+// a new session that names no cwd.
+func TestCreateSessionPreservesExistingCWDDefault(t *testing.T) {
 	d := newTestDaemon(t)
-	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	var loadErr error
-	d.store, loadErr = session.LoadStore()
-	if loadErr != nil {
-		t.Fatal(loadErr)
-	}
 	chatID := "tg:test"
 	sk := d.sessionKey(chatID)
 	existingCWD := t.TempDir()
 	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) { def.CWD = existingCWD })
 
-	sess, err := d.createUISessionAtomic(sk, chatID, uiSettingsPatch{})
+	sess, err := d.createSession(sk, chatID, settingsPatch{})
 	if err != nil {
-		t.Fatalf("createUISessionAtomic: %v", err)
+		t.Fatalf("createSession: %v", err)
 	}
 	if sess.CWD != existingCWD {
 		t.Fatalf("new session CWD = %q, want the existing /cwd default %q", sess.CWD, existingCWD)
@@ -111,25 +111,19 @@ func TestCreateUISessionAtomicPreservesExistingCWDDefault(t *testing.T) {
 	}
 }
 
-func TestCreateUISessionAtomicKeepsCWDFromConfigDynamic(t *testing.T) {
+func TestCreateSessionKeepsCWDFromConfigDynamic(t *testing.T) {
 	d := newTestDaemon(t)
-	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	var err error
-	d.store, err = session.LoadStore()
-	if err != nil {
-		t.Fatal(err)
-	}
 	chatID := "tg:test"
 	sk := d.sessionKey(chatID)
 	for range 2 {
 		d.cfg.DefaultCWD = t.TempDir()
-		sess, err := d.createUISessionAtomic(sk, chatID, uiSettingsPatch{})
+		sess, err := d.createSession(sk, chatID, settingsPatch{})
 		if err != nil || sess.CWD != d.cfg.DefaultCWD || d.scopeDefaults(sk).CWD != "" {
 			t.Fatalf("create = %+v, defaults = %+v, err = %v", sess, d.scopeDefaults(sk), err)
 		}
 	}
 	explicit := t.TempDir()
-	sess, err := d.createUISessionAtomic(sk, chatID, uiSettingsPatch{CWD: &explicit})
+	sess, err := d.createSession(sk, chatID, settingsPatch{CWD: &explicit})
 	if err != nil || sess.CWD != explicit || d.scopeDefaults(sk).CWD != explicit {
 		t.Fatalf("explicit cwd create = %+v, defaults = %+v, err = %v", sess, d.scopeDefaults(sk), err)
 	}
@@ -138,11 +132,11 @@ func TestCreateUISessionAtomicKeepsCWDFromConfigDynamic(t *testing.T) {
 // A group is a view label, not a run parameter: it may be changed at any time, including while the
 // session is answering. Every field that DOES affect the run must stay refused meanwhile — the two
 // halves of that rule are asserted together so neither can drift.
-func TestValidateSettingsPatchTreatsGroupsAsFreeWhileBusy(t *testing.T) {
+func TestPatchTreatsGroupsAsFreeWhileBusy(t *testing.T) {
 	cur := &session.Session{CWD: t.TempDir(), Messages: 1, Groups: []string{"work"}}
 	groups := []string{"work", "klax"}
 
-	r, err := (&daemon{}).validateSettingsPatch(cur, "claude", true, uiSettingsPatch{Groups: &groups})
+	r, err := validate(&daemon{}, cur, "claude", true, settingsPatch{Groups: &groups})
 	if err != nil {
 		t.Fatalf("groups rejected while busy: %v", err)
 	}
@@ -151,14 +145,15 @@ func TestValidateSettingsPatchTreatsGroupsAsFreeWhileBusy(t *testing.T) {
 	}
 
 	str := func(s string) *string { return &s }
-	runAffecting := map[string]uiSettingsPatch{
+	runAffecting := map[string]settingsPatch{
 		"backend": {Backend: str("codex")},
 		"model":   {ModelRequested: str("")},
 		"think":   {Think: str("")},
 		"cwd":     {CWD: str(t.TempDir())},
 	}
+	cur.Messages = 0 // otherwise the cwd is refused for being locked
 	for name, patch := range runAffecting {
-		if _, err := (&daemon{}).validateSettingsPatch(cur, "claude", true, patch); err == nil {
+		if _, err := validate(&daemon{}, cur, "claude", true, patch); err == nil {
 			t.Fatalf("%s was accepted while busy — only groups and name are free", name)
 		}
 	}
@@ -166,25 +161,25 @@ func TestValidateSettingsPatchTreatsGroupsAsFreeWhileBusy(t *testing.T) {
 
 // The field is a whole-set replacement, so an explicit empty slice CLEARS every group. A nil pointer
 // (the field absent from the patch) must leave the stored set alone.
-func TestApplySettingsPatchClearsGroupsOnExplicitEmptySet(t *testing.T) {
+func TestPatchClearsGroupsOnExplicitEmptySet(t *testing.T) {
 	cur := &session.Session{CWD: t.TempDir(), Groups: []string{"work", "klax"}}
 	empty := []string{}
 
-	r, err := (&daemon{}).validateSettingsPatch(cur, "claude", false, uiSettingsPatch{Groups: &empty})
+	r, err := validate(&daemon{}, cur, "claude", false, settingsPatch{Groups: &empty})
 	if err != nil {
 		t.Fatalf("empty group set rejected: %v", err)
 	}
-	applySettingsPatch(cur, r)
+	r.apply(cur)
 	if len(cur.Groups) != 0 {
 		t.Fatalf("groups = %v, want cleared", cur.Groups)
 	}
 
 	cur.Groups = []string{"work"}
-	r, err = (&daemon{}).validateSettingsPatch(cur, "claude", false, uiSettingsPatch{Name: str2("renamed")})
+	r, err = validate(&daemon{}, cur, "claude", false, settingsPatch{Name: str2("renamed")})
 	if err != nil {
 		t.Fatalf("name patch rejected: %v", err)
 	}
-	applySettingsPatch(cur, r)
+	r.apply(cur)
 	if len(cur.Groups) != 1 || cur.Groups[0] != "work" {
 		t.Fatalf("groups = %v, want untouched by an unrelated patch", cur.Groups)
 	}
@@ -192,11 +187,11 @@ func TestApplySettingsPatchClearsGroupsOnExplicitEmptySet(t *testing.T) {
 
 // A name that would make `#<group>` ambiguous against a session address or a computed view is a client
 // error, not a silently ignored value.
-func TestValidateSettingsPatchRejectsAmbiguousGroupName(t *testing.T) {
+func TestPatchRejectsAmbiguousGroupName(t *testing.T) {
 	cur := &session.Session{CWD: t.TempDir()}
 	for _, bad := range []string{"is:unread", "a/b", "a#b", "*"} {
 		groups := []string{bad}
-		_, err := (&daemon{}).validateSettingsPatch(cur, "claude", false, uiSettingsPatch{Groups: &groups})
+		_, err := validate(&daemon{}, cur, "claude", false, settingsPatch{Groups: &groups})
 		uerr, ok := err.(*uiErr)
 		if !ok || uerr == nil {
 			t.Fatalf("group %q: err = %v, want a *uiErr", bad, err)

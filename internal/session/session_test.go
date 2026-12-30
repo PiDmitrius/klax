@@ -19,6 +19,14 @@ func openStore(t *testing.T) *Store {
 	return store
 }
 
+// New adds a session configured by the chat's template and makes it active, without a save.
+func (s *Store) New(chatID, name, cwd string, fallback ScopeDefaults) *Session {
+	for _, sess := range s.SessionsFor(chatID) {
+		s.UpdateSession(chatID, sess.KlaxID, func(sess *Session) { sess.Active = false })
+	}
+	return s.Ensure(chatID, name, cwd, fallback)
+}
+
 func TestLoadStorePinsLegacyUsedSessionsToClaude(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("KLAX_DATA_DIR", tmp)
@@ -101,7 +109,7 @@ func TestNewSnapshotsScopeDefaults(t *testing.T) {
 		Scope: make(map[string]*ScopeDefaults),
 	}
 
-	def := store.EnsureScopeDefaults("user:alice", ScopeDefaults{Backend: "claude"})
+	def := store.EnsureScopeDefaults("user:alice", ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}})
 	if def.Backend != "claude" {
 		t.Fatalf("defaults backend = %q, want claude", def.Backend)
 	}
@@ -148,7 +156,7 @@ func TestNewAssignsUniqueKlaxIDAcrossRapidCalls(t *testing.T) {
 		Chats: make(map[string]*ChatSessions),
 		Scope: make(map[string]*ScopeDefaults),
 	}
-	defaults := ScopeDefaults{Backend: "claude"}
+	defaults := ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}}
 
 	const n = 5
 	seen := make(map[string]bool, n)
@@ -273,9 +281,9 @@ func TestKeyMigrationRefusesConflictingDirectories(t *testing.T) {
 
 func TestAddPersistedInsertsFullyFormedSessionActivating(t *testing.T) {
 	store := openStore(t)
-	first := store.New("user:alice", "one", "/tmp", ScopeDefaults{Backend: "claude"})
+	first := store.New("user:alice", "one", "/tmp", ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}})
 	// The fully-formed session must become active and deactivate the previous one.
-	added, err := store.AddPersisted("user:alice", &Session{Name: "two", Backend: "codex", ModelRequested: "m", CWD: "/w"}, nil)
+	added, err := store.AddPersisted("user:alice", &Session{Name: "two", CWD: "/w", RunSettings: RunSettings{Backend: "codex", ModelRequested: "m"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,8 +316,8 @@ func TestAddPersistedInsertsFullyFormedSessionActivating(t *testing.T) {
 
 func TestAddPersistedCommitsSessionAndTemplateTogether(t *testing.T) {
 	store := openStore(t)
-	def := &ScopeDefaults{Backend: "codex", ModelRequested: "m", Think: "high"}
-	added, err := store.AddPersisted("user:alice", &Session{Name: "new", CWD: "/tmp", Backend: "codex"}, def)
+	def := &ScopeDefaults{RunSettings: RunSettings{Backend: "codex", ModelRequested: "m", Think: "high"}}
+	added, err := store.AddPersisted("user:alice", &Session{Name: "new", CWD: "/tmp", RunSettings: RunSettings{Backend: "codex"}}, def)
 	if err != nil || added.KlaxID == "" {
 		t.Fatalf("session was not added: %+v, %v", added, err)
 	}
@@ -353,7 +361,7 @@ func TestReorderRearrangesAndToleratesPartialOrder(t *testing.T) {
 	}
 	var ids []string
 	for i := 0; i < 4; i++ {
-		ids = append(ids, store.New("user:alice", "s", "/tmp", ScopeDefaults{Backend: "claude"}).KlaxID)
+		ids = append(ids, store.New("user:alice", "s", "/tmp", ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}}).KlaxID)
 	}
 	// ids is [a,b,c,d] in creation order. A filtered (group) strip showing only c and d drags them
 	// into the order [d,c]: the SLOTS they occupied (2 and 3) are refilled, and a/b never move.
@@ -398,7 +406,7 @@ func TestReorderWithinOneGroupLeavesDisjointGroupUntouched(t *testing.T) {
 	}
 	var ids []string
 	for i := 0; i < 4; i++ {
-		ids = append(ids, store.New("user:alice", "s", "/tmp", ScopeDefaults{Backend: "claude"}).KlaxID)
+		ids = append(ids, store.New("user:alice", "s", "/tmp", ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}}).KlaxID)
 	}
 	// Interleaved membership: x = {a, c}, y = {b, d}.
 	reorder(ids[2], ids[0]) // drag inside x: c before a
@@ -479,7 +487,7 @@ func TestGetReturnsCloneByKlaxID(t *testing.T) {
 		Chats: make(map[string]*ChatSessions),
 		Scope: make(map[string]*ScopeDefaults),
 	}
-	sess := store.New("user:alice", "main", "/tmp", ScopeDefaults{Backend: "claude"})
+	sess := store.New("user:alice", "main", "/tmp", ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}})
 
 	got := store.Get("user:alice", sess.KlaxID)
 	if got == nil {
@@ -547,38 +555,6 @@ func TestLoadStoreKeepsEmptyScopeDefaultsAsExplicitDefault(t *testing.T) {
 	}
 	if def.Think != "" {
 		t.Fatalf("defaults think = %q, want explicit empty default", def.Think)
-	}
-}
-
-func TestSetCWDIfMessages0RejectsWhenMessagesAlreadyStarted(t *testing.T) {
-	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
-	sess := store.New("tg:1", "one", "/original", ScopeDefaults{})
-	store.UpdateSession("tg:1", sess.KlaxID, func(s *Session) { s.Messages = 1 })
-
-	got, ok := store.SetCWDIfMessages0("tg:1", sess.KlaxID, "/new")
-
-	if ok {
-		t.Fatal("SetCWDIfMessages0 must refuse once Messages > 0")
-	}
-	if got == nil || got.CWD != "/original" {
-		t.Fatalf("session CWD = %+v, want unchanged /original", got)
-	}
-	if store.ScopeDefaults("tg:1").CWD == "/new" {
-		t.Fatal("ScopeDefaults.CWD must not change when the session-level write was refused")
-	}
-}
-
-func TestSetCWDIfMessages0SetsSessionAndScopeDefaultsTogether(t *testing.T) {
-	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
-	sess := store.New("tg:1", "one", "/original", ScopeDefaults{})
-
-	got, ok := store.SetCWDIfMessages0("tg:1", sess.KlaxID, "/new")
-
-	if !ok || got.CWD != "/new" {
-		t.Fatalf("SetCWDIfMessages0 = %+v, %v, want CWD=/new, true", got, ok)
-	}
-	if store.ScopeDefaults("tg:1").CWD != "/new" {
-		t.Fatal("ScopeDefaults.CWD must be set together with the session's CWD")
 	}
 }
 

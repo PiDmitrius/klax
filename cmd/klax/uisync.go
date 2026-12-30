@@ -596,7 +596,7 @@ func (s *uiServer) handleState(w http.ResponseWriter, r *http.Request) {
 	readOnly := s.readOnly(r)
 	sk := s.d.sessionKey(s.chatID(user))
 	if !readOnly {
-		s.d.ensureSessionWithCWD(sk, s.d.sessionCWD(s.chatID(user)))
+		s.d.ensureSession(s.chatID(user), sk)
 	}
 	var resp struct {
 		At       string          `json:"at"`
@@ -758,7 +758,7 @@ func (s *uiServer) handleTranscript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Only the window's own transcript is waited for, and before the detector is locked.
-	backend := resolveSessionBackend(sess, s.d.scopeDefaults(sk), s.d.cfg.GetDefaultBackend())
+	backend := s.d.backendName(sk, sess)
 	_, _ = history.Load(backend, sess.BackendID) // a failure is reported by the detector
 	var resp struct {
 		At     string    `json:"at"`

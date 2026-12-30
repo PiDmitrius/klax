@@ -258,8 +258,8 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 			}
 			out[i] = &session.Session{
 				KlaxID: mapping[key][i].KlaxID, BackendID: o.ID, Name: o.Name, CWD: o.CWD,
-				LastUsed: o.LastUsed, Active: o.Active, Backend: o.Backend,
-				ModelUsed: o.Model, ModelRequested: o.ModelOverride, Think: think,
+				LastUsed: o.LastUsed, Active: o.Active, ModelUsed: o.Model,
+				RunSettings:   session.RunSettings{Backend: o.Backend, ModelRequested: o.ModelOverride, Think: think},
 				ContextWindow: o.ContextWindow, ContextUsed: o.ContextUsed,
 				Messages: o.Messages, Groups: o.Groups,
 				ReadPos:   session.FormatReadPos(o.ReadThroughTurn, o.ReadThroughBlock),
@@ -275,8 +275,8 @@ func convertStore(old legacyStore, mapping map[string][]migratedSession) any {
 			mode = "any"
 		}
 		scope[key] = &session.ScopeDefaults{
-			Backend: o.Backend, ModelRequested: o.Model, Think: o.Think,
-			CWD: o.CWD, GroupMode: o.GroupMode, GroupVerbose: o.GroupVerbose,
+			RunSettings: session.RunSettings{Backend: o.Backend, ModelRequested: o.Model, Think: o.Think},
+			CWD:         o.CWD, GroupMode: o.GroupMode, GroupVerbose: o.GroupVerbose,
 			GroupAttachmentMode: mode,
 		}
 	}

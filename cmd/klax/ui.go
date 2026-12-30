@@ -229,50 +229,6 @@ func (d *daemon) queuedCount(sk string, klaxID string) int {
 	return n
 }
 
-func (d *daemon) createUISessionAtomic(sk, chatID string, patch uiSettingsPatch) (*session.Session, error) {
-	def := d.scopeDefaults(sk)
-	backend := resolveSessionBackend(nil, def, d.cfg.GetDefaultBackend())
-	// Seed a message-less session from the scope defaults (what createSession would have produced),
-	// then validate + apply the draft on it — all in memory, before the store is touched.
-	sess := &session.Session{
-		Name:           "session",
-		Backend:        backend,
-		ModelRequested: def.ModelRequested,
-		Think:          def.Think,
-		CWD:            d.defaultSessionCWD(chatID, sk),
-	}
-	if draftHasFields(patch) {
-		r, err := d.validateSettingsPatch(sess, backend, false, patch) // fresh session: never busy/locked
-		if err != nil {
-			return nil, err
-		}
-		applySettingsPatch(sess, r)
-	}
-	newDefaults := session.ScopeDefaults{
-		Backend:             resolveSessionBackend(sess, def, d.cfg.GetDefaultBackend()),
-		ModelRequested:      sess.ModelRequested,
-		Think:               sess.Think,
-		CWD:                 def.CWD,
-		GroupMode:           def.GroupMode,
-		GroupVerbose:        def.GroupVerbose,
-		GroupAttachmentMode: def.GroupAttachmentMode,
-	}
-	if patch.CWD != nil {
-		newDefaults.CWD = sess.CWD
-	}
-	klaxID, err := d.store.AddPersisted(sk, sess, &newDefaults)
-	if err != nil {
-		return nil, &uiErr{status: http.StatusInternalServerError, msg: "Не удалось сохранить сессию"}
-	}
-	d.broadcastSessions(sk)
-	return klaxID, nil
-}
-
-// renameSession renames one session (by klax_id) and pushes the updated tab strip.
-func (d *daemon) renameSession(sk string, klaxID string, name string) error {
-	return d.applyUISessionSettings(sk, klaxID, uiSettingsPatch{Name: &name})
-}
-
 // reorderSessions applies the tab strip's drag-and-drop order (by klax_id) and
 // pushes the updated strip. A no-op order change persists nothing.
 func (d *daemon) reorderSessions(sk string, order []string) (bool, error) {
@@ -301,7 +257,7 @@ func (d *daemon) closeSession(sk string, klaxID string) (bool, error) {
 func (d *daemon) sessionsSnapshot(sk string, sessions []*session.Session, models map[string]sessionModel, readOnly bool) []uiSessionInfo {
 	out := make([]uiSessionInfo, 0, len(sessions))
 	for _, s := range sessions {
-		backend := resolveSessionBackend(s, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
+		backend := d.backendName(sk, s)
 		readTurn, readBlock := s.ReadPosition(readOnly)
 		model := models[s.KlaxID]
 		out = append(out, uiSessionInfo{
@@ -339,7 +295,7 @@ func (d *daemon) readModelBuild(sk string, sess *session.Session) (sessionModel,
 	if st == nil {
 		return sessionModel{}, false
 	}
-	backend := resolveSessionBackend(sess, d.scopeDefaults(sk), d.cfg.GetDefaultBackend())
+	backend := d.backendName(sk, sess)
 	qm, qs := st.QueueStat()
 	busy := d.isSessionBusy(sk, sess.KlaxID)
 	key := uiUnreadKey{sk: sk, klaxID: sess.KlaxID}
@@ -937,18 +893,15 @@ func (s *uiServer) handleNew(w http.ResponseWriter, r *http.Request) {
 	}
 	// Optional initial settings — the same fields as POST /api/settings — so the session is born
 	// configured. An empty body creates a session with the scope defaults.
-	var body uiSettingsPatch
+	var body settingsPatch
 	if err := decodeAPIRequest(r.Body, &body, true); err != nil {
 		apiFail(w, http.StatusBadRequest, "bad-request", "Некорректный запрос")
 		return
 	}
 	sk := s.d.sessionKey(s.chatID(user))
-	// Atomic create: validate + configure the session, then a SINGLE save + broadcast. A rejected
-	// draft (e.g. an inaccessible cwd) creates nothing and returns the real reason; nothing external
-	// ever sees a defaults placeholder, and a crash before the save leaves no half-built session.
-	sess, createErr := s.d.createUISessionAtomic(sk, s.chatID(user), body)
-	if createErr != nil {
-		settingsFail(w, createErr)
+	sess, err := s.d.createSession(sk, s.chatID(user), body)
+	if err != nil {
+		settingsFail(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -979,7 +932,7 @@ func (s *uiServer) handleRename(w http.ResponseWriter, r *http.Request) {
 	if !s.requireSession(w, sk, body.KlaxID) {
 		return
 	}
-	if err := s.d.renameSession(sk, body.KlaxID, body.Name); err != nil {
+	if _, err := s.d.changeSettings(sk, body.KlaxID, settingsPatch{Name: &body.Name}); err != nil {
 		settingsFail(w, err)
 		return
 	}

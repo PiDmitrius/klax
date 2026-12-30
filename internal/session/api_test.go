@@ -12,7 +12,7 @@ func TestAddPersistedFailureRestoresSessionAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := s.New("user:test", "first", "/work", ScopeDefaults{Backend: "codex"})
+	first := s.New("user:test", "first", "/work", ScopeDefaults{RunSettings: RunSettings{Backend: "codex"}})
 	if err := s.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func TestAddPersistedFailureRestoresSessionAndDefaults(t *testing.T) {
 	if err := os.Mkdir(s.path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.AddPersisted("user:test", &Session{Name: "uncommitted"}, &ScopeDefaults{Backend: "claude"})
+	_, err = s.AddPersisted("user:test", &Session{Name: "uncommitted"}, &ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}})
 	if err == nil {
 		t.Fatal("expected save failure")
 	}
