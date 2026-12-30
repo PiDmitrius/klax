@@ -29,8 +29,8 @@ func decodeEvent(t *testing.T, raw json.RawMessage) uiEventJSON {
 
 func TestQueuedCountExcludesFirstIdleQueuedMessage(t *testing.T) {
 	d := &daemon{runners: map[runnerKey]*sessionRunner{}}
-	sr := &sessionRunner{runner: runner.New(), queue: []queuedMsg{{turnSeq: 1}}}
-	d.runners[runnerKey{sk: "user:x", klaxID: "s1"}] = sr
+	sr := d.getRunner("user:x", "s1")
+	sr.queue = []queuedMsg{{turnSeq: 1}}
 	if got := d.queuedCount("user:x", "s1"); got != 0 {
 		t.Fatalf("idle first queued count = %d, want 0", got)
 	}

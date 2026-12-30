@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -131,21 +133,41 @@ func (r *resolvedPatch) apply(cur *session.Session) {
 	}
 }
 
-// changeSettings applies a patch to one session, saves it and pushes the updated strip. The chat's
-// template for new sessions is not touched: on the page each tab is configured by itself.
-func (d *daemon) changeSettings(sk, klaxID string, p settingsPatch) (*session.Session, error) {
+// leave makes the settings of a session the template of the chat's next ones.
+func (r *resolvedPatch) leave(sess *session.Session, def *session.ScopeDefaults) {
+	if r.p.touchesRun() {
+		def.RunSettings = sess.RunSettings
+		def.Backend = r.backend
+	}
+	if r.p.CWD != nil {
+		def.CWD = sess.CWD
+	}
+}
+
+// changeSettings applies a patch to one session, saves it and pushes the updated strip. With `next` the
+// chat's next session starts the same way; on the page each tab is configured by itself.
+func (d *daemon) changeSettings(sk, klaxID string, p settingsPatch, next bool) (*session.Session, error) {
 	r, err := resolvePatch(p)
 	if err != nil {
 		return nil, err
 	}
-	def := d.scopeDefaults(sk)
+	if d.store.Get(sk, klaxID) == nil {
+		return nil, session.ErrSessionNotFound
+	}
+	sr := d.getRunner(sk, klaxID)
+	sr.acceptMu.Lock() // a session at rest stays so: it can accept no message
+	defer sr.acceptMu.Unlock()
 	busy := d.isSessionBusy(sk, klaxID)
-	sess, err := d.store.UpdateSessionPersisted(sk, klaxID,
-		func(cur *session.Session) error {
-			return d.checkPatch(&r, cur, resolveSessionBackend(cur, def, d.cfg.GetDefaultBackend()), busy)
-		},
-		r.apply,
-	)
+	sess, err := d.store.UpdateSessionPersisted(sk, klaxID, func(cur *session.Session, def *session.ScopeDefaults) error {
+		if err := d.checkPatch(&r, cur, resolveSessionBackend(cur, def, d.cfg.GetDefaultBackend()), busy); err != nil {
+			return err
+		}
+		r.apply(cur)
+		if next {
+			r.leave(cur, def)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -154,39 +176,44 @@ func (d *daemon) changeSettings(sk, klaxID string, p settingsPatch) (*session.Se
 }
 
 // createSession adds a session configured by the chat's template and the patch and makes what came
-// out the template of the next one. It is built in memory and published by one save: a refused patch
-// or a failed save creates nothing.
+// out the template of the next one. A refused patch or a failed save creates nothing.
 func (d *daemon) createSession(sk, chatID string, p settingsPatch) (*session.Session, error) {
 	r, err := resolvePatch(p)
 	if err != nil {
 		return nil, err
 	}
-	def := d.scopeDefaults(sk)
-	sess := &session.Session{Name: "session", CWD: d.defaultSessionCWD(chatID, sk), RunSettings: def.RunSettings}
-	sess.Backend = resolveSessionBackend(nil, def, d.cfg.GetDefaultBackend())
-	if err := d.checkPatch(&r, sess, sess.Backend, false); err != nil { // a new session is never busy or locked
+	cwd := d.defaultSessionCWD(chatID, sk)
+	sess, err := d.store.AddPersisted(sk, func(def *session.ScopeDefaults) (*session.Session, error) {
+		sess := &session.Session{Name: "session", CWD: cmp.Or(def.CWD, cwd), RunSettings: def.RunSettings}
+		sess.Backend = resolveSessionBackend(nil, def, d.cfg.GetDefaultBackend())
+		if err := d.checkPatch(&r, sess, sess.Backend, false); err != nil { // a new session is never busy or locked
+			return nil, err
+		}
+		r.apply(sess)
+		r.leave(sess, def)
+		return sess, nil
+	})
+	var refused *uiErr
+	switch {
+	case errors.As(err, &refused):
 		return nil, err
-	}
-	r.apply(sess)
-	def.RunSettings = sess.RunSettings
-	if p.CWD != nil {
-		def.CWD = sess.CWD
-	}
-	sess, err = d.store.AddPersisted(sk, sess, def)
-	if err != nil {
+	case err != nil:
+		log.Printf("save new session (%s): %v", sk, err)
 		return nil, &uiErr{status: http.StatusInternalServerError, msg: "Не удалось сохранить сессию"}
 	}
 	d.broadcastSessions(sk)
 	return sess, nil
 }
 
-// ensureSession gives a chat its first session.
+// ensureSession gives a chat its first session. When it cannot be saved the chat goes without one, and
+// what needs it says so.
 func (d *daemon) ensureSession(chatID, sk string) {
 	if d.store.Active(sk) != nil {
 		return
 	}
-	d.store.Ensure(sk, "default", d.defaultSessionCWD(chatID, sk), d.fallbackScopeDefaults())
-	d.saveStore()
+	if err := d.store.Ensure(sk, "default", d.defaultSessionCWD(chatID, sk), d.fallbackScopeDefaults()); err != nil {
+		log.Printf("save first session (%s): %v", sk, err)
+	}
 }
 
 // defaultSessionCWD resolves the working directory a fresh session would inherit

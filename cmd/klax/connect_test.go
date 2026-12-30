@@ -6,187 +6,151 @@ import (
 	"errors"
 	"log"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PiDmitrius/klax/internal/config"
 	"github.com/PiDmitrius/klax/internal/transport"
 )
 
-// One platform being down must not hold up anything else. The call under test runs in a goroutine so
-// a synchronous implementation FAILS here rather than hanging the suite.
-func TestConnectTransportDoesNotBlockTheCaller(t *testing.T) {
-	blocked := make(chan struct{})
-	defer close(blocked)
+// messengerWith returns a daemon with one messenger whose handshake is `hello`, and the number of its
+// polls that have begun and that go on.
+func messengerWith(hello func() error) (d *daemon, begun, going *atomic.Int32) {
+	begun, going = new(atomic.Int32), new(atomic.Int32)
+	d = &daemon{disabled: map[string]bool{}, conns: map[string]*connection{}}
+	d.channels = map[string]channel{"tg": {hello: hello, run: func(ctx context.Context) {
+		begun.Add(1)
+		going.Add(1)
+		<-ctx.Done()
+		going.Add(-1)
+	}}}
+	return d, begun, going
+}
 
-	returned := make(chan struct{})
-	go func() {
-		connectTransport("down", func() error {
-			<-blocked // never returns until the test releases it
+func (d *daemon) turn(name string, on bool) { // what /transports does
+	if !on {
+		d.disconnect(name)
+		return
+	}
+	d.mu.Lock()
+	delete(d.disabled, name)
+	d.mu.Unlock()
+	d.connect(name)
+}
+
+// One platform being down must not hold up anything else, and it is tried until it answers.
+func TestConnectRetriesUntilThePlatformAnswers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		d, begun, _ := messengerWith(func() error {
+			if attempts.Add(1) < 3 {
+				return &transport.APIError{Platform: "tg", Code: 502, Description: "Bad Gateway"}
+			}
 			return nil
-		}, func() {}, nil)
-		close(returned)
-	}()
-
-	select {
-	case <-returned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("connectTransport blocked its caller")
-	}
-}
-
-func TestConnectTransportRetriesUntilThePlatformAnswers(t *testing.T) {
-	orig := connectBackoff
-	connectBackoff = func(int) time.Duration { return 5 * time.Millisecond }
-	defer func() { connectBackoff = orig }()
-
-	var attempts atomic.Int32
-	ready := make(chan struct{})
-	connectTransport("flaky", func() error {
-		if attempts.Add(1) < 3 {
-			return &transport.APIError{Platform: "tg", Code: 502, Description: "Bad Gateway"}
+		})
+		d.connect("tg")
+		synctest.Wait()
+		if attempts.Load() != 1 || begun.Load() != 0 {
+			t.Fatalf("%d attempts, %d polls at once; want one and none", attempts.Load(), begun.Load())
 		}
-		return nil
-	}, func() { close(ready) }, nil)
-
-	select {
-	case <-ready:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("transport never became ready after %d attempts", attempts.Load())
-	}
-	if got := attempts.Load(); got < 3 {
-		t.Fatalf("became ready after %d attempts, want the transient failures to have been retried", got)
-	}
-}
-
-// A handshake that succeeds after `/transports off` must not start the poller. The retry runs for the
-// whole outage, so the gap between the command and the callback is unbounded, not a scheduling skew.
-func TestStartPollRespectsDisabledAtTheMomentItStarts(t *testing.T) {
-	d := &daemon{
-		disabled: map[string]bool{"tg": true},
-		channels: map[string]channel{"tg": {run: func(context.Context) {}}},
-		pollCtx:  make(map[string]context.CancelFunc),
-	}
-
-	d.startPoll("tg") // the late ready-callback of a background handshake
-
-	d.mu.Lock()
-	_, running := d.pollCtx["tg"]
-	d.mu.Unlock()
-	if running {
-		t.Fatal("a disabled transport started polling")
-	}
-
-	// Enabling clears the flag first, so the same call now starts it.
-	d.mu.Lock()
-	delete(d.disabled, "tg")
-	d.mu.Unlock()
-	d.startPoll("tg")
-	d.mu.Lock()
-	_, running = d.pollCtx["tg"]
-	d.mu.Unlock()
-	if !running {
-		t.Fatal("an enabled transport did not start polling")
-	}
-}
-
-// Enabling a transport must re-run its readiness check, not start a raw poll loop: after a permanent
-// failure the credentials were never validated, and the handshake is the only thing that validates them.
-func TestConnectRevalidatesBeforePolling(t *testing.T) {
-	orig := connectBackoff
-	connectBackoff = func(int) time.Duration { return 5 * time.Millisecond }
-	defer func() { connectBackoff = orig }()
-
-	var shook atomic.Int32
-	ready := make(chan struct{})
-	d := &daemon{
-		disabled:   map[string]bool{},
-		connecting: map[string]bool{},
-		pollCtx:    make(map[string]context.CancelFunc),
-		channels:   map[string]channel{"tg": {run: func(context.Context) { close(ready) }, hello: func() error { shook.Add(1); return nil }}},
-	}
-
-	d.connect("tg")
-	select {
-	case <-ready:
-	case <-time.After(2 * time.Second):
-		t.Fatal("poll never started")
-	}
-	if shook.Load() != 1 {
-		t.Fatalf("handshake ran %d times, want exactly 1 before polling", shook.Load())
-	}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if attempts.Load() != 3 || begun.Load() != 1 {
+			t.Fatalf("%d attempts, %d polls; want 3 and 1", attempts.Load(), begun.Load())
+		}
+		d.disconnect("tg")
+	})
 }
 
 // The handshake DISCARDS the platform's pending updates, so re-running it against a transport that is
 // already polling would eat live messages and move the bot's cursor under its own poll loop.
 // `/transports on` for an already-enabled transport must therefore do nothing.
-func TestConnectIsIdempotentWhileAlreadyPolling(t *testing.T) {
-	var shook atomic.Int32
-	ready := make(chan struct{})
-	var once sync.Once
-	d := &daemon{
-		disabled:   map[string]bool{},
-		connecting: map[string]bool{},
-		pollCtx:    make(map[string]context.CancelFunc),
-		channels:   map[string]channel{"tg": {run: func(context.Context) { once.Do(func() { close(ready) }) }, hello: func() error { shook.Add(1); return nil }}},
-	}
-
-	d.connect("tg")
-	select {
-	case <-ready:
-	case <-time.After(2 * time.Second):
-		t.Fatal("poll never started")
-	}
-	// Wait until the transport is polling AND the in-flight marker has cleared, so the second connect
-	// can only be stopped by the "already polling" check — otherwise this would pass on timing alone.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		d.mu.Lock()
-		_, polling := d.pollCtx["tg"]
-		inFlight := d.connecting["tg"]
-		d.mu.Unlock()
-		if polling && !inFlight {
-			break
+func TestConnectIsIdempotent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shook := 0
+		d, begun, _ := messengerWith(func() error { shook++; return nil })
+		for range 3 {
+			d.turn("tg", true)
+			synctest.Wait()
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	d.mu.Lock()
-	_, polling := d.pollCtx["tg"]
-	inFlight := d.connecting["tg"]
-	d.mu.Unlock()
-	if !polling || inFlight {
-		t.Fatalf("setup did not settle: polling=%v inFlight=%v", polling, inFlight)
-	}
-
-	d.connect("tg") // a second `/transports on`
-	time.Sleep(200 * time.Millisecond)
-	if got := shook.Load(); got != 1 {
-		t.Fatalf("handshake ran %d times; re-running it drains and discards pending updates", got)
-	}
+		if shook != 1 || begun.Load() != 1 {
+			t.Fatalf("%d handshakes, %d polls; want one of each", shook, begun.Load())
+		}
+		d.disconnect("tg")
+	})
 }
 
-// A permanent error abandons one transport's connection attempt and leaves the rest running.
-func TestConnectTransportGivesUpOnAPermanentError(t *testing.T) {
-	var attempts atomic.Int32
-	var readyCalled atomic.Bool
-	connectTransport("badtoken", func() error {
-		attempts.Add(1)
-		return &transport.APIError{Platform: "tg", Code: 401, Description: "Unauthorized"}
-	}, func() { readyCalled.Store(true) }, nil)
+// A permanent error abandons one transport's connection attempt, and enabling it tries again.
+func TestConnectGivesUpOnAPermanentError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		d, begun, _ := messengerWith(func() error {
+			attempts++
+			return &transport.APIError{Platform: "tg", Code: 401, Description: "Unauthorized"}
+		})
+		for want := 1; want <= 2; want++ {
+			d.turn("tg", true)
+			time.Sleep(time.Hour)
+			synctest.Wait()
+			if attempts != want || begun.Load() != 0 {
+				t.Fatalf("%d attempts, %d polls; want %d and none", attempts, begun.Load(), want)
+			}
+		}
+	})
+}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && attempts.Load() == 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(300 * time.Millisecond) // long enough for a retry, if one were coming
-	if got := attempts.Load(); got != 1 {
-		t.Fatalf("permanent failure was attempted %d times, want exactly 1", got)
-	}
-	if readyCalled.Load() {
-		t.Fatal("a permanently failed transport must not start its poll loop")
-	}
+// `/transports off` holds whenever it comes: during an outage, a handshake or a poll. And `on` after
+// it waits for what is still under way, or the two would take updates from each other.
+func TestDisconnectEndsWhateverIsUnderWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var down atomic.Bool
+		down.Store(true)
+		answer := make(chan struct{})
+		shook := 0
+		d, begun, going := messengerWith(func() error {
+			shook++
+			if down.Load() {
+				return &transport.APIError{Platform: "tg", Code: 502, Description: "Bad Gateway"}
+			}
+			<-answer
+			return nil
+		})
+		d.turn("tg", true)
+		synctest.Wait()
+		d.turn("tg", false) // during the outage
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if shook != 1 {
+			t.Fatalf("a transport turned off was tried %d times", shook)
+		}
+		down.Store(false)
+		d.turn("tg", true)
+		synctest.Wait()
+		d.turn("tg", false) // during the handshake
+		d.turn("tg", true)
+		synctest.Wait()
+		if shook != 2 {
+			t.Fatalf("%d handshakes, the last two at once", shook)
+		}
+		answer <- struct{}{}
+		synctest.Wait()
+		if shook != 3 || begun.Load() != 0 {
+			t.Fatalf("%d handshakes, %d polls; want the third one alone and no poll yet", shook, begun.Load())
+		}
+		answer <- struct{}{}
+		synctest.Wait()
+		if going.Load() != 1 {
+			t.Fatal("a transport turned on again does not receive")
+		}
+		d.turn("tg", false) // while it receives
+		d.connect("tg")
+		synctest.Wait()
+		if shook != 3 || begun.Load() != 1 || going.Load() != 0 {
+			t.Fatalf("%d handshakes, %d polls begun, %d go on; want nothing new and one poll that has ended", shook, begun.Load(), going.Load())
+		}
+	})
 }
 
 // Fixtures here are synthetic and must stay synthetic: redaction matches on shape, not value.

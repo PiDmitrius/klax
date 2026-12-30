@@ -110,7 +110,7 @@ expresses it, so an entry can be checked and can be proven stale.
 13. **Backend and CWD freeze once a session has messages.** Chat commands and the page change a
     session through the same `changeSettings` (`cmd/klax/settings.go`), which refuses under the
     store lock; that is what keeps a turn's file-link keys stable. Everything else that affects a
-    run is only busy-gated.
+    run is only busy-gated, while the session can accept no message.
 
 ## Files
 

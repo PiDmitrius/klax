@@ -7,7 +7,6 @@ import (
 	"log"
 	"maps"
 	"strings"
-	"time"
 
 	"github.com/PiDmitrius/klax/internal/config"
 	"github.com/PiDmitrius/klax/internal/timing"
@@ -73,39 +72,21 @@ func hasConfiguredTransport(cfg *config.Config) bool {
 	return false
 }
 
-// connectTransport runs one transport's startup handshake in the background and starts its poll loop
-// when it succeeds. A transient failure retries forever; a permanent one (bad or revoked token)
-// abandons this transport's connection attempt and leaves the rest of the daemon running.
-func connectTransport(name string, handshake func() error, onReady, onDone func()) {
-	go func() {
-		if onDone != nil {
-			defer onDone()
-		}
-		for attempt := 0; ; attempt++ {
-			err := handshake()
-			if err == nil {
-				onReady()
-				return
-			}
-			if isPermanentStartupError(err) {
-				log.Printf("[FAIL] %s not connected: %v — other transports are unaffected", name, err)
-				return
-			}
-			wait := retryWait(err, connectBackoff(attempt))
-			log.Printf("%s unreachable: %v (retry in %v)", name, err, wait)
-			time.Sleep(wait)
-		}
-	}()
-}
-
 // announceStartup tells the messengers the daemon is up, without waiting: a send retries for up to
 // sendTimeout per user against an unreachable platform, and nothing on the startup path may block on
 // that. The UI reads the same fact from /api/state.
 func (d *daemon) announceStartup(text string) { go d.notifyMessengerUsers(text) }
 
-// connect runs the readiness check of a messenger that is configured and not turned off in the
-// background, and starts its poll loop when it succeeds. Used at startup and by `/transports on`,
-// so enabling always revalidates.
+// connection is what a channel does until ctx ends: it tries to reach the platform and then receives.
+type connection struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{} // closed when nothing of it runs any more
+}
+
+// connect starts a channel that is configured and not turned off, in the background: a platform that
+// does not answer holds up nothing else. Used at startup and by `/transports on`, so enabling always
+// revalidates.
 //
 // Idempotent, and that is load-bearing: the handshake drains the platform's pending updates, which
 // DISCARDS them. Re-running it against a transport that is already polling would eat live messages
@@ -113,23 +94,56 @@ func (d *daemon) announceStartup(text string) { go d.notifyMessengerUsers(text) 
 func (d *daemon) connect(name string) {
 	c, ok := d.channels[name]
 	d.mu.Lock()
-	_, polling := d.pollCtx[name]
-	if !ok || polling || d.disabled[name] || d.connecting[name] {
-		d.mu.Unlock()
+	defer d.mu.Unlock()
+	last := d.conns[name]
+	if !ok || d.disabled[name] || last != nil && last.ctx.Err() == nil {
 		return
 	}
-	d.connecting[name] = true
-	d.mu.Unlock()
-
-	connectTransport(name, c.hello, func() { d.startPoll(name) }, func() {
-		d.mu.Lock()
-		delete(d.connecting, name)
-		d.mu.Unlock()
-	})
+	conn := &connection{done: make(chan struct{})}
+	conn.ctx, conn.cancel = context.WithCancel(context.Background())
+	d.conns[name] = conn
+	go func() {
+		defer close(conn.done)
+		defer conn.cancel()
+		if last != nil {
+			<-last.done
+		}
+		if c.hello == nil || greet(conn.ctx, name, c.hello) {
+			log.Printf("poll started: %s", name)
+			c.run(conn.ctx)
+			log.Printf("poll stopped: %s", name)
+		}
+	}()
 }
 
-// connectBackoff is a variable so tests can shorten the schedule.
-var connectBackoff = timing.RetryDelay
+// disconnect turns a channel off: it neither receives nor tries to reach its platform.
+func (d *daemon) disconnect(name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.disabled[name] = true
+	if conn := d.conns[name]; conn != nil {
+		conn.cancel()
+	}
+}
+
+// greet repeats a platform's handshake until it succeeds and reports whether it has. A permanent error
+// (a bad or revoked token) and the end of ctx give up.
+func greet(ctx context.Context, name string, hello func() error) bool {
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		err := hello()
+		if err == nil {
+			return ctx.Err() == nil
+		}
+		if isPermanentStartupError(err) {
+			log.Printf("[FAIL] %s not connected: %v — other transports are unaffected", name, err)
+			return false
+		}
+		wait := retryWait(err, timing.RetryDelay(attempt))
+		log.Printf("%s unreachable: %v (retry in %v)", name, err, wait)
+		sleepCtx(ctx, wait)
+	}
+	return false
+}
 
 func isPermanentStartupError(err error) bool {
 	var apiErr *transport.APIError
@@ -176,46 +190,6 @@ func (d *daemon) answerFormat(chatID string) string {
 	}
 	_, _, f := d.transportFor(chatID)
 	return f
-}
-
-// startPoll starts receiving from the given channel.
-func (d *daemon) startPoll(name string) {
-	d.mu.Lock()
-	// A background handshake can succeed long after `/transports off` was issued — the retry runs for
-	// as long as the platform is down. Read the flag here, when the poll actually starts, so a
-	// disabled transport stays disabled. `/transports on` clears it before calling.
-	if d.disabled[name] {
-		d.mu.Unlock()
-		log.Printf("poll start skipped: %s is disabled", name)
-		return
-	}
-	// Stop existing loop if running.
-	if cancel, ok := d.pollCtx[name]; ok {
-		cancel()
-	}
-	c, ok := d.channels[name]
-	if !ok {
-		d.mu.Unlock()
-		log.Printf("poll start skipped: no channel %q", name)
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	d.pollCtx[name] = cancel
-	d.mu.Unlock()
-
-	go c.run(ctx)
-	log.Printf("poll started: %s", name)
-}
-
-// stopPoll stops receiving from the given channel.
-func (d *daemon) stopPoll(name string) {
-	d.mu.Lock()
-	if cancel, ok := d.pollCtx[name]; ok {
-		cancel()
-		delete(d.pollCtx, name)
-	}
-	d.mu.Unlock()
-	log.Printf("poll stopped: %s", name)
 }
 
 // notifyAllUsers sends a message to all allowed users on enabled platforms and returns the seq of

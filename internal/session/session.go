@@ -1,14 +1,16 @@
-// Package session manages coding sessions. Persisted mutations hold the store lock through
-// saving and restore the prior value on failure; unchanged mutations do not write.
+// Package session manages coding sessions. A mutation holds the store lock through saving and restores
+// the prior value on failure; an unchanged one does not write. UpdateSession leaves saving to its caller.
 package session
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -425,39 +427,34 @@ func (s *Store) EnsureScopeDefaults(chatID string, fallback ScopeDefaults) *Scop
 	return cloneDefaults(def)
 }
 
-func (s *Store) UpdateScopeDefaults(chatID string, fn func(*ScopeDefaults)) *ScopeDefaults {
+// UpdateScopeDefaults changes the chat's template and saves it. A change that cannot be saved is undone.
+func (s *Store) UpdateScopeDefaults(chatID string, fn func(*ScopeDefaults)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	def := s.scope(chatID)
-	fn(def)
-	return cloneDefaults(def)
+	return s.persistChatLocked(chatID, func() error {
+		fn(s.scope(chatID))
+		return nil
+	})
 }
 
 // ErrSessionNotFound is returned when klaxID has no match — e.g. the session was deleted
 // between an earlier lookup and this call.
 var ErrSessionNotFound = errors.New("session not found")
 
-// UpdateSessionPersisted applies fn to the session identified by klaxID only if check passes, both
-// under one lock: a precondition verified earlier (e.g. Messages==0) may have stopped holding by
-// now. check may inspect but must not mutate sess; nil passes. The error is check's own, a failed
-// save's, or ErrSessionNotFound.
-func (s *Store) UpdateSessionPersisted(chatID, klaxID string, check func(*Session) error, fn func(*Session)) (*Session, error) {
+// UpdateSessionPersisted changes a session and the chat's template as one and saves them. Nothing
+// changes when fn refuses or the save fails: fn sees both as they are now, whatever an earlier lookup
+// has shown (e.g. Messages==0). The error is fn's own, a failed save's, or ErrSessionNotFound.
+func (s *Store) UpdateSessionPersisted(chatID, klaxID string, fn func(*Session, *ScopeDefaults) error) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var updated *Session
 	err := s.persistChatLocked(chatID, func() error {
 		for _, sess := range s.chat(chatID).Sessions {
-			if sess.KlaxID != klaxID {
-				continue
+			if sess.KlaxID == klaxID {
+				err := fn(sess, s.scope(chatID))
+				updated = cloneSession(sess)
+				return err
 			}
-			if check != nil {
-				if err := check(sess); err != nil {
-					return err
-				}
-			}
-			fn(sess)
-			updated = cloneSession(sess)
-			return nil
 		}
 		return ErrSessionNotFound
 	})
@@ -467,24 +464,31 @@ func (s *Store) UpdateSessionPersisted(chatID, klaxID string, check func(*Sessio
 	return updated, nil
 }
 
+// persistChatLocked runs edit on the sessions and the template of a chat and saves what it has changed.
+// Both are as before when edit or the save fails.
 func (s *Store) persistChatLocked(chatID string, edit func() error) error {
-	old, existed := s.Chats[chatID]
-	var prior *ChatSessions
-	if existed {
-		prior = &ChatSessions{Sessions: cloneSessions(old.Sessions)}
+	var chat *ChatSessions
+	if cs, ok := s.Chats[chatID]; ok {
+		chat = &ChatSessions{Sessions: cloneSessions(cs.Sessions)}
 	}
+	def := cloneDefaults(s.Scope[chatID])
 	err := edit()
-	if err == nil && !reflect.DeepEqual(prior, s.Chats[chatID]) {
+	if err == nil && !(reflect.DeepEqual(chat, s.Chats[chatID]) && reflect.DeepEqual(def, s.Scope[chatID])) {
 		err = s.saveLocked()
 	}
 	if err != nil {
-		if existed {
-			s.Chats[chatID] = prior
-		} else {
-			delete(s.Chats, chatID)
-		}
+		restore(s.Chats, chatID, chat)
+		restore(s.Scope, chatID, def)
 	}
 	return err
+}
+
+func restore[T any](m map[string]*T, key string, was *T) {
+	if was == nil {
+		delete(m, key)
+	} else {
+		m[key] = was
+	}
 }
 
 func (s *Store) UpdateSession(chatID, klaxID string, fn func(*Session)) *Session {
@@ -512,24 +516,30 @@ func (s *Store) Get(chatID, klaxID string) *Session {
 	return nil
 }
 
-// Ensure returns the chat's active session, adding one configured by the chat's template when there
-// is none.
-func (s *Store) Ensure(chatID, name, cwd string, defaults ScopeDefaults) *Session {
+// Ensure gives a chat that has no active session one configured by the chat's template. `defaults` and
+// `cwd` are for what the template leaves open.
+func (s *Store) Ensure(chatID, name, cwd string, defaults ScopeDefaults) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cs := s.chat(chatID)
-	def := s.scope(chatID)
-	if def.Backend == "" {
-		def.Backend = defaults.Backend
-	}
-	for _, sess := range cs.Sessions {
-		if sess.Active {
-			return cloneSession(sess)
+	return s.persistChatLocked(chatID, func() error {
+		if slices.ContainsFunc(s.chat(chatID).Sessions, func(sess *Session) bool { return sess.Active }) {
+			return nil
 		}
+		def := s.scope(chatID)
+		def.Backend = cmp.Or(def.Backend, defaults.Backend)
+		s.addLocked(chatID, &Session{Name: name, CWD: cmp.Or(def.CWD, cwd), RunSettings: def.RunSettings})
+		return nil
+	})
+}
+
+// addLocked makes sess the chat's active session under a new klax_id.
+func (s *Store) addLocked(chatID string, sess *Session) {
+	cs := s.chat(chatID)
+	for _, existing := range cs.Sessions {
+		existing.Active = false
 	}
-	sess := &Session{KlaxID: s.newKlaxID(), Name: name, CWD: cwd, Active: true, RunSettings: def.RunSettings}
+	sess.KlaxID, sess.Active = s.newKlaxID(), true
 	cs.Sessions = append(cs.Sessions, sess)
-	return cloneSession(sess)
 }
 
 // ReorderPersisted rearranges a chat's sessions to match the given order of klax ids (the tab
@@ -620,57 +630,46 @@ func (s *Store) reorderLocked(chatID string, order []string) bool {
 	return true
 }
 
-func (s *Store) Switch(chatID string, idx int) *Session {
+// Switch makes the chat's session at idx the active one, or returns ErrSessionNotFound.
+func (s *Store) Switch(chatID string, idx int) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cs := s.chat(chatID)
-	if idx < 0 || idx >= len(cs.Sessions) {
+	var active *Session
+	err := s.persistChatLocked(chatID, func() error {
+		sessions := s.chat(chatID).Sessions
+		if idx < 0 || idx >= len(sessions) {
+			return ErrSessionNotFound
+		}
+		for i, sess := range sessions {
+			sess.Active = i == idx
+		}
+		active = cloneSession(sessions[idx])
 		return nil
-	}
-	for _, sess := range cs.Sessions {
-		sess.Active = false
-	}
-	cs.Sessions[idx].Active = true
-	return cloneSession(cs.Sessions[idx])
-}
-
-// AddPersisted inserts an already-formed session under a new klax_id as the chat's active one. With
-// defaults it also becomes the chat's template for new sessions: both change under one lock, so of
-// two concurrent creates the later one wins as a whole. The store takes ownership of sess.
-func (s *Store) AddPersisted(chatID string, sess *Session, defaults *ScopeDefaults) (*Session, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	oldChat, hadChat := s.Chats[chatID]
-	var prior *ChatSessions
-	if hadChat {
-		cp := *oldChat
-		cp.Sessions = cloneSessions(oldChat.Sessions)
-		prior = &cp
-	}
-	oldDefaults, hadDefaults := s.Scope[chatID]
-	priorDefaults := cloneDefaults(oldDefaults)
-	cs := s.chat(chatID)
-	for _, existing := range cs.Sessions {
-		existing.Active = false
-	}
-	sess.KlaxID = s.newKlaxID()
-	sess.Active = true
-	cs.Sessions = append(cs.Sessions, sess)
-	if defaults != nil {
-		*s.scope(chatID) = *defaults
-	}
-	if err := s.saveLocked(); err != nil {
-		if hadChat {
-			s.Chats[chatID] = prior
-		} else {
-			delete(s.Chats, chatID)
-		}
-		if hadDefaults {
-			s.Scope[chatID] = priorDefaults
-		} else {
-			delete(s.Scope, chatID)
-		}
+	})
+	if err != nil {
 		return nil, err
 	}
-	return cloneSession(sess), nil
+	return active, nil
+}
+
+// AddPersisted adds the session build makes under a new klax_id as the chat's active one and saves it
+// along with what build has changed in the chat's template: of two concurrent creates the later one wins
+// as a whole. Nothing changes when build refuses or the save fails. The store takes ownership of the session.
+func (s *Store) AddPersisted(chatID string, build func(*ScopeDefaults) (*Session, error)) (*Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var added *Session
+	err := s.persistChatLocked(chatID, func() error {
+		sess, err := build(s.scope(chatID))
+		if err != nil {
+			return err
+		}
+		s.addLocked(chatID, sess)
+		added = cloneSession(sess)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return added, nil
 }

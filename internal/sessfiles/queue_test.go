@@ -90,7 +90,10 @@ func TestKeyMigrationPreservesDurableQueue(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sess := store.Ensure(oldKey, "pending", "/tmp", session.ScopeDefaults{})
+			if err := store.Ensure(oldKey, "pending", "/tmp", session.ScopeDefaults{}); err != nil {
+				t.Fatal(err)
+			}
+			sess := store.Active(oldKey)
 			s := Open(oldKey, sess.KlaxID)
 			seq, files, _, _, err := s.Enqueue(Incoming{ChatID: "tg:1", MsgID: "1", Nonce: "pending", Text: "message", Files: []NamedReader{nr("report.txt", "DATA")}})
 			if err != nil {

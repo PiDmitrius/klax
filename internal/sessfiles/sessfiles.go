@@ -1,6 +1,6 @@
 // Package sessfiles owns a session's working directory under the klax data dir
 // (<data>/sessions/<keydir>/<klax_id>/): durable inbound/outbound files named by
-// turn, and — wired later — the durable queue log.
+// turn, and the durable queue log.
 //
 // Files are named "<turn_seq>-<NN>-name.ext": the turn id (allocated by the
 // durable-queue layer, passed in here) and a 1-based per-turn file index, so
@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/session"
@@ -325,8 +326,12 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
+// maxNameBytes is what a file system's limit leaves after the longest prefix of a stored name.
+const maxNameBytes = 255 - len("out-") - 32 - len("-")
+
 // Sanitize reduces a user/agent-supplied filename to a safe base name without control
-// characters: the name becomes a run-view directory entry and appears in prompt text.
+// characters: the name becomes a run-view directory entry and appears in prompt text. A name too
+// long to be stored loses the end before its extension.
 func Sanitize(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = filepath.Base(name)
@@ -339,6 +344,17 @@ func Sanitize(name string) string {
 	}, name)
 	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
 		return "attachment"
+	}
+	if len(name) > maxNameBytes {
+		ext := filepath.Ext(name)
+		if len(ext) > maxNameBytes/2 {
+			ext = "" // a dot in the text
+		}
+		end := maxNameBytes - len(ext)
+		for !utf8.RuneStart(name[end]) {
+			end--
+		}
+		name = name[:end] + ext
 	}
 	return name
 }

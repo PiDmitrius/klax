@@ -27,68 +27,76 @@ type groupMode struct {
 
 // group returns the chat's group mode and whether it is on. Groups are listed in the config; a YM
 // thread, which appears by itself, keeps the mode with its sessions.
-func (d *daemon) group(chatID string) (g groupMode, on bool) {
+func (d *daemon) group(chatID string) (groupMode, bool) {
 	if isYMThreadChatID(chatID) {
-		def := d.store.ScopeDefaults(d.sessionKey(chatID))
-		return groupMode{cwd: def.CWD, verbose: def.GroupVerbose == nil || *def.GroupVerbose}, def.GroupMode != nil && *def.GroupMode
+		return threadGroup(d.store.ScopeDefaults(d.sessionKey(chatID)))
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if g, on = d.groupChats[chatID]; !on {
+	return listedGroup(d.groupChats, chatID)
+}
+
+func threadGroup(def *session.ScopeDefaults) (groupMode, bool) {
+	return groupMode{cwd: def.CWD, verbose: def.GroupVerbose == nil || *def.GroupVerbose}, def.GroupMode != nil && *def.GroupMode
+}
+
+func listedGroup(groups map[string]groupMode, chatID string) (groupMode, bool) {
+	g, on := groups[chatID]
+	if !on {
 		g.verbose = true
 	}
 	return g, on
 }
 
-func (d *daemon) setGroup(chatID string, g groupMode, on bool) {
+// changeGroup changes the group mode of `target` for a command given in chatID and reports whether it
+// was saved. Nothing changes otherwise, and the chat is told.
+func (d *daemon) changeGroup(chatID, msgID, target string, change func(g *groupMode, on *bool)) bool {
+	err := d.saveGroup(target, change)
+	if err != nil {
+		log.Printf("save group mode (%s): %v", target, err)
+		d.sendMessage(chatID, msgID, saveFailedText)
+	}
+	return err == nil
+}
+
+func (d *daemon) saveGroup(chatID string, change func(g *groupMode, on *bool)) error {
 	if isYMThreadChatID(chatID) {
-		d.store.UpdateScopeDefaults(d.sessionKey(chatID), func(def *session.ScopeDefaults) {
+		return d.store.UpdateScopeDefaults(d.sessionKey(chatID), func(def *session.ScopeDefaults) {
+			g, on := threadGroup(def)
+			change(&g, &on)
 			def.CWD, def.GroupVerbose, def.GroupMode = g.cwd, &g.verbose, &on
 		})
-		d.saveStore()
-		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	groups, was := maps.Clone(d.groupChats), d.cfg.GroupChats
+	g, on := listedGroup(groups, chatID)
+	change(&g, &on)
 	if on {
-		d.groupChats[chatID] = g
+		groups[chatID] = g
 	} else {
-		delete(d.groupChats, chatID)
+		delete(groups, chatID)
 	}
 	d.cfg.GroupChats = nil
-	for _, id := range slices.Sorted(maps.Keys(d.groupChats)) {
-		gc := config.GroupChat{ID: id, CWD: d.groupChats[id].cwd}
-		if !d.groupChats[id].verbose {
+	for _, id := range slices.Sorted(maps.Keys(groups)) {
+		gc := config.GroupChat{ID: id, CWD: groups[id].cwd}
+		if !groups[id].verbose {
 			gc.Verbose = new(bool)
 		}
 		d.cfg.GroupChats = append(d.cfg.GroupChats, gc)
 	}
 	if err := config.Save(d.cfg); err != nil {
-		log.Printf("save config: %v", err)
+		d.cfg.GroupChats = was
+		return err
 	}
+	d.groupChats = groups
+	return nil
 }
 
 // isGroupChat returns true if the chat has group mode enabled.
 func (d *daemon) isGroupChat(chatID string) bool {
 	_, on := d.group(chatID)
 	return on
-}
-
-func (d *daemon) enableGroupChat(chatID, cwd string) {
-	g, _ := d.group(chatID)
-	g.cwd = cwd
-	d.setGroup(chatID, g, true)
-}
-
-func (d *daemon) disableGroupChat(chatID string) {
-	g, _ := d.group(chatID)
-	d.setGroup(chatID, g, false)
-}
-
-func (d *daemon) setGroupVerbose(chatID string, enabled bool) {
-	g, on := d.group(chatID)
-	g.verbose = enabled
-	d.setGroup(chatID, g, on)
 }
 
 func (d *daemon) chatVerboseEnabled(chatID string) bool {
@@ -99,24 +107,13 @@ func (d *daemon) chatVerboseEnabled(chatID string) bool {
 	return g.verbose
 }
 
-func (d *daemon) setGroupAttachmentMode(chatID, mode string) {
-	d.store.UpdateScopeDefaults(d.sessionKey(chatID), func(def *session.ScopeDefaults) {
-		def.GroupAttachmentMode = mode
-	})
-	d.saveStore()
-}
-
 func (d *daemon) groupAttachmentMode(chatID string) string {
 	if !isGroupChatID(chatID) {
 		return "on"
 	}
-	def := d.store.ScopeDefaults(d.sessionKey(chatID))
-	if def == nil {
-		return "on"
-	}
-	switch def.GroupAttachmentMode {
+	switch mode := d.store.ScopeDefaults(d.sessionKey(chatID)).GroupAttachmentMode; mode {
 	case "off", "on", "any":
-		return def.GroupAttachmentMode
+		return mode
 	}
 	return "on"
 }

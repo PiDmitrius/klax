@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -58,10 +59,9 @@ type daemon struct {
 	models       *modelcatalog.Store
 	cfg          *config.Config
 	state        *session.State
-	channels     map[string]channel            // by name: tg, mx, vk, ym, ui
-	disabled     map[string]bool               // channels turned off
-	pollCtx      map[string]context.CancelFunc // cancel functions for poll goroutines
-	connecting   map[string]bool               // handshakes in flight, so connect stays single-flight
+	channels     map[string]channel     // by name: tg, mx, vk, ym, ui
+	disabled     map[string]bool        // channels turned off
+	conns        map[string]*connection // by channel, the last one
 	store        *session.Store
 	runners      map[runnerKey]*sessionRunner // (sessionKey, klaxID) -> runner+queue
 	runnersMu    sync.Mutex
@@ -176,10 +176,6 @@ func (d *daemon) getRunner(sk string, klaxID string) *sessionRunner {
 	if !ok {
 		sr = &sessionRunner{runner: runner.New(), store: d.sessionStore(sk, klaxID)}
 		d.runners[key] = sr
-	} else if sr.store == nil {
-		// A runner injected without a store (only happens in tests that pre-populate
-		// d.runners directly) gets the CANONICAL one, so the durable-queue path never nils.
-		sr.store = d.sessionStore(sk, klaxID)
 	}
 	return sr
 }
@@ -272,7 +268,7 @@ type queuedMsg struct {
 	originalText string
 	notice       *queueNotice // nil when the message came from the web UI or did not have to wait
 	// Durable-queue references (the bytes live in the session's durable store, not
-	// here): turnSeq is the queue/turn id, files are stored names under files/, and
+	// here): turnSeq is the queue/turn id, files are stored names under files/.
 	turnSeq int64
 	files   []string
 	// sessKey + klaxID identify the session this message is bound to.
@@ -346,9 +342,7 @@ func runDaemon() {
 	// a message recovered from a previous run must run before newly accepted ones.
 	d.replayDurableQueues()
 
-	if _, ok := d.channels[uiPrefix]; ok {
-		d.startPoll(uiPrefix) // first: it depends on no remote platform
-	}
+	d.connect(uiPrefix) // first: it depends on no remote platform
 	d.announceStartup(text)
 	for _, name := range messengers {
 		d.connect(name)
@@ -378,8 +372,7 @@ func openDaemon(cfg *config.Config) (*daemon, error) {
 		cfg:        cfg,
 		state:      session.LoadState(),
 		disabled:   make(map[string]bool),
-		pollCtx:    make(map[string]context.CancelFunc),
-		connecting: make(map[string]bool),
+		conns:      make(map[string]*connection),
 		store:      store,
 		runners:    make(map[runnerKey]*sessionRunner),
 		sendPause:  make(map[string]time.Time),
@@ -400,7 +393,9 @@ func openDaemon(cfg *config.Config) (*daemon, error) {
 	if err := d.migrateSessionKeys(); err != nil {
 		return nil, err
 	}
-	d.loadGroups()
+	if err := d.loadGroups(); err != nil {
+		return nil, err
+	}
 	return d, d.openChannels()
 }
 
@@ -433,7 +428,7 @@ func (d *daemon) migrateSessionKeys() error {
 }
 
 // loadGroups reads the group modes of the config. A YM thread listed there moves to its sessions.
-func (d *daemon) loadGroups() {
+func (d *daemon) loadGroups() error {
 	threads := false
 	groups := d.cfg.GroupChats[:0]
 	for _, gc := range d.cfg.GroupChats {
@@ -443,19 +438,23 @@ func (d *daemon) loadGroups() {
 			d.groupChats[gc.ID] = g
 			continue
 		}
-		threads = true
-		if def := d.store.ScopeDefaults(gc.ID); def.CWD != "" {
-			g.cwd = def.CWD
+		err := d.saveGroup(gc.ID, func(cur *groupMode, on *bool) {
+			g.cwd = cmp.Or(cur.cwd, g.cwd)
+			*cur, *on = g, true
+		})
+		if err != nil {
+			return fmt.Errorf("move YM thread %s from the config: %w", gc.ID, err)
 		}
-		d.setGroup(gc.ID, g, true)
+		threads = true
 	}
 	if !threads {
-		return
+		return nil
 	}
 	d.cfg.GroupChats = groups
 	if err := config.Save(d.cfg); err != nil {
-		log.Printf("remove migrated YM threads from config: %v", err)
+		return fmt.Errorf("save the config without YM threads: %w", err)
 	}
+	return nil
 }
 
 func startupNotice(marker *restartMarker) (kind, text string) {
@@ -549,12 +548,6 @@ func formatBusyChats(chats []string) string {
 		return ""
 	}
 	return " [" + strings.Join(chats, ", ") + "]"
-}
-
-func (d *daemon) saveStore() {
-	if err := d.store.Save(); err != nil {
-		log.Printf("save sessions: %v", err)
-	}
 }
 
 func (d *daemon) saveState() {

@@ -26,6 +26,7 @@ import (
 const sessionBusyText = "⏳ Сессия занята: настройки нельзя менять до завершения. Дождись окончания или /abort."
 const noActiveSessionMessagesText = "Нет активных сообщений в сессии."
 const abortReplyText = "❌ Прерваны все сообщения в сессии."
+const saveFailedText = "❌ Не удалось сохранить настройки."
 
 // normalizeCommand turns a menu shortcut into the command it stands for. One that only a shortcut
 // can give has a space in its name, so it cannot be typed.
@@ -106,30 +107,17 @@ func (d *daemon) activeSession(chatID, msgID, sk string) *session.Session {
 	return sess
 }
 
-// configure applies a command's settings to the active session and makes what came out the chat's
-// template, so the next session starts the same way. nil means nothing changed and the chat has been
-// told why.
+// configure applies a command's settings to the active session and to the chat's next one. nil means
+// nothing changed and the chat has been told why.
 func (d *daemon) configure(chatID, msgID, sk string, p settingsPatch) *session.Session {
 	sess := d.activeSession(chatID, msgID, sk)
 	if sess == nil {
 		return nil
 	}
-	sess, err := d.changeSettings(sk, sess.KlaxID, p)
+	sess, err := d.changeSettings(sk, sess.KlaxID, p, true)
 	if err != nil {
 		d.sendMessage(chatID, msgID, refusalText(err, p))
-		return nil
 	}
-	backend := d.backendName(sk, sess)
-	d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
-		if p.touchesRun() {
-			def.RunSettings = sess.RunSettings
-			def.Backend = backend
-		}
-		if p.CWD != nil {
-			def.CWD = sess.CWD
-		}
-	})
-	d.saveStore()
 	return sess
 }
 
@@ -141,7 +129,7 @@ func refusalText(err error, p settingsPatch) string {
 		return "Нет активной сессии"
 	case !errors.As(err, &refused):
 		log.Printf("save settings: %v", err)
-		return "❌ Не удалось сохранить настройки."
+		return saveFailedText
 	case refused.code == "session-busy":
 		return sessionBusyText
 	case refused.status == http.StatusBadRequest && p.Think != nil:
@@ -270,7 +258,9 @@ func (d *daemon) handleVerboseSet(chatID, msgID, sk, mode string) {
 		d.sendMessage(chatID, msgID, d.verboseText(chatID))
 		return
 	}
-	d.setGroupVerbose(chatID, mode == "on")
+	if !d.changeGroup(chatID, msgID, chatID, func(g *groupMode, _ *bool) { g.verbose = mode == "on" }) {
+		return
+	}
 	if sess == nil {
 		d.sendMessage(chatID, msgID, d.verboseText(chatID))
 		return
@@ -291,7 +281,11 @@ func (d *daemon) handleAttachmentsSet(chatID, msgID, sk, mode string) {
 		d.sendMessage(chatID, msgID, d.attachmentsText(chatID))
 		return
 	}
-	d.setGroupAttachmentMode(chatID, mode)
+	if err := d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) { def.GroupAttachmentMode = mode }); err != nil {
+		log.Printf("save attachment mode (%s): %v", sk, err)
+		d.sendMessage(chatID, msgID, saveFailedText)
+		return
+	}
 	sess := d.store.Active(sk)
 	if sess == nil {
 		d.sendMessage(chatID, msgID, d.attachmentsText(chatID))
@@ -306,13 +300,16 @@ func (d *daemon) handleSessionSwitch(chatID, msgID, sk, n string) {
 		d.sendMessage(chatID, msgID, fmt.Sprintf("Нет сессии #%s", n))
 		return
 	}
-	sess := d.store.Switch(sk, idx-1)
-	if sess == nil {
+	sess, err := d.store.Switch(sk, idx-1)
+	switch {
+	case errors.Is(err, session.ErrSessionNotFound):
 		d.sendMessage(chatID, msgID, fmt.Sprintf("Нет сессии #%d", idx))
-		return
+	case err != nil:
+		log.Printf("switch session (%s): %v", sk, err)
+		d.sendMessage(chatID, msgID, "❌ Не удалось сохранить выбор сессии.")
+	default:
+		d.sendMessage(chatID, msgID, d.sessionCard("📌 Сессия", chatID, sk, sess, d.sessionsText(sk)))
 	}
-	d.saveStore()
-	d.sendMessage(chatID, msgID, d.sessionCard("📌 Сессия", chatID, sk, sess, d.sessionsText(sk)))
 }
 
 func (d *daemon) handleSessionDelete(chatID, msgID, sk, n string) {
@@ -349,7 +346,6 @@ func (d *daemon) handleSessionDelete(chatID, msgID, sk, n string) {
 func (d *daemon) addSession(chatID, msgID, sk, name string) *session.Session {
 	sess, err := d.createSession(sk, chatID, settingsPatch{Name: &name})
 	if err != nil {
-		log.Printf("save new session: %v", err)
 		d.sendMessage(chatID, msgID, "❌ Не удалось сохранить новую сессию.")
 	}
 	return sess
@@ -523,16 +519,16 @@ func (d *daemon) handleGroups(chatID, msgID string, args []string) {
 			d.sendMessage(chatID, msgID, "❌ Не удалось определить директорию группы.")
 			return
 		}
-		d.enableGroupChat(chatID, cwd)
-		// Create a fresh session for group mode with the correct CWD, unless the
-		// CURRENTLY ACTIVE session already has it — checking any historical (now
-		// inactive) session here would leave an unrelated active session in place
-		// while the group registry points elsewhere.
+		// The group gets a fresh session with the correct CWD, unless the CURRENTLY ACTIVE one
+		// already has it: any other session would show the group an unrelated conversation. So the
+		// session comes first, and the mode goes on when it is there.
 		sess := d.store.Active(sk)
 		if sess == nil || sess.CWD != cwd {
-			sess = d.addSession(chatID, msgID, sk, "group")
+			if sess = d.addSession(chatID, msgID, sk, "group"); sess == nil {
+				return
+			}
 		}
-		if sess != nil {
+		if d.changeGroup(chatID, msgID, chatID, func(g *groupMode, on *bool) { g.cwd, *on = cwd, true }) {
 			d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
 		}
 	case "off":
@@ -540,7 +536,9 @@ func (d *daemon) handleGroups(chatID, msgID string, args []string) {
 		if len(args) > 1 {
 			target = args[1]
 		}
-		d.disableGroupChat(target)
+		if !d.changeGroup(chatID, msgID, target, func(_ *groupMode, on *bool) { *on = false }) {
+			return
+		}
 		if target == chatID && isGroupChatID(chatID) {
 			if sess := d.activeSession(chatID, msgID, sk); sess != nil {
 				d.sendMessage(chatID, msgID, d.settingsText(chatID, sk, sess))
@@ -595,10 +593,7 @@ func (d *daemon) handleTransports(chatID, msgID string, args []string) {
 			d.sendMessage(chatID, msgID, "Нельзя отключить транспорт, через который идёт команда.")
 			return
 		}
-		d.stopPoll(name)
-		d.mu.Lock()
-		d.disabled[name] = true
-		d.mu.Unlock()
+		d.disconnect(name)
 	default:
 		d.sendMessage(chatID, msgID, transportsUsage)
 		return

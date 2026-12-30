@@ -161,7 +161,7 @@ func (s *uiServer) handleSettingsChange(w http.ResponseWriter, r *http.Request, 
 	if !readBody(w, r, &body, false) || !s.requireSession(w, u.sk, body.KlaxID) {
 		return
 	}
-	if _, err := s.d.changeSettings(u.sk, body.KlaxID, body.settingsPatch); err != nil {
+	if _, err := s.d.changeSettings(u.sk, body.KlaxID, body.settingsPatch, false); err != nil {
 		settingsFail(w, err)
 		return
 	}

@@ -42,7 +42,7 @@ func (d *daemon) readYM(bot *ym.Bot, u ym.Update) (posting, bool) {
 	// chat.id is NOT empty in practice — it's a composite per-dialog
 	// id ("<bot_id>_<user_id>"), neither a login nor a routable
 	// chat_id. Addressing a private chat must use the sender's login
-	// (see ym.IsLogin/IsGroup, and YM_API_NOTES.md).
+	// (see ym.IsLogin/IsGroup).
 	private := u.Chat.Type == "private"
 	addr := u.Chat.ID
 	if private {
@@ -75,8 +75,8 @@ func (d *daemon) readYM(bot *ym.Bot, u ym.Update) (posting, bool) {
 	if u.Chat.ThreadID != 0 {
 		p.ids += fmt.Sprintf("\nthread_id: %d", u.Chat.ThreadID)
 	}
-	// Images come in groups of size variants. Yandex Messenger has no separate voice/audio type
-	// (see YM_API_NOTES.md) — any non-image attachment arrives as File.
+	// Images come in groups of size variants. Yandex Messenger has no separate voice/audio type:
+	// any non-image attachment arrives as File.
 	file := func(kind, label, fileID, name string) {
 		p.files = append(p.files, postedFile{kind, label, func() ([]byte, string, error) {
 			data, err := bot.DownloadFile(fileID)
@@ -101,11 +101,11 @@ func (d *daemon) readYM(bot *ym.Bot, u ym.Update) (posting, bool) {
 // space — its own session list and own /groups on|off from the moment it's
 // first seen, but seeded from the parent: the SAME working directory (not a
 // new groups/<...> sibling) and the parent's current scope defaults (backend,
-// model, thinking — the exact set Store.New/Ensure already uses
-// to seed any brand-new session, just sourced from the parent chat here
-// instead of the built-in fallback). This happens once, right here, the
-// first time this thread's chatID is encountered; after that the two evolve
-// completely independently, same as any other two distinct group chats.
+// model, thinking — what createSession and Store.Ensure seed any brand-new
+// session with, just sourced from the parent chat here). This happens once,
+// right here, the first time this thread's chatID is encountered; after that
+// the two evolve completely independently, same as any other two distinct
+// group chats.
 // sendMsg/EditMessage parse the encoded suffix back out (see ym.splitThread)
 // so replies stay inside the thread instead of leaking to the parent's main
 // channel.
@@ -116,8 +116,7 @@ func (d *daemon) readYM(bot *ym.Bot, u ym.Update) (posting, bool) {
 func (d *daemon) ymThreadChatID(parentChatID string, threadID int64) string {
 	chatID := ym.EncodeThreadChatID(parentChatID, threadID)
 	sk := d.sessionKey(chatID)
-	threadDefaults := d.store.ScopeDefaults(sk)
-	firstSeen := (threadDefaults == nil || threadDefaults.GroupMode == nil) && d.store.Active(sk) == nil
+	firstSeen := d.store.ScopeDefaults(sk).GroupMode == nil && d.store.Active(sk) == nil
 	if parent, on := d.group(parentChatID); firstSeen && on {
 		// The parent's ScopeDefaults.CWD is the live truth (kept in sync by
 		// /cwd, same as Backend/Model/Think), not the groupChats
@@ -135,14 +134,16 @@ func (d *daemon) ymThreadChatID(parentChatID string, threadID int64) string {
 			cwd = d.sessionCWD(chatID) // defensive fallback; isGroupChat(parentChatID) implies one of the above is normally set
 		}
 		attachmentMode := d.groupAttachmentMode(parentChatID)
-		d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
+		err := d.store.UpdateScopeDefaults(sk, func(def *session.ScopeDefaults) {
 			*def = *parentDefaults
 			def.CWD = cwd
 			def.GroupMode = &on
 			def.GroupVerbose = &parent.verbose
 			def.GroupAttachmentMode = attachmentMode
 		})
-		d.saveStore()
+		if err != nil {
+			log.Printf("save thread template (%s): %v", sk, err)
+		}
 	}
 	return chatID
 }

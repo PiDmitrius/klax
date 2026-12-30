@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/session"
 )
@@ -52,11 +54,11 @@ func TestChangeSettingsRejectsCWDOnceMessagesStarted(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "tg:test"
 	sk := d.sessionKey(chatID)
-	sess := d.store.Ensure(sk, "default", t.TempDir(), d.fallbackScopeDefaults())
+	sess := addSession(d.store, sk, "default", t.TempDir(), d.fallbackScopeDefaults())
 	d.store.UpdateSession(sk, sess.KlaxID, func(s *session.Session) { s.Messages = 1 })
 
 	newCWD := t.TempDir()
-	_, err := d.changeSettings(sk, sess.KlaxID, settingsPatch{CWD: &newCWD})
+	_, err := d.changeSettings(sk, sess.KlaxID, settingsPatch{CWD: &newCWD}, false)
 
 	uerr, ok := err.(*uiErr)
 	if !ok || uerr.status != 409 {
@@ -67,10 +69,41 @@ func TestChangeSettingsRejectsCWDOnceMessagesStarted(t *testing.T) {
 	}
 }
 
+// A message on its way into the queue makes the session busy, so a change of settings waits for it.
+func TestSettingsWaitForAMessageBeingAccepted(t *testing.T) {
+	d := newTestDaemon(t)
+	const sk = "tg:1"
+	d.ensureSession(sk, sk)
+	sess := d.store.Active(sk)
+	sr := d.getRunner(sk, sess.KlaxID)
+	sr.acceptMu.Lock()
+	changed := make(chan error, 1)
+	go func() {
+		_, err := d.changeSettings(sk, sess.KlaxID, settingsPatch{Think: str2("high")}, true)
+		changed <- err
+	}()
+	select {
+	case err := <-changed:
+		t.Fatalf("changed under a message being accepted: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	sr.mu.Lock()
+	sr.queue = []queuedMsg{{turnSeq: 1}}
+	sr.mu.Unlock()
+	sr.acceptMu.Unlock()
+	var refused *uiErr
+	if err := <-changed; !errors.As(err, &refused) || refused.code != "session-busy" {
+		t.Fatalf("err = %v, want session-busy", err)
+	}
+	if sess, def := d.store.Active(sk), d.scopeDefaults(sk); sess.Think != "" || def.Think != "" {
+		t.Fatalf("a refused change is applied: session %+v, template %+v", sess, def)
+	}
+}
+
 func TestSettingsOfAnUnknownSessionAreNotFound(t *testing.T) {
 	d := newTestDaemon(t)
 	cwd := t.TempDir()
-	if _, err := d.changeSettings("tg:test", "unknown", settingsPatch{CWD: &cwd}); err != session.ErrSessionNotFound {
+	if _, err := d.changeSettings("tg:test", "unknown", settingsPatch{CWD: &cwd}, false); err != session.ErrSessionNotFound {
 		t.Fatalf("err = %v, want session.ErrSessionNotFound (reported as session-not-found)", err)
 	}
 }

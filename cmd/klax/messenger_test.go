@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -257,5 +258,13 @@ func TestOpenDaemon(t *testing.T) {
 	saved, err := config.Load()
 	if err != nil || len(saved.GroupChats) != 1 || saved.GroupChats[0].ID != "tg:-5" {
 		t.Fatalf("groups left in the config = %+v, %v; want only the explicit one", saved, err)
+	}
+
+	newTestDaemon(t) // other directories
+	if err := os.Chmod(session.StoreDir(), 0500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openDaemon(&config.Config{YmToken: "t", GroupChats: []config.GroupChat{{ID: thread}}}); err == nil {
+		t.Fatal("started with a thread that could not be moved to its sessions")
 	}
 }

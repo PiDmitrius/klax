@@ -2,14 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/PiDmitrius/klax/internal/config"
-	"github.com/PiDmitrius/klax/internal/runner"
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
@@ -39,11 +41,8 @@ func TestDeleteInactiveSessions(t *testing.T) {
 	_, cancel := context.WithCancel(context.Background())
 	cancelled := false
 	d := &daemon{store: st, runners: make(map[runnerKey]*sessionRunner)}
-	d.runners[runnerKey{sk: sk, klaxID: busyCreated}] = &sessionRunner{
-		runner: runner.New(),
-		cancel: func() { cancelled = true; cancel() },
-	}
-	d.runners[runnerKey{sk: sk, klaxID: idleCreated}] = &sessionRunner{runner: runner.New()}
+	d.getRunner(sk, busyCreated).cancel = func() { cancelled = true; cancel() }
+	d.getRunner(sk, idleCreated)
 
 	deleted, aborted, err := d.deleteInactiveSessions(sk)
 	if err != nil {
@@ -88,8 +87,8 @@ func TestAbortSessionDetectsProcessingAndFlagsClosing(t *testing.T) {
 	klaxID := st.SessionsFor(sk)[0].KlaxID
 
 	d := &daemon{store: st, runners: make(map[runnerKey]*sessionRunner)}
-	sr := &sessionRunner{runner: runner.New(), processing: true} // dequeued, cancel not set yet
-	d.runners[runnerKey{sk: sk, klaxID: klaxID}] = sr
+	sr := d.getRunner(sk, klaxID)
+	sr.processing = true // dequeued, cancel not set yet
 
 	// Plain /abort cannot stop a run with no cancel handle yet, so it must not
 	// claim it did — original IsBusy()-only behaviour, no closing side effect.
@@ -285,7 +284,7 @@ func TestGroupsOnUsesScopeDefaultsCWDNotStaleRegistry(t *testing.T) {
 	sk := d.sessionKey(chatID)
 
 	originalCWD := d.sessionCWD(chatID)
-	d.enableGroupChat(chatID, originalCWD)
+	turnGroup(d, true, chatID, originalCWD)
 	d.store.Ensure(sk, "default", originalCWD, d.fallbackScopeDefaults())
 
 	// Simulate /cwd <newdir> before the first message: Session.CWD and ScopeDefaults.CWD change,
@@ -316,7 +315,7 @@ func TestGroupsOnReplacesActiveSessionWhenItDoesNotMatchGroupCWD(t *testing.T) {
 	sk := d.sessionKey(chatID)
 
 	groupCWD := d.sessionCWD(chatID)
-	d.enableGroupChat(chatID, groupCWD)
+	turnGroup(d, true, chatID, groupCWD)
 	addSession(d.store, sk, "group", groupCWD, d.fallbackScopeDefaults())
 
 	// A second session (e.g. from the Web UI) takes over as active with an unrelated
@@ -333,6 +332,58 @@ func TestGroupsOnReplacesActiveSessionWhenItDoesNotMatchGroupCWD(t *testing.T) {
 	}
 }
 
+// What a command could not save stays as it was, and the chat is told. A group goes on only with a
+// session of its own.
+func TestCommandsChangeOnlyWhatIsSaved(t *testing.T) {
+	d := newTestDaemon(t)
+	d.cfg.DefaultCWD, d.cfg.AllowedUsers = t.TempDir(), []int64{1}
+	tp := &fakeTransport{}
+	delivery := newTestDeliveryDaemon(tp)
+	d.channels, d.sendPause, d.sendFails, d.chatEvents = delivery.channels, delivery.sendPause, delivery.sendFails, delivery.chatEvents
+	const chatID = "tg:-1001"
+	state := func() string {
+		g, on := d.group(chatID)
+		sessions := d.store.SessionsFor(chatID)
+		active := slices.IndexFunc(sessions, func(sess *session.Session) bool { return sess.Active }) + 1
+		return fmt.Sprintf("on %v, verbose %v, attachments %s, session %d of %d", on, g.verbose, d.groupAttachmentMode(chatID), active, len(sessions))
+	}
+	sessions, cfg := filepath.Join(session.StoreDir(), "sessions.json"), filepath.Join(config.Dir(), "config.json")
+	for _, step := range []struct{ command, broken, told, want string }{
+		{"/groups on", sessions, "Не удалось сохранить новую сессию", "on false, verbose true, attachments on, session 0 of 0"},
+		{"/groups on", cfg, saveFailedText, "on false, verbose true, attachments on, session 1 of 1"},
+		{"/groups on", "", "/group_on ✅", "on true, verbose true, attachments on, session 1 of 1"},
+		{"/verbose off", cfg, saveFailedText, "on true, verbose true, attachments on, session 1 of 1"},
+		{"/attachments any", sessions, saveFailedText, "on true, verbose true, attachments on, session 1 of 1"},
+		{"/new", sessions, "Не удалось сохранить новую сессию", "on true, verbose true, attachments on, session 1 of 1"},
+		{"/new", "", "Новая сессия", "on true, verbose true, attachments on, session 2 of 2"},
+		{"/s1", sessions, "Не удалось сохранить выбор сессии", "on true, verbose true, attachments on, session 2 of 2"},
+		{"/s1", "", "📌 Сессия", "on true, verbose true, attachments on, session 1 of 2"},
+		{"/s3", "", "Нет сессии #3", "on true, verbose true, attachments on, session 1 of 2"},
+		{"/groups off", cfg, saveFailedText, "on true, verbose true, attachments on, session 1 of 2"},
+		{"/groups off", "", "/group_off ✅", "on false, verbose true, attachments on, session 1 of 2"},
+	} {
+		if step.broken != "" { // a directory in its place
+			if err := errors.Join(os.RemoveAll(step.broken), os.Mkdir(step.broken, 0700)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tp.sendLog = nil
+		d.handlePosting(posting{chatID: chatID, sender: "tg:1", text: step.command})
+		if got := state(); got != step.want || len(tp.sendLog) != 1 || !strings.Contains(tp.sendLog[0].text, step.told) {
+			t.Fatalf("%s without %q: %s, told %+v; want %s, %q", step.command, step.broken, got, tp.sendLog, step.want, step.told)
+		}
+		if step.broken != "" {
+			if err := os.Remove(step.broken); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := state()
+	if err := d.saveGroup(chatID, func(g *groupMode, _ *bool) { g.verbose = false }); err != nil || state() != before {
+		t.Fatalf("a setting of a group that is off: %s, %v; want %s", state(), err, before)
+	}
+}
+
 // A command changes the active session and the template of the next one alike; a refused one
 // changes neither.
 func TestRunCommandsConfigureTheTemplateToo(t *testing.T) {
@@ -340,7 +391,7 @@ func TestRunCommandsConfigureTheTemplateToo(t *testing.T) {
 	const sk = "tg:1"
 	d.ensureSession(sk, sk)
 	// The page has configured this session by itself, past the template.
-	if _, err := d.changeSettings(sk, d.store.Active(sk).KlaxID, settingsPatch{Backend: str2("claude")}); err != nil {
+	if _, err := d.changeSettings(sk, d.store.Active(sk).KlaxID, settingsPatch{Backend: str2("claude")}, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, step := range []struct {
@@ -432,7 +483,7 @@ func TestConcurrentConfigSavesKeepEachOther(t *testing.T) {
 	const groups = 8
 	var wg sync.WaitGroup
 	for i := range groups {
-		wg.Go(func() { d.enableGroupChat(fmt.Sprintf("tg:-%d", i+1), "/tmp") })
+		wg.Go(func() { turnGroup(d, true, fmt.Sprintf("tg:-%d", i+1), "/tmp") })
 	}
 	wg.Go(d.saveDisabled)
 	wg.Go(func() { d.setRich(true) })

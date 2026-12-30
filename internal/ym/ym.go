@@ -33,15 +33,15 @@ func New(token string) *Bot {
 	}
 }
 
-// --- Yandex Messenger types (minimal, see ../../YM_API_NOTES.md) ---
+// --- Yandex Messenger types (minimal) ---
 
 // Chat identifies the conversation an update belongs to. Type is the
 // authoritative signal for addressing — NOT whether ID is empty: contrary to
 // the documented shape, a private update's ID is populated too, but with a
 // composite per-dialog value ("<bot_id>_<user_id>") that is neither a login
-// nor a routable chat_id (confirmed empirically 2026-07-15). A private chat
-// must be addressed by the sender's Sender.Login instead; group/channel by ID
-// (see IsLogin/IsGroup, and readYM in cmd/klax/messenger_ym.go).
+// nor a routable chat_id. A private chat must be addressed by the sender's
+// Sender.Login instead; group/channel by ID (see IsLogin/IsGroup, and readYM
+// in cmd/klax/messenger_ym.go).
 type Chat struct {
 	Type     string `json:"type"` // "private", "group", "channel"
 	ID       string `json:"id,omitempty"`
@@ -355,12 +355,10 @@ func (b *Bot) sendMsg(chatID, text, replyTo string) (string, error) {
 }
 
 // EditMessage edits an existing message. Yandex Messenger has no dedicated
-// edit endpoint — sendText itself edits when message_id is set (see notes).
+// edit endpoint — sendText itself edits when message_id is set.
 // Unlike tg/mx/vk, the reply link is NOT preserved automatically across an
 // edit: it must be resent as reply_message_id on every call, or the message
-// silently loses it (confirmed empirically 2026-07-15 — a thread reply's
-// "..." placeholder kept its reply arrow, but editing it into the final
-// answer dropped it).
+// silently loses it.
 func (b *Bot) EditMessage(chatID, messageID, text, replyTo, format string) error {
 	payload := map[string]interface{}{"text": text, "disable_web_page_preview": true}
 	addressPayload(chatID, payload)

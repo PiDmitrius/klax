@@ -93,7 +93,7 @@ func (d *daemon) accept(sr *sessionRunner, msg queuedMsg, attachments []attachme
 	// Durably accept the message BEFORE acking: write its files and append a fsynced
 	// enq record, holding only the durable-store lock — never sr.mu (the two-lock
 	// rule: no disk I/O under sr.mu). The bytes go to disk; the in-memory queue then
-	// holds only a reference (turnSeq + stored names + marker).
+	// holds only a reference (turnSeq + stored names).
 	readers := make([]sessfiles.NamedReader, 0, len(attachments))
 	for _, a := range attachments {
 		readers = append(readers, sessfiles.NamedReader{Name: a.filename, R: bytes.NewReader(a.data)})

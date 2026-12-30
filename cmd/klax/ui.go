@@ -801,8 +801,9 @@ func (s *uiServer) handleRead(w http.ResponseWriter, r *http.Request, u uiCaller
 		return
 	}
 	raised := false
-	_, err = s.d.store.UpdateSessionPersisted(u.sk, body.KlaxID, nil, func(cur *session.Session) {
+	_, err = s.d.store.UpdateSessionPersisted(u.sk, body.KlaxID, func(cur *session.Session, _ *session.ScopeDefaults) error {
 		raised = cur.AdvanceReadPos(u.ReadOnly, turn, block)
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, session.ErrSessionNotFound) {
@@ -844,7 +845,7 @@ func (s *uiServer) handleRename(w http.ResponseWriter, r *http.Request, u uiCall
 	if !readBody(w, r, &body, false) || !s.requireSession(w, u.sk, body.KlaxID) {
 		return
 	}
-	if _, err := s.d.changeSettings(u.sk, body.KlaxID, settingsPatch{Name: &body.Name}); err != nil {
+	if _, err := s.d.changeSettings(u.sk, body.KlaxID, settingsPatch{Name: &body.Name}, false); err != nil {
 		settingsFail(w, err)
 		return
 	}

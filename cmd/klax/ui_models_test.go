@@ -201,7 +201,7 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if got := f.d.store.Get("user:test", f.klaxID).Think; got != "ultra" {
 				t.Fatal(got)
 			}
-			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{ModelRequested: str2("small")}); err != nil {
+			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{ModelRequested: str2("small")}, false); err != nil {
 				t.Fatal(err)
 			}
 			sess := f.d.store.Get("user:test", f.klaxID)
@@ -212,7 +212,7 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if !strings.Contains(text, "/t_high") || strings.Contains(text, "/t_ultra") {
 				t.Fatal(text)
 			}
-			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{Think: str2("ultra")}); err == nil {
+			if _, err = f.d.changeSettings("user:test", f.klaxID, settingsPatch{Think: str2("ultra")}, false); err == nil {
 				t.Fatal("unsupported effort accepted")
 			}
 			f.d.handleCommand(chatID, "", "/t_ultra")
@@ -271,7 +271,7 @@ func TestConcurrentModelEffortSettings(t *testing.T) {
 		start, done := make(chan struct{}), make(chan error, 2)
 		change := func(p settingsPatch) {
 			<-start
-			_, err := f.d.changeSettings("user:test", f.klaxID, p)
+			_, err := f.d.changeSettings("user:test", f.klaxID, p, false)
 			done <- err
 		}
 		go change(settingsPatch{ModelRequested: str2("small")})

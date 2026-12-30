@@ -583,7 +583,7 @@ func TestSyncActivityMatchesReload(t *testing.T) {
 func TestSyncRenameSendsOnlyTheName(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
-	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")})
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")}, false)
 	c := f.changes(at)
 	if want := `{"name":"renamed"}`; len(c.Events) != 1 || c.Events[0].KlaxID != f.klaxID || string(c.Events[0].Tab) != want {
 		t.Fatalf("rename events = %+v, want %s", c.Events, want)
@@ -601,7 +601,7 @@ func TestSyncTabsReplayEqualsState(t *testing.T) {
 		order = append(order, s.KlaxID)
 	}
 	added := addSession(f.d.store, "user:alice", "two", "/tmp/proj", session.ScopeDefaults{})
-	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")})
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")}, false)
 	f.d.store.UpdateSession("user:alice", f.klaxID, func(s *session.Session) { s.Groups = []string{"g"} })
 	f.d.uiPoke("alice")
 	c := f.changes(at)
@@ -761,7 +761,7 @@ func TestSyncWindowStartsAtTranscriptPosition(t *testing.T) {
 func TestSyncReadOnlyStripPublishedOnDemand(t *testing.T) {
 	f := newSyncFixture(t)
 	at, _ := f.state()
-	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")})
+	f.d.changeSettings("user:alice", f.klaxID, settingsPatch{Name: str2("renamed")}, false)
 	f.changes(at)
 	u := f.d.uiHub.userSync("alice")
 	if u.tabs[roleRO] != nil {

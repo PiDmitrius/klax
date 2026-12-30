@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/PiDmitrius/klax/internal/runner"
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
@@ -64,8 +63,8 @@ func TestEnqueueToSessionBindsExplicitTarget(t *testing.T) {
 		t.Fatalf("setup: need a distinct active/target pair, got active=%s target=%s", activeKlaxID, targetKlaxID)
 	}
 
-	sr := &sessionRunner{runner: runner.New(), processing: true}
-	d.runners[runnerKey{sk: "tg:1", klaxID: targetKlaxID}] = sr
+	sr := d.getRunner("tg:1", targetKlaxID)
+	sr.processing = true
 
 	d.enqueueToSession("tg:1", "100", "hi", nil, targetKlaxID, "")
 
@@ -94,7 +93,7 @@ func TestEnqueueToSessionRendersMessengerDMInReadModel(t *testing.T) {
 	klaxID := sess.KlaxID
 	// Pre-seed the runner as processing so the spawned queue pump returns at its
 	// guard and no real backend runs.
-	d.runners[runnerKey{sk: "user:alice", klaxID: klaxID}] = &sessionRunner{runner: runner.New(), processing: true}
+	d.getRunner("user:alice", klaxID).processing = true
 
 	d.enqueueToSession("tg:1", "100", "hi there", nil, klaxID, "") // mapped messenger DM: no nonce
 
@@ -123,7 +122,7 @@ func TestEnqueueToSessionRendersInboundImageAsMarkdown(t *testing.T) {
 
 	sess := d.store.SessionsFor("user:alice")[0]
 	klaxID := sess.KlaxID
-	d.runners[runnerKey{sk: "user:alice", klaxID: klaxID}] = &sessionRunner{runner: runner.New(), processing: true}
+	d.getRunner("user:alice", klaxID).processing = true
 
 	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP8z8DAwMAAAAYIAQHLR3Z1AAAAAElFTkSuQmCC")
 	if err != nil {
@@ -165,7 +164,7 @@ func TestAbortSessionMarksQueuedTurnsErrInReadModel(t *testing.T) {
 
 	sess := d.store.SessionsFor("user:alice")[0]
 	klaxID := sess.KlaxID
-	d.runners[runnerKey{sk: "user:alice", klaxID: klaxID}] = &sessionRunner{runner: runner.New(), processing: true}
+	d.getRunner("user:alice", klaxID).processing = true
 	d.enqueueToSession("tg:1", "100", "one", nil, klaxID, "")
 	d.enqueueToSession("tg:1", "101", "two", nil, klaxID, "")
 

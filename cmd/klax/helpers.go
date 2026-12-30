@@ -203,11 +203,8 @@ var (
 
 // htmlToYMMarkdown converts klax's internal command-output HTML into Yandex
 // Messenger's own always-on markdown-like syntax (**bold**, `code`, fenced
-// code blocks, [text](url) links — see YM_API_NOTES.md), which the client
-// actually renders. This is why ym gets its own converter instead of sharing
-// VK's stripHTML: VK has no text formatting at all, so stripping is correct
-// there, but doing the same for ym would throw away real, confirmed-working
-// capability (e.g. the active-session bold marker in /sessions).
+// code blocks, [text](url) links), which the client actually renders. VK has no
+// text formatting at all, so stripHTML is enough there.
 func htmlToYMMarkdown(s string) string {
 	s = reYMPre.ReplaceAllString(s, "```\n$1\n```")
 	s = reYMBold.ReplaceAllString(s, "**$1**")

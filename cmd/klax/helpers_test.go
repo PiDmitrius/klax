@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/PiDmitrius/klax/internal/config"
+	"github.com/PiDmitrius/klax/internal/ids"
 	"github.com/PiDmitrius/klax/internal/modelcatalog"
 	"github.com/PiDmitrius/klax/internal/pathutil"
 	"github.com/PiDmitrius/klax/internal/session"
@@ -20,12 +21,29 @@ func groupCWD(d *daemon, chatID string) string {
 	return g.cwd
 }
 
+// turnGroup does what /groups on and off do to the mode of a chat.
+func turnGroup(d *daemon, on bool, chatID, cwd string) {
+	d.saveGroup(chatID, func(g *groupMode, was *bool) {
+		if *was = on; on {
+			g.cwd = cwd
+		}
+	})
+}
+
 // addSession adds a session configured by the chat's template and makes it active, without a save.
 func addSession(store *session.Store, sk, name, cwd string, fallback session.ScopeDefaults) *session.Session {
-	for _, sess := range store.SessionsFor(sk) {
-		store.UpdateSession(sk, sess.KlaxID, func(sess *session.Session) { sess.Active = false })
+	def := store.EnsureScopeDefaults(sk, fallback)
+	chat := store.Chats[sk]
+	if chat == nil {
+		chat = &session.ChatSessions{}
+		store.Chats[sk] = chat
 	}
-	return store.Ensure(sk, name, cwd, fallback)
+	for _, sess := range chat.Sessions {
+		sess.Active = false
+	}
+	sess := &session.Session{KlaxID: ids.New(), Name: name, CWD: cwd, Active: true, RunSettings: def.RunSettings}
+	chat.Sessions = append(chat.Sessions, sess)
+	return store.Active(sk)
 }
 
 // newTestDaemon builds a daemon for unit tests. It ALWAYS isolates its config
@@ -58,6 +76,7 @@ func newTestDaemon(t *testing.T) *daemon {
 		models:     models,
 		cfg:        &config.Config{DefaultBackend: "codex", DefaultCWD: "/tmp"},
 		store:      store,
+		runners:    make(map[runnerKey]*sessionRunner),
 		groupChats: map[string]groupMode{},
 	}
 }
@@ -332,7 +351,7 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	d.cfg.DefaultCWD = t.TempDir()
 	parent := "ym:0/0/1ebc83a5-08e2-466e-ab2f-af7b22161adf"
 	parentCWD := d.sessionCWD(parent)
-	d.enableGroupChat(parent, parentCWD)
+	turnGroup(d, true, parent, parentCWD)
 	// The parent's own settings, as if set via /backend, /model, /think on
 	// the group before the thread was ever touched.
 	d.store.UpdateScopeDefaults(parent, func(def *session.ScopeDefaults) {
@@ -377,11 +396,11 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 
 	// Even before the thread creates its first session, the durable marker must
 	// make inheritance one-shot and preserve an explicit off toggle.
-	d.disableGroupChat(threadChatID)
+	turnGroup(d, false, threadChatID, "")
 	if d.isGroupChat(d.ymThreadChatID(parent, 1784109957039064)) {
 		t.Fatal("thread without a session must not re-inherit after an explicit off")
 	}
-	d.enableGroupChat(threadChatID, threadCWD)
+	turnGroup(d, true, threadChatID, threadCWD)
 
 	// Simulate the thread having actually received its first message.
 	d.ensureSession(threadChatID, threadChatID)
@@ -389,7 +408,7 @@ func TestYMThreadChatIDInheritsParentGroupModeOnce(t *testing.T) {
 	// From here on the thread is fully independent: turning its group mode
 	// off must not affect the parent, and re-encountering it must not
 	// re-inherit (no bouncing back to "on").
-	d.disableGroupChat(threadChatID)
+	turnGroup(d, false, threadChatID, "")
 	if def := d.scopeDefaults(threadChatID); def.GroupMode == nil || *def.GroupMode {
 		t.Fatalf("disabled thread state must persist independently in session scope, got %+v", def)
 	}
@@ -415,7 +434,7 @@ func TestYMThreadChatIDKeepsPreMarkerThreadIndependent(t *testing.T) {
 	d.cfg.DefaultCWD = t.TempDir()
 	parent := "ym:0/0/1ebc83a5-08e2-466e-ab2f-af7b22161adf"
 	parentCWD := d.sessionCWD(parent)
-	d.enableGroupChat(parent, parentCWD)
+	turnGroup(d, true, parent, parentCWD)
 
 	threadChatID := ym.EncodeThreadChatID(parent, 77)
 	d.store.UpdateScopeDefaults(threadChatID, func(def *session.ScopeDefaults) {
@@ -445,7 +464,7 @@ func TestYMThreadChatIDUsesLiveCWDNotStaleGroupRegistry(t *testing.T) {
 	d.cfg.DefaultCWD = t.TempDir()
 	parent := "ym:0/0/1ebc83a5-08e2-466e-ab2f-af7b22161adf"
 	originalCWD := d.sessionCWD(parent)
-	d.enableGroupChat(parent, originalCWD) // registers groupChats[parent] = originalCWD
+	turnGroup(d, true, parent, originalCWD) // registers groupChats[parent] = originalCWD
 	d.ensureSession(parent, d.sessionKey(parent))
 
 	// Simulate /cwd <newdir>: Session.CWD and ScopeDefaults.CWD change, groupChats is untouched.
@@ -481,7 +500,7 @@ func TestCWDOverrideSurvivesNextInboundMessageInGroup(t *testing.T) {
 	group := "ym:0/0/1ebc83a5-08e2-466e-ab2f-af7b22161adf"
 	sk := d.sessionKey(group)
 	originalCWD := d.sessionCWD(group)
-	d.enableGroupChat(group, originalCWD) // "/groups on": registers groupChats[group] = originalCWD
+	turnGroup(d, true, group, originalCWD) // "/groups on": registers groupChats[group] = originalCWD
 	d.ensureSession(group, sk)
 
 	// Simulate "/cwd <newdir>": only Session.CWD changes, groupChats registry is untouched.
@@ -578,7 +597,7 @@ func TestGroupPromptAttachmentModes(t *testing.T) {
 	if _, _, ok := d.groupPrompt(chatID, "", true); ok {
 		t.Fatal("on must still require the explicit group trigger")
 	}
-	d.setGroupAttachmentMode(chatID, "any")
+	d.store.UpdateScopeDefaults(chatID, func(def *session.ScopeDefaults) { def.GroupAttachmentMode = "any" })
 	if prompt, _, ok := d.groupPrompt(chatID, "", true); !ok || prompt != "" {
 		t.Fatalf("attachment-only prompt = %q, %v; want empty accepted prompt", prompt, ok)
 	}
@@ -591,7 +610,7 @@ func TestGroupPromptAttachmentModes(t *testing.T) {
 	if prompt, _, ok := d.groupPrompt(chatID, "Клакс explicit", false); !ok || prompt != "Клакс explicit" {
 		t.Fatalf("explicit trigger = %q, %v; want source text", prompt, ok)
 	}
-	d.setGroupAttachmentMode(chatID, "off")
+	d.store.UpdateScopeDefaults(chatID, func(def *session.ScopeDefaults) { def.GroupAttachmentMode = "off" })
 	if d.groupAttachmentMode(chatID) != "off" {
 		t.Fatal("attachment mode must persist off")
 	}
@@ -607,7 +626,7 @@ func TestAttachmentsTextHasNoRedundantDescriptions(t *testing.T) {
 	d := newTestDaemon(t)
 	chatID := "ym:0/0/group"
 	d.groupChats[chatID] = groupMode{cwd: "/tmp/group", verbose: true}
-	d.setGroupAttachmentMode(chatID, "any")
+	d.store.UpdateScopeDefaults(chatID, func(def *session.ScopeDefaults) { def.GroupAttachmentMode = "any" })
 
 	want := "/attachments_on\n<b>/attachments_any ✅</b>\n/attachments_off"
 	if got := d.attachmentsText(chatID); got != want {

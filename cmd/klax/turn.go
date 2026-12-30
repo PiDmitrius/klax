@@ -131,7 +131,10 @@ func (t *turnRun) prepare() error {
 	t.backend = t.d.backendFor(sk, t.sess)
 	name := t.backend.Name()
 	if t.sess.Backend == "" {
-		pinned, err := t.d.store.UpdateSessionPersisted(sk, id, nil, func(cur *session.Session) { cur.Backend = name })
+		pinned, err := t.d.store.UpdateSessionPersisted(sk, id, func(cur *session.Session, _ *session.ScopeDefaults) error {
+			cur.Backend = name
+			return nil
+		})
 		if err != nil {
 			return fmt.Errorf("save session backend: %w", err)
 		}
@@ -220,7 +223,9 @@ func (t *turnRun) execute(ctx context.Context, cancel context.CancelFunc) runner
 				cur.BackendID = backendID
 			}
 		})
-		t.d.saveStore()
+		if err := t.d.store.Save(); err != nil {
+			log.Printf("save backend session id (%s/%s): %v", sk, id, err)
+		}
 		select {
 		case idKnown <- backendID:
 		default:

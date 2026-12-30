@@ -21,10 +21,9 @@ func openStore(t *testing.T) *Store {
 
 // New adds a session configured by the chat's template and makes it active, without a save.
 func (s *Store) New(chatID, name, cwd string, fallback ScopeDefaults) *Session {
-	for _, sess := range s.SessionsFor(chatID) {
-		s.UpdateSession(chatID, sess.KlaxID, func(sess *Session) { sess.Active = false })
-	}
-	return s.Ensure(chatID, name, cwd, fallback)
+	def := s.EnsureScopeDefaults(chatID, fallback)
+	s.addLocked(chatID, &Session{Name: name, CWD: cwd, RunSettings: def.RunSettings})
+	return s.Active(chatID)
 }
 
 func TestLoadStorePinsLegacyUsedSessionsToClaude(t *testing.T) {
@@ -104,11 +103,7 @@ func TestReadPosRoundTrips(t *testing.T) {
 }
 
 func TestNewSnapshotsScopeDefaults(t *testing.T) {
-	store := &Store{
-		Chats: make(map[string]*ChatSessions),
-		Scope: make(map[string]*ScopeDefaults),
-	}
-
+	store := openStore(t)
 	def := store.EnsureScopeDefaults("user:alice", ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}})
 	if def.Backend != "claude" {
 		t.Fatalf("defaults backend = %q, want claude", def.Backend)
@@ -283,7 +278,9 @@ func TestAddPersistedInsertsFullyFormedSessionActivating(t *testing.T) {
 	store := openStore(t)
 	first := store.New("user:alice", "one", "/tmp", ScopeDefaults{RunSettings: RunSettings{Backend: "claude"}})
 	// The fully-formed session must become active and deactivate the previous one.
-	added, err := store.AddPersisted("user:alice", &Session{Name: "two", CWD: "/w", RunSettings: RunSettings{Backend: "codex", ModelRequested: "m"}}, nil)
+	added, err := store.AddPersisted("user:alice", func(*ScopeDefaults) (*Session, error) {
+		return &Session{Name: "two", CWD: "/w", RunSettings: RunSettings{Backend: "codex", ModelRequested: "m"}}, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,20 +313,25 @@ func TestAddPersistedInsertsFullyFormedSessionActivating(t *testing.T) {
 
 func TestAddPersistedCommitsSessionAndTemplateTogether(t *testing.T) {
 	store := openStore(t)
-	def := &ScopeDefaults{RunSettings: RunSettings{Backend: "codex", ModelRequested: "m", Think: "high"}}
-	added, err := store.AddPersisted("user:alice", &Session{Name: "new", CWD: "/tmp", RunSettings: RunSettings{Backend: "codex"}}, def)
-	if err != nil || added.KlaxID == "" {
-		t.Fatalf("session was not added: %+v, %v", added, err)
+	want := RunSettings{Backend: "codex", ModelRequested: "m", Think: "high"}
+	add := func(refusal error) (*Session, error) {
+		return store.AddPersisted("user:alice", func(def *ScopeDefaults) (*Session, error) {
+			def.RunSettings = want
+			return &Session{Name: "new", CWD: "/tmp", RunSettings: want}, refusal
+		})
 	}
-	got := store.ScopeDefaults("user:alice")
-	if got == nil || *got != *def {
-		t.Fatalf("defaults = %+v, want %+v", got, def)
+	refusal := errors.New("refused")
+	if added, err := add(refusal); err != refusal || added != nil || store.Active("user:alice") != nil || store.ScopeDefaults("user:alice").Backend != "" {
+		t.Fatalf("refused session = %+v, %v; want nothing changed", added, err)
+	}
+	if added, err := add(nil); err != nil || added.KlaxID == "" || store.ScopeDefaults("user:alice").RunSettings != want {
+		t.Fatalf("session was not added with its template: %+v, %v", added, err)
 	}
 }
 
 func TestScopeDefaultsReturnsIndependentGroupState(t *testing.T) {
 	enabled, verbose := true, false
-	store := &Store{Chats: map[string]*ChatSessions{}, Scope: map[string]*ScopeDefaults{}}
+	store := openStore(t)
 	store.UpdateScopeDefaults("ym:group#thread", func(def *ScopeDefaults) {
 		def.GroupMode = &enabled
 		def.GroupVerbose = &verbose
@@ -558,23 +560,27 @@ func TestLoadStoreKeepsEmptyScopeDefaultsAsExplicitDefault(t *testing.T) {
 	}
 }
 
-func TestUpdateSessionPersistedChecksBeforeItWrites(t *testing.T) {
+func TestUpdateSessionPersistedChangesSessionAndTemplateTogether(t *testing.T) {
 	store := openStore(t)
 	sess := store.New("tg:1", "one", "/original", ScopeDefaults{})
-	refuse := errors.New("refused")
-	edit := func(s *Session) { s.CWD = "/new" }
-
-	if got, err := store.UpdateSessionPersisted("tg:1", sess.KlaxID, func(*Session) error { return refuse }, edit); err != refuse || got != nil {
-		t.Fatalf("refused change = %+v, %v; want the check's error", got, err)
+	edit := func(refusal error) func(*Session, *ScopeDefaults) error {
+		return func(s *Session, def *ScopeDefaults) error {
+			s.CWD, def.CWD = "/new", "/new"
+			return refusal
+		}
 	}
-	if got := store.Get("tg:1", sess.KlaxID); got.CWD != "/original" {
-		t.Fatalf("session = %+v, want unchanged /original", got)
+	refusal := errors.New("refused")
+	if got, err := store.UpdateSessionPersisted("tg:1", sess.KlaxID, edit(refusal)); err != refusal || got != nil {
+		t.Fatalf("refused change = %+v, %v; want its error", got, err)
 	}
-	got, err := store.UpdateSessionPersisted("tg:1", sess.KlaxID, func(*Session) error { return nil }, edit)
-	if err != nil || got.CWD != "/new" {
-		t.Fatalf("got = %+v, err = %v, want CWD=/new", got, err)
+	if got := store.Get("tg:1", sess.KlaxID); got.CWD != "/original" || store.ScopeDefaults("tg:1").CWD != "" {
+		t.Fatalf("session = %+v, template = %+v; want both unchanged", got, store.ScopeDefaults("tg:1"))
 	}
-	if _, err := store.UpdateSessionPersisted("tg:1", "unknown", nil, edit); err != ErrSessionNotFound {
+	got, err := store.UpdateSessionPersisted("tg:1", sess.KlaxID, edit(nil))
+	if err != nil || got.CWD != "/new" || store.ScopeDefaults("tg:1").CWD != "/new" {
+		t.Fatalf("session = %+v, template = %+v, err = %v; want both /new", got, store.ScopeDefaults("tg:1"), err)
+	}
+	if _, err := store.UpdateSessionPersisted("tg:1", "unknown", edit(nil)); err != ErrSessionNotFound {
 		t.Fatalf("err = %v, want ErrSessionNotFound", err)
 	}
 }
