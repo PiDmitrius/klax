@@ -16,7 +16,7 @@ function harness(epoch = null){
   const context = vm.createContext({
     ...still, TurnModel, ordLess, applyMerge, apiError, syncInterval, cursorEpoch, cursorSeq, pos, parsePos, decodePos, answerBlock, readPositions, console, setTimeout, clearTimeout, AbortController,
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
-    api: url => new Promise(resolve => requests.push({ url, resolve })),
+    api: url => new Promise(resolve => requests.push({ url, resolve })), post: url => context.api(url),
     selectionInLog: () => false, saveSelection: () => null, restoreSelection(){}, isReadOnly: () => true, filterScope: l => l, parseHash: () => ({}),
     strip: {reconcileSessions() {}}, maybeRefreshSettings(){}, renderChip() {}, showNotice: value => notices.push(value), systemRestartNotice: (kind, version) => ({ kind, version }),
     writeHash() {}, storageKey: () => "session", loadDraft() {}, saveDraft() {}, setHome: value => homes.push(value),
@@ -59,9 +59,8 @@ test("live retries preserve the cursor, cap their pauses and reset after success
     AbortController,
     retryDelay,
     setTimeout: (fn, ms) => { pauses.push(ms); queueMicrotask(fn); },
-    api: async (_url, opts, stream) => {
+    post: async (_url, body, _opts, stream) => {
       assert.equal(stream, true);
-      const body = JSON.parse(opts.body);
       cursors.push(body.after);
       nowaits.push(body.nowait);
       if(call++ < 5 || call === 7) throw new Error("offline");
@@ -91,7 +90,7 @@ test("a returning page cuts the retry pause short", async () => {
     retryDelay: () => 5000,
     setTimeout: fn => { fire = fn; return 1; },
     clearTimeout: () => { fire = null; },
-    api: async () => {
+    post: async () => {
       if(++calls === 1) throw new Error("offline");
       return { status: 401 };
     },
@@ -114,8 +113,8 @@ test("a returning page replaces a held poll with an immediate one without a fail
     AbortController,
     retryDelay: () => 5000,
     setTimeout: () => assert.fail("no retry pause"),
-    api: (_url, opts) => {
-      bodies.push(JSON.parse(opts.body));
+    post: (_url, body, opts) => {
+      bodies.push({ ...body });
       if(bodies.length === 1) return new Promise((_, reject) => { held = opts.signal; opts.signal.addEventListener("abort", () => reject(new Error("aborted"))); });
       return Promise.resolve({ status: 401 });
     },

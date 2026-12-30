@@ -6,7 +6,7 @@
 // fails it. wakeChanges (the page or the network came back) replaces a held request or cuts the
 // retry pause short with an immediate one, since the old connection may have died unnoticed.
 
-import { api, retryDelay } from "./base.js";
+import { post, retryDelay } from "./base.js";
 
 // cursorEpoch / cursorSeq split an "<epoch>.<seq>" cursor; the epoch is an opaque process id.
 export function cursorEpoch(c){ return String(c || "").split(".")[0]; }
@@ -25,7 +25,7 @@ export async function changesLoop(host){
     let woken = false;
     try {
       cut = () => { woken = true; ac.abort(); };
-      const r = await api("/api/changes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(nowait ? { after, nowait } : { after }), signal: ac.signal }, true);
+      const r = await post("/api/changes", nowait ? { after, nowait } : { after }, { signal: ac.signal }, true);
       cut = null;
       if(r.status === 401) return; // api asks for the token
       if(!r.ok) throw new Error("changes HTTP " + r.status);

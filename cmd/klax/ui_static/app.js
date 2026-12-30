@@ -2,11 +2,12 @@
 import { TurnModel, ordLess, applyMerge } from "./model.js";
 import { renderSession, readPositions, beginShift, playShift, fadeOutDivider, dividerPos, DIVIDER_FADE_MS, parsePos, decodePos, textOf, textAt } from "./render.js";
 import { changesLoop, cursorEpoch, cursorSeq, wakeChanges } from "./events.js";
-import { api, apiError, hasCoarsePointer, copyText, flashCopied, bindButtonActivation, setHome, syncInterval } from "./base.js";
+import { api, post, apiError, hasCoarsePointer, copyText, flashCopied, bindButtonActivation, setHome, syncInterval } from "./base.js";
 import { initAuth, isReadOnly } from "./auth.js";
 import { selectionInLog, saveSelection, restoreSelection, savePoint, findPoint, initShortScroll, onTouchEnd } from "./scroll.js";
 import { initCompose, dropDraft, recoverOutbox, outboxList } from "./compose.js";
-import { TabStrip, initSettings, openDraft, maybeRefreshSettings } from "./tabs.js";
+import { TabStrip } from "./tabs.js";
+import { initSettings, openDraft, maybeRefreshSettings } from "./settings.js";
 import { injectEmojiFont } from "./emoji.js";
 import { showNotice } from "./notices.js";
 import { initSystem, systemRestartNotice } from "./system.js";
@@ -88,7 +89,7 @@ function flushRead(klaxId){
   readSending[klaxId] = p;
   let retry = false;
   const { turn, block } = decodePos(p);
-  api("/api/read", { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ klax_id: klaxId, read_pos: turn + "." + block }) })
+  post("/api/read", { klax_id: klaxId, read_pos: turn + "." + block }, { keepalive: true })
     .then(r => {
       if(readThrough[klaxId] === undefined) return;
       if(r.ok) confirmRead(klaxId, p);
@@ -554,7 +555,6 @@ class Chat {
   // drops only itself. Resolves false when the button should become usable again.
   stopTurn(klaxId, state, seq){
     if(isReadOnly() || this.active !== klaxId) return false;
-    const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if(state !== "enq"){ post("/api/abort", { klax_id: klaxId }).catch(()=>{}); return true; }
     return post("/api/cancel", { klax_id: klaxId, turn_seq: seq }).then(r => {
       if(r.ok) return true;
@@ -1888,7 +1888,7 @@ function closeDrawer(){
   syncCover();
 }
 const strip = new TabStrip(modules.sessions, {
-  select: c => { closeDrawer(); chat.selectSession(c); }, unread: badgeCount
+  select: c => { closeDrawer(); chat.selectSession(c); }, unread: badgeCount, notice: showNotice
 });
 const { renderChip, closeChipMenu } = initGroups(modules.groups);
 applyTheme((() => { try { return localStorage.getItem("klax_theme2"); } catch(e){ return null; } })() || "light");

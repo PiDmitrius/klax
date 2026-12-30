@@ -10,7 +10,7 @@ function harness(){
   const requests = [], painted = [], statuses = [], focused = [];
   const context = vm.createContext({
     ...still, TurnModel, ordLess, cursorEpoch, cursorSeq, console, setTimeout, clearTimeout, AbortController,
-    api: url => new Promise(resolve => requests.push({ url, resolve })),
+    api: url => new Promise(resolve => requests.push({ url, resolve })), post: url => context.api(url),
     parsePos: () => 0,
     selectionInLog: () => false, saveSelection: () => null, restoreSelection(){},
     writeHash() {}, storageKey: () => "session", setHome() {},
@@ -129,8 +129,8 @@ test("separate timelines keep their scroll, draft and action target across a sel
   const { context } = harness();
   const Chat = vm.runInContext("Chat", context);
   const calls = [];
-  context.api = async (path, opts) => {
-    calls.push([path, JSON.parse(opts.body)]);
+  context.post = async (path, body) => {
+    calls.push([path, { ...body }]);
     return {ok:true};
   };
   context.isReadOnly = () => false;

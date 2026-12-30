@@ -8,7 +8,7 @@
 // An attachment is read once, when it is added: its chip and every request show that copy, whatever
 // becomes of the original.
 
-import { api, apiError, attachLimit, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
+import { api, post, apiError, attachLimit, getToken, hasCoarsePointer, bindButtonActivation } from "./base.js";
 import { MOTION_MS, flow, resize, dissolve } from "./motion.js";
 
 // Phones have no practical Shift+Enter gesture, so their primary coarse pointer changes plain Enter
@@ -335,7 +335,7 @@ export function initCompose(root, deps){
         staged.forEach(f => fd.append("files", f.file, f.name));
         r = await api("/api/send", { method: "POST", body: fd, signal: controller.signal });
       } else {
-        r = await api("/api/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ klax_id: klaxId, text, nonce, read: true }), signal: controller.signal });
+        r = await post("/api/send", { klax_id: klaxId, text, nonce, read: true }, { signal: controller.signal });
       }
       if(controller.signal.aborted) return;
       accepted = r.status === 204;

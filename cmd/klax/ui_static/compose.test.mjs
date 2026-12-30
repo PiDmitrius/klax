@@ -42,7 +42,7 @@ function composer(store = new Map()){
   let active = 42;
   const deps = {getActive:()=>active, readOnly:()=>false, offline:()=>false, notice:s=>notices.push(s)};
   const source=readFileSync(new URL("./compose.js",import.meta.url),"utf8").replace(/^import .*;$/gm,"").replace(/export /g,"");
-  const ctx={...still, document:{getElementById:id=>elements[id]||null,createElement:()=>element("chip")}, api:(...args)=>{ apiCalls.push(args); return new Promise((resolve,reject)=>{ pending.push({resolve,reject}); args[1].signal.addEventListener("abort",()=>reject(new Error("aborted"))); }); },localStorage,crypto:{randomUUID:()=>pageID},AbortController,FormData,Blob,URL,attachLimit:()=>100,getToken:()=>"",hasCoarsePointer:()=>false,bindButtonActivation,performance:{now:()=>1},setTimeout:(fn,ms)=>{if(ms===3000) cancelCallback=fn; return setTimeout(fn,ms);},clearTimeout};
+  const ctx={...still, document:{getElementById:id=>elements[id]||null,createElement:()=>element("chip")}, api:(...args)=>{ apiCalls.push(args); return new Promise((resolve,reject)=>{ pending.push({resolve,reject}); args[1].signal.addEventListener("abort",()=>reject(new Error("aborted"))); }); },post:(path,body,opts)=>ctx.api(path,{...opts,body:JSON.stringify(body)}),localStorage,crypto:{randomUUID:()=>pageID},AbortController,FormData,Blob,URL,attachLimit:()=>100,getToken:()=>"",hasCoarsePointer:()=>false,bindButtonActivation,performance:{now:()=>1},setTimeout:(fn,ms)=>{if(ms===3000) cancelCallback=fn; return setTimeout(fn,ms);},clearTimeout};
   runInNewContext(source,ctx);
   const root={querySelector:s=>elements[s.slice(1)]||null};
   const editor=ctx.initCompose(root,deps);

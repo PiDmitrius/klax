@@ -18,7 +18,7 @@ function harness(){
   log.addEventListener = (name, fn) => { const was = logEvents[name]; logEvents[name] = e => { was?.(e); fn(e); }; };
   const arm = (fn, delay) => { const id = ++nextTimer; timers.set(id, { fn, at: now + delay }); return id; };
   const context = vm.createContext({
-    performance: { now: () => now }, window: {innerHeight: 600}, TurnModel, calls, pos, decodePos, answerBlock, readPositions, textOf, isReadOnly: () => false, apiError, syncInterval, fadeOutDivider: () => false,
+    performance: { now: () => now }, window: {innerHeight: 600}, TurnModel, calls, pos, decodePos, answerBlock, readPositions, textOf, isReadOnly: () => false, post: (path, body, opts) => context.api(path, { ...opts, body: JSON.stringify(body) }), apiError, syncInterval, fadeOutDivider: () => false,
     document: { visibilityState: "visible", getElementById: id => id === "log" ? log : col, querySelector: () => null,
       addEventListener: (name, fn) => { documentEvents[name] = fn; } },
     onTouchEnd, setTimeout: arm, requestAnimationFrame: fn => arm(fn, 16),

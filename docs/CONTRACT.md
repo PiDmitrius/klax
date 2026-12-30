@@ -78,7 +78,7 @@ expresses it, so an entry can be checked and can be proven stale.
    guarded by that chat's `liveBusy` (`cmd/klax/ui_static/app.js`), which accumulates instead of stacking.
    Forbidden: rendering live outside it.
 
-8. **Dropdowns belong to their dialog or panel** (`cmd/klax/ui_static/modal.js`, `tabs.js`, `system.js`, `app.js`).
+8. **Dropdowns belong to their dialog or panel** (`cmd/klax/ui_static/modal.js`, `settings.js`, `system.js`, `app.js`).
    Background refreshes must preserve an open menu. Escape dismisses the menu first.
 
 9. **A row's visual class is computed once.** `blockCls` (`cmd/klax/ui_static/render.js`) maps a
