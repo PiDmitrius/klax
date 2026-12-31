@@ -289,10 +289,15 @@ class Stand {
     await this.page.keyboard.press("Escape"); await this.idle();
   }
 
-  // readAt scrolls the chat to a part of its height and waits until the page has noted the place.
-  async readAt(share, wait = true){
-    await this.page.evaluate(share => { const log = document.getElementById("log"); wheelTo(Math.round((log.scrollHeight - log.clientHeight) * share)); }, share);
-    if(wait) await this.wait(350); else await this.frames(1);
+  // readAt scrolls the chat to a part of its height and waits until the page has noted the place. Without `rest` the chat
+  // goes on being scrolled till it gets another width: a slow machine would let it come to rest before that.
+  async readAt(share, rest = true){
+    await this.page.evaluate(([share, rest]) => {
+      const log = document.getElementById("log"), { clientWidth } = log;
+      wheelTo(Math.round((log.scrollHeight - log.clientHeight) * share));
+      const scrolling = !rest && setInterval(() => { if(log.clientWidth === clientWidth) log.dispatchEvent(new Event("scroll")); else clearInterval(scrolling); }, 20);
+    }, [share, rest]);
+    if(rest) await this.wait(350); else await this.frames(1);
   }
 
   // unread is how far the line of the unread is from the top of the chat, NaN without one: no comparison holds for that.
