@@ -250,6 +250,7 @@ func (d *daemon) closeSession(sk string, klaxID string) (bool, error) {
 	aborted := d.abortSession(sk, klaxID, true)
 	d.removeSessionStore(sk, klaxID) // latch + delete the runner-owned store before dropping it
 	d.dropRunner(sk, klaxID)
+	history.PruneIndexes(d.store.BackendIDs)
 	d.broadcastSessions(sk)
 	return aborted, nil
 }

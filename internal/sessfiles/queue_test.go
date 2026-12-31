@@ -36,8 +36,14 @@ func TestRemovedStoreNotResurrected(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s11")
 	seq, _, _, _, _ := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "n", Text: "hi"})
+	if turns, err := s.InboundLog(); err != nil || len(turns) != 1 {
+		t.Fatalf("turns before removal = %d, %v", len(turns), err)
+	}
 	if err := s.Remove(); err != nil {
 		t.Fatal(err)
+	}
+	if s.queue.turns != nil || s.queue.byseq != nil {
+		t.Fatal("removed store retained its turns")
 	}
 	if _, err := os.Stat(s.dir); !os.IsNotExist(err) {
 		t.Fatalf("dir should be gone after Remove")
@@ -171,26 +177,33 @@ func TestEnqueueAllocatesAndSurvivesRestart(t *testing.T) {
 func TestEnqueueDedupeByNonce(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	s := Open("user:alice", "s101")
-	seq1, files1, dup1, _, err := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "nonce-1", Text: "first", Files: []NamedReader{nr("a.png", "AA")}})
+	seq1, files1, dup1, ts1, err := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "nonce-1", Text: "first", Files: []NamedReader{nr("a.png", "AA")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	seq2, files2, dup2, _, err := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "nonce-1", Text: "retry", Files: []NamedReader{nr("b.png", "BB")}})
+	seq2, files2, dup2, ts2, err := s.Enqueue(Incoming{ChatID: "ui:alice", Nonce: "nonce-1", Text: "retry", Files: []NamedReader{nr("b.png", "BB")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dup1 || !dup2 {
 		t.Fatalf("duplicate flags = first %v second %v, want false/true", dup1, dup2)
 	}
-	if seq2 != seq1 || len(files2) != len(files1) || files2[0] != files1[0] {
+	if ts2 != ts1 {
+		t.Fatalf("duplicate nonce returned time %d, want %d", ts2, ts1)
+	}
+	if seq2 != seq1 || len(files2) != 1 || len(files1) != 1 || files2[0] != files1[0] {
 		t.Fatalf("duplicate nonce returned seq/files = %d/%v, want %d/%v", seq2, files2, seq1, files1)
 	}
+	files2[0] = "changed"
 	log, err := s.InboundLog()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(log) != 1 || log[0].Text != "first" {
 		t.Fatalf("duplicate nonce must not append a second turn: %+v", log)
+	}
+	if len(log[0].Files) != 1 || log[0].Files[0] != files1[0] {
+		t.Fatalf("duplicate nonce shared the stored file list: %v", log[0].Files)
 	}
 	if _, err := os.Stat(s.Path("000002-01-b.png")); !os.IsNotExist(err) {
 		t.Fatalf("duplicate nonce must not write retry attachment, stat err=%v", err)

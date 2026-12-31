@@ -400,6 +400,21 @@ func (s *Store) SessionsFor(chatID string) []*Session {
 	return cloneSessions(s.chat(chatID).Sessions)
 }
 
+// BackendIDs includes every chat: two sessions can refer to the same transcript.
+func (s *Store) BackendIDs() map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make(map[string]bool)
+	for _, chat := range s.Chats {
+		for _, sess := range chat.Sessions {
+			if sess != nil && sess.BackendID != "" {
+				ids[sess.BackendID] = true
+			}
+		}
+	}
+	return ids
+}
+
 func (s *Store) Active(chatID string) *Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()

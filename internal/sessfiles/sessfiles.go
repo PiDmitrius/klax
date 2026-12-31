@@ -35,12 +35,11 @@ func WorkDir(key, klaxID string) string {
 	return session.WorkDir(key, klaxID)
 }
 
-// Store is a session's durable store: its files/ subdir and its queue.jsonl, plus
-// the per-session durable-store lock and the cached turn_seq high-water. One Store
-// per (key, klax_id); the daemon keeps it on the sessionRunner. The durable-store
-// lock (mu) is DISTINCT from the runner's sr.mu — never held across runner waits.
+// Store owns a session's files/ and queue.jsonl. All callers share one Store per
+// (key, klax_id). Its locks are never held across runner waits.
 type Store struct {
 	dir        string
+	enqueueMu  sync.Mutex // Enqueue and Remove, before mu
 	mu         sync.Mutex
 	seq        int64 // turn_seq high-water, lazily loaded from queue.jsonl
 	loaded     bool
@@ -183,8 +182,7 @@ func (s *Store) adoptProbe(name string, src io.Reader) (string, bool, error) {
 }
 
 // putDurable writes r to files/<stored> durably (temp -> fsync -> exclusive link ->
-// dir fsync); idempotent if the slot already exists. WriteFile is serialized by
-// Enqueue's lock; Adopt holds s.mu itself.
+// dir fsync); idempotent if the slot already exists.
 func (s *Store) putDurable(stored string, r io.Reader) (string, error) {
 	dir := s.filesDir()
 	if err := durable.MkdirAll(dir); err != nil {
@@ -266,9 +264,12 @@ func (s *Store) Materialize(stored []string, dst string) ([]string, error) {
 // closed under mu, so a late Mark*/Enqueue from an in-flight run returns ErrRemoved
 // instead of recreating the directory (orphan). Used on close/nuke.
 func (s *Store) Remove() error {
+	s.enqueueMu.Lock()
+	defer s.enqueueMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.removed = true
+	s.queue = queueProjection{}
 	s.links = nil
 	return os.RemoveAll(s.dir)
 }
