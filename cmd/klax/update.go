@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PiDmitrius/klax/internal/config"
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/httpclient"
 	"github.com/PiDmitrius/klax/internal/pathutil"
 	"github.com/PiDmitrius/klax/internal/timing"
@@ -24,7 +25,14 @@ import (
 var versionRe = regexp.MustCompile(`(const version = ")(\d+)\.(\d+)\.(\d+)(")`)
 
 func bumpPatchTo(srcDir string, logw io.Writer) (string, error) {
-	path := filepath.Join(srcDir, "cmd", "klax", "main.go")
+	path, err := filepath.EvalSymlinks(filepath.Join(srcDir, "cmd", "klax", "main.go"))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -46,12 +54,12 @@ func bumpPatchTo(srcDir string, logw io.Writer) (string, error) {
 	updated = append(updated, newVersion...)
 	updated = append(updated, data[m[1]:]...)
 	newNumber := fmt.Sprintf("%s.%s.%d", string(data[m[4]:m[5]]), string(data[m[6]:m[7]]), patch+1)
+	if err := durable.WriteFile(path, updated, info.Mode().Perm()); err != nil {
+		return "", err
+	}
 	fmt.Fprintf(logw, "version: %s.%s.%d → %s\n",
 		string(data[m[4]:m[5]]), string(data[m[6]:m[7]]), patch,
 		newNumber)
-	if err := os.WriteFile(path, updated, 0644); err != nil {
-		return "", err
-	}
 	return newNumber, nil
 }
 

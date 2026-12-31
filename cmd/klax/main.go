@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-const version = "0.10.123"
+const version = "0.10.125"
 
 func main() {
 	log.SetPrefix("klax: ")
@@ -63,9 +63,9 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  start       Start the service (--foreground to run directly)")
 	fmt.Fprintln(os.Stderr, "  stop        Stop the service")
 	fmt.Fprintln(os.Stderr, "  restart     Restart the service")
-	fmt.Fprintln(os.Stderr, "  update      Download latest release and restart")
+	fmt.Fprintln(os.Stderr, "  update      Install the latest release or rebuild from source_dir")
 	fmt.Fprintln(os.Stderr, "  reinstall   Rebuild source without a version bump and restart")
 	fmt.Fprintln(os.Stderr, "  status      Show service status")
-	fmt.Fprintln(os.Stderr, "  fallback    Install latest release from GitHub")
+	fmt.Fprintln(os.Stderr, "  fallback    List compatible releases or install one by tag")
 	fmt.Fprintln(os.Stderr, "  version     Print version")
 }

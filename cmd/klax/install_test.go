@@ -76,6 +76,13 @@ BINARY
 
 func TestRenderServiceUnitPlacesStartLimitInUnitSection(t *testing.T) {
 	unit := renderServiceUnit("/home/test/.local/bin/klax")
+	example, err := os.ReadFile("../../klax.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unit != strings.ReplaceAll(string(example), "%h", "/home/test") {
+		t.Fatalf("klax.service differs from the installed unit:\n%s", unit)
+	}
 
 	want := "[Unit]\nDescription=klax — AI messaging bridge\nAfter=network.target\nStartLimitBurst=3\nStartLimitIntervalSec=60\n\n[Service]\nType=simple\nExecStart=/home/test/.local/bin/klax start --foreground\nRestart=always\nRestartSec=5\n"
 	if !strings.Contains(unit, "OOMPolicy=continue") {

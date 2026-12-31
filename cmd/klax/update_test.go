@@ -5,9 +5,40 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestBumpPatchPreservesSourceAndMode(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "cmd", "klax", "main.go")
+	if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "source.go")
+	const source = "package main\n\nconst version = \"1.2.9\"\nconst local = true\n"
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	version, err := bumpPatchTo(dir, io.Discard)
+	if err != nil || version != "1.2.10" {
+		t.Fatalf("bump = %q, %v", version, err)
+	}
+	if got, err := os.Readlink(link); err != nil || got != path {
+		t.Fatalf("link = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != strings.Replace(source, "1.2.9", version, 1) {
+		t.Fatalf("source = %q, %v", got, err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("source mode: %v, %v", info, err)
+	}
+}
 
 // A release older than the data format would drop session ids on its first save.
 func TestOlderReleasesDoNotReadCurrentData(t *testing.T) {

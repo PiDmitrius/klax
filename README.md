@@ -249,9 +249,8 @@ Configure a local executable as an argument array:
 }
 ```
 
-The executable is started directly, without a shell. It receives one JSON
-document on stdin and must exit before processing continues. Klax invokes it
-twice per executed turn:
+Configure either hook or both. Klax runs each configured command directly,
+passes one JSON document on stdin and waits for the command to exit.
 
 - `turn.start` after the final prompt and launch options are known, immediately
   before the backend starts;
@@ -283,9 +282,9 @@ environment. On failure, its bounded stderr is included in the klax log, so a
 hook must never echo its input there. Treat the command and its destination as
 part of the trusted klax deployment.
 
-Klax constructs and hashes the audit snapshot only when at least one audit
-command is explicitly configured. Event consumers, including storage and
-forwarding integrations, live outside this repository.
+Klax also prepares event snapshots with attachment hashes for the session
+control API, even when no hooks are configured. Event consumers, including
+storage and forwarding integrations, live outside this repository.
 
 A process crash after `turn.start` can leave that event without a matching
 `turn.finish`; klax does not replay a backend turn after its durable run fence.
@@ -620,7 +619,8 @@ klax start       start the service (--foreground to run directly)
 klax stop        stop the service
 klax restart     restart the service
 klax update      update from GitHub release or rebuild from source_dir
-klax fallback    install latest GitHub release, ignoring source_dir
+klax reinstall   rebuild from source_dir without a version bump
+klax fallback    list compatible releases or install one by tag
 klax status      show service status
 klax version     print version
 ```
@@ -651,7 +651,10 @@ Direct-message sessions are keyed by user identity. With `users` mapping configu
 `klax update` behaves in one of two ways:
 
 - If `source_dir` is empty, it downloads the latest GitHub release and installs it.
-- If `source_dir` is set, it rebuilds from local source and installs that binary instead.
+- If `source_dir` is set, it increments the patch version in `cmd/klax/main.go`,
+  builds from that source tree and installs the binary.
+
+`klax fallback <tag>` installs the specified release regardless of `source_dir`.
 
 The daemon watches for the restart marker, finishes the current task, notifies chats, exits, and relies on `systemd --user` to come back up.
 
@@ -662,6 +665,7 @@ The daemon watches for the restart marker, finishes the current task, notifies c
 - `ExecStart=%h/.local/bin/klax start --foreground`
 - `Restart=always`
 - `RestartSec=5`
+- `OOMPolicy=continue`
 - `StartLimitBurst=3`
 - `StartLimitIntervalSec=60`
 
