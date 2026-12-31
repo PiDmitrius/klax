@@ -316,7 +316,7 @@ export class Sessions {
       if(!w) return;
       turns.loadPage(w);
       held.more = !!w.more;
-      if(held.loaded && !held.refreshing) this.chat.extend(klaxId, showTop);
+      this.chat.extend(klaxId, showTop);
     } catch(err){
       if(!held.loaded) throw err;
     } finally {

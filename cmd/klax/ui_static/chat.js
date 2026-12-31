@@ -323,7 +323,7 @@ export class Chat {
   // unread divider collapses smoothly instead of jerking the screen. Structural renders
   // (tab switch, transcript load, pagination, foregrounding) stay instant — their scroll
   // repositioning must not be animated over.
-  rerender(klaxId, live, force, above){
+  rerender(klaxId, live, force){
     const held = this.sessions.of(klaxId);
     if(klaxId !== this.active || !held.loaded || held.refreshing) return;
     if(!live && (this.liveBusy || this.lifting) && !force){
@@ -335,28 +335,28 @@ export class Chat {
       if(this.liveGateTimer){ clearTimeout(this.liveGateTimer); this.liveGateTimer = 0; }
       this.liveBusy = false; this.liveDirty = false;
     }
-    if(this.col) this.still(() => this.draw(klaxId, live, above));
+    if(this.col) this.still(() => this.draw(klaxId, live));
   }
 
-  // draw shows what is loaded of the session. It adds at most `above` turns over those there are, the others come with
-  // the next frames.
-  draw(klaxId, live, above = Infinity){
+  // draw shows what is loaded of the session. For an older page (extend) it adds at most `above` turns over those there
+  // are, the others come with the next frames, and all the rest stays as it is, the unread line as well.
+  draw(klaxId, live, above){
     const {log, col} = this, {read, more} = this.sessions.of(klaxId);
     this.drop();
     const {room} = this, top = el => el.getBoundingClientRect().top - col.getBoundingClientRect().top;
     const drawn = this.shownSession === klaxId ? Array.from(col.children).filter(el => el.dataset.renderKey) : [];
     const tops = new Map(drawn.map(el => [el.dataset.renderKey, top(el)]));
     const rows = this.sessions.rows(klaxId), first = rows.findIndex(row => tops.has(rowKey(row)));
-    const from = Math.max(0, first - above);
+    const from = above ? Math.max(0, first - above) : 0;
     if(from) this.addFrame ||= requestAnimationFrame(() => { this.addFrame = 0; this.extend(klaxId); });
-    const previousDivider = live && col.querySelector(".readline");
+    const previousDivider = (live || above) && col.querySelector(".readline");
     // The line introduces a batch. Advancing its counter must not split and rejoin
     // the same bubble at every read timeout.
-    const dismissing = previousDivider && this.sessions.unread(klaxId) === 0;
+    const dismissing = live && previousDivider && this.sessions.unread(klaxId) === 0;
     const hold = live && !this.stick && this.holdPlace("top", dismissing && previousDivider);
     const snap = live ? beginShift(col) : null;
     if(!previousDivider || dismissing) this.dividerAfter = read;
-    else previousDivider.classList.remove("leaving");
+    else if(live) previousDivider.classList.remove("leaving");
     if(this.shownSession !== klaxId){
       col.replaceChildren(); // a turn of another session can have the same key
       this.seekRest();
@@ -386,7 +386,7 @@ export class Chat {
         this.stick = this.atBottom();
       }
       view.jump = false;
-    } else if(this.stick){
+    } else if(this.stick && !above){
       // Follow output only while its beginning fits. An insert above a queue stays above it.
       const target = this.unreadTarget(dv);
       const offset = target && target.getBoundingClientRect().top - this.viewport.getBoundingClientRect().top;
@@ -403,7 +403,7 @@ export class Chat {
     if(snap) playShift(col, snap); // after scroll decisions: deltas = exact visual shifts
   }
 
-  rerenderStructural(klaxId, force, above){ this.rerender(klaxId, false, force, above); }
+  rerenderStructural(klaxId, force){ this.rerender(klaxId, false, force); }
 
   // setRoom keeps the messages in place whatever comes or goes above them, without a scroll. Those taken off
   // (Sessions.cap) leave their room, and those that come take it up. What it does not hold lies beyond the edge, out of
@@ -1105,11 +1105,9 @@ export class Chat {
 
   // extend adds an older page: from its top for the button, else with all in sight in its place.
   extend(klaxId, showTop){
-    if(klaxId !== this.active) return;
-    const prev = this.stick;
-    this.stick = false; // never snap to the bottom after loading old history
-    this.rerenderStructural(klaxId, true, showTop ? Infinity : TURNS_AT_ONCE);
-    this.stick = prev;
+    const {loaded, refreshing} = this.sessions.of(klaxId);
+    if(klaxId !== this.active || !loaded || refreshing) return;
+    this.still(() => this.draw(klaxId, false, showTop ? Infinity : TURNS_AT_ONCE));
     if(showTop){ this.dropRoom(); this.log.scrollTop = 0; this.seekRest(); }
     else this.scheduleReadProgress(); // within reach once the chat is at rest
   }

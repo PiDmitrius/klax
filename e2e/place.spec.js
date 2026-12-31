@@ -217,6 +217,41 @@ test("a long way up meets no edge where older messages have come", async ({ stan
   expect(writes, "places written by the page").toEqual([]);
 });
 
+// The line of the unread stands where the reader has begun until all below it is read, and then until the chat is at rest.
+for(const [name, by] of [["above the screen", 1100], ["about to leave", 1e9]]) test(`older messages leave the unread line alone: ${name}`, async ({ stand }) => {
+  const t = await stand({ ui: "groups", mobile: true, height: 1000 }), { page } = t, seq = 70, third = Promise.withResolvers();
+  t.tell("Layout", Array.from({ length: seq }, (_, i) => turn(i + 1, "done", [i < seq - 8 ? "Answer " + (i + 1) : long(2)])));
+  Object.assign(t.byName("Layout"), { read_pos: `${seq - 8}.0`, unread: 8 });
+  t.turns = 20;
+  let asked = 0;
+  await page.route(url => url.pathname === "/api/transcript" && url.searchParams.has("to"), async route => {
+    if(++asked > 1) await third.promise; // the second page belongs to the opening
+    await route.fallback();
+  });
+  await t.reload();
+  const touch = await t.finger();
+  await page.evaluate(by => { const log = document.getElementById("log"); wheelTo(Math.min(log.scrollTop + by, log.scrollHeight - log.clientHeight)); }, by);
+  if(by > 1e6){
+    await page.waitForFunction(() => document.querySelector(".readline.leaving"));
+    await touch("touchStart", { x: 200, y: 500 });
+  } else await expect.poll(() => t.sent("/api/read").length, "a part of them is read").toBeGreaterThan(0);
+  expect(asked).toBe(2);
+  const film = page.evaluate(async () => {
+    const film = new Set(), { length } = all("#logcol .turn"), row = all("#logcol .turn").find(row => below(row) > 0);
+    for(let frames = 0, late = 0; late < 20 && frames < 600; frames++, late += all("#logcol .turn").length > length){ // after they have begun to come
+      film.add([Math.round(below(".readline")), Math.round(below(row))].join());
+      await new Promise(done => requestAnimationFrame(done));
+    }
+    return { places: [...film], more: all("#logcol .turn").length - length };
+  });
+  await t.frames(2);
+  third.resolve();
+  const { places, more } = await film;
+  expect(places).toHaveLength(1);
+  expect(more).toBe(20);
+  if(by > 1e6) await touch("touchEnd");
+});
+
 test("a wheel turned at the edge goes on into the older messages", async ({ stand }) => {
   const t = await stand({ ui: "groups" }), { page } = t;
   t.tell("Layout", Array.from({ length: 60 }, (_, i) => turn(i + 1, "done", [long(2, 20)])));

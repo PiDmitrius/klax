@@ -1309,7 +1309,7 @@ test("a picture that takes its size above the line in sight does not move it", (
     chat.firstLine = () => ({});
     chat.lineTop = () => line - chat.log.scrollTop;
     chat.showTranscriptStatus = () => {};
-    chat.rerenderStructural = globalThis.grow = () => { line += 300; chat.col.offsetHeight += 300; };
+    chat.rerenderStructural = chat.draw = globalThis.grow = () => { line += 300; chat.col.offsetHeight += 300; };
   `);
   const load = () => {
     const img = {addEventListener(name, fn){ this[name] = fn; }};
