@@ -98,12 +98,19 @@ export function post(path, body, opts, stream){
 
 async function readRenewing(stream, renew){
   const reader = stream.getReader(), parts = [];
+  let length = 0;
   for(;;){
     const { done, value } = await reader.read();
-    if(done) return await new Blob(parts).arrayBuffer();
+    if(done) break;
+    length += value.byteLength;
     parts.push(value);
     renew();
   }
+  if(parts.length === 1) return parts[0];
+  const body = new Uint8Array(length);
+  let offset = 0;
+  for(const part of parts){ body.set(part, offset); offset += part.byteLength; }
+  return body;
 }
 
 async function multipart(url, opts, renew){
