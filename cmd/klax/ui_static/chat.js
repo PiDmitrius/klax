@@ -14,7 +14,7 @@ const BADGE_DELAY_MS = READ_DWELL_MS + 800;
 const SCROLL_IDLE_MS = 160;
 const BOTTOM_TOLERANCE = 2;
 const COMMIT_MS = 250;
-const HISTORY_AHEAD = 4; // screens of messages left when the next page is requested
+const HISTORY_AHEAD = 8; // screens of messages left when the next page is requested, more than a flick on a phone goes
 const TURNS_AT_ONCE = 4; // of an older page in a frame: while the page is at work, iOS scrolls on to what is not painted yet
 
 function documentVisible(){ return typeof document === "undefined" || document.visibilityState !== "hidden"; }
@@ -142,7 +142,7 @@ export class Chat {
       // chat back, so there they wait for it to come to rest.
       if(this.room > 0 ? log.scrollTop < this.room + log.clientHeight : log.scrollTop > 0 && log.scrollTop < log.clientHeight) this.dropRoom();
       // The trimmed space is empty. Loading at the bottom would immediately trim the page again.
-      if(!this.stick && log.scrollTop < this.room + HISTORY_AHEAD * log.clientHeight) this.sessions.loadOlder(this.active);
+      if(!this.stick && !this.addFrame && log.scrollTop < this.room + HISTORY_AHEAD * log.clientHeight) this.sessions.loadOlder(this.active);
       this.sampleRead(this.gestureItems);
       this.scheduleReadProgress();
       this.toggleToBottom();

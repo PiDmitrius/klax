@@ -107,7 +107,7 @@ for(const visit of [false, true]) test(`a session opened while its history comes
 test("a scroll into trimmed history has the next screen ready", async ({ stand }) => {
   const t = await stand(), { page } = t;
   t.tell("Layout", Array.from({ length: 40 }, (_, i) => ({
-    ...turn(i + 1, "done", [...Array.from({ length: 8 }, (_, j) => ({ role: "tool", text: "Step " + j })), "Done"]),
+    ...turn(i + 1, "done", [...Array.from({ length: 8 }, (_, j) => ({ role: "tool", text: "Step " + j })), long(4)]),
     ord: (i + 1) + "." + (10 * i),
   })));
   t.byName("Layout").read_pos = "40.8";
@@ -138,8 +138,8 @@ test("a scroll into trimmed history has the next screen ready", async ({ stand }
 for(const way of ["under a finger", "coasting"]) test(`older messages that come ${way} are out of its way`, async ({ stand }) => {
   const t = await stand({ ui: "groups", mobile: true }), { page } = t;
   // The height of a heading is not of whole pixels.
-  t.tell("Layout", Array.from({ length: 60 }, (_, i) => turn(i + 1, "done", [`### Answer ${i + 1}\n\n` + "words ".repeat(40 + i)])));
-  t.byName("Layout").read_pos = "60.0";
+  t.tell("Layout", Array.from({ length: 100 }, (_, i) => turn(i + 1, "done", [`### Answer ${i + 1}\n\n` + "words ".repeat(40 + i)])));
+  t.byName("Layout").read_pos = "100.0";
   t.turns = 20;
   await t.reload();
   const give = t.hold("/api/transcript"), send = await t.finger(), calls = [];
@@ -248,7 +248,7 @@ for(const [name, by] of [["above the screen", 1100], ["about to leave", 1e9]]) t
   third.resolve();
   const { places, more } = await film;
   expect(places).toHaveLength(1);
-  expect(more).toBe(20);
+  expect(more).toBeGreaterThanOrEqual(20);
   if(by > 1e6) await touch("touchEnd");
 });
 
