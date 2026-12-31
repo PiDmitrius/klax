@@ -660,6 +660,11 @@ Direct-message sessions are keyed by user identity. With `users` mapping configu
 
 `klax fallback <tag>` installs the specified release regardless of `source_dir`.
 
+v0.10.123 is the last release that converts data written before v0.9.22. Later
+ones refuse to install over it, so from such a version run `klax fallback v0.10.123`
+first and `klax update` once it has restarted. In v0.4 `fallback` ignores the tag:
+run the v0.10.123 file from the releases page with `install` instead.
+
 The daemon watches for the restart marker, finishes the current task, notifies chats, exits, and relies on `systemd --user` to come back up.
 
 ## systemd Service

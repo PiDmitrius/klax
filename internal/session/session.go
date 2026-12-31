@@ -190,9 +190,7 @@ func StoreDir() string {
 	return filepath.Join(home, ".local", "share", "klax")
 }
 
-// ErrLegacyStore means sessions.json is still in the pre-klax_id format: the store migration
-// (sessfiles.MigrateStore) must run before the store is loaded.
-var ErrLegacyStore = errors.New("sessions.json is in the legacy format; run the store migration first")
+var errOldStore = errors.New("sessions.json is in the format of releases before v0.9.22; install v0.10.123 first, it converts the data: `klax fallback v0.10.123`, see Update Flow in README.md")
 
 func LoadStore() (*Store, error) {
 	path := filepath.Join(StoreDir(), "sessions.json")
@@ -204,8 +202,8 @@ func LoadStore() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if IsLegacy(data) {
-		return nil, ErrLegacyStore
+	if oldFormat(data) {
+		return nil, errOldStore
 	}
 	if err := json.Unmarshal(data, s); err != nil {
 		return nil, err
@@ -214,9 +212,10 @@ func LoadStore() (*Store, error) {
 	return s, nil
 }
 
-// IsLegacy reports whether a sessions.json payload predates klax_id: a flat or high-water store,
-// a session without klax_id, or a template with the old field names.
-func IsLegacy(data []byte) bool {
+// oldFormat reports whether a sessions.json payload predates klax_id: a flat or high-water store,
+// a session without klax_id, or a template with the old field names. Loading one would lose the
+// sessions on the first save.
+func oldFormat(data []byte) bool {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(data, &top) != nil {
 		return false
@@ -248,11 +247,6 @@ func IsLegacy(data []byte) bool {
 		}
 	}
 	return false
-}
-
-// MigrateTo moves legacy sessions to the given chatID.
-func (s *Store) MigrateTo(chatID string) (bool, error) {
-	return s.MergeKeys(chatID, []string{"_migrated"})
 }
 
 // MergeKeys merges sessions from oldKeys into targetKey.

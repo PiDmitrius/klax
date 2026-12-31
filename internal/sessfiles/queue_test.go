@@ -89,53 +89,43 @@ func TestFailedEnqueueReservesSequenceAcrossRestart(t *testing.T) {
 }
 
 func TestKeyMigrationPreservesDurableQueue(t *testing.T) {
-	for _, oldKey := range []string{"tg:1", "_migrated"} {
-		t.Run(oldKey, func(t *testing.T) {
-			t.Setenv("KLAX_DATA_DIR", t.TempDir())
-			store, err := session.LoadStore()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := store.Ensure(oldKey, "pending", "/tmp", session.ScopeDefaults{}); err != nil {
-				t.Fatal(err)
-			}
-			sess := store.Active(oldKey)
-			s := Open(oldKey, sess.KlaxID)
-			seq, files, _, _, err := s.Enqueue(Incoming{ChatID: "tg:1", MsgID: "1", Nonce: "pending", Text: "message", Files: []NamedReader{nr("report.txt", "DATA")}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			var moved bool
-			if oldKey == "_migrated" {
-				moved, err = store.MigrateTo("user:test")
-			} else {
-				moved, err = store.MergeKeys("user:test", []string{oldKey})
-			}
-			if err != nil || !moved {
-				t.Fatalf("migration = %v, %v", moved, err)
-			}
-			store, err = session.LoadStore()
-			if err != nil || store.Get("user:test", sess.KlaxID) == nil || store.Get(oldKey, sess.KlaxID) != nil {
-				t.Fatalf("metadata migration failed: %v", err)
-			}
-			s = Open("user:test", sess.KlaxID)
-			pending, recovered, err := s.Replay()
-			if err != nil || len(pending) != 1 || len(recovered) != 0 || pending[0].Text != "message" {
-				t.Fatalf("replay = %+v, %+v, %v", pending, recovered, err)
-			}
-			data, err := os.ReadFile(s.Path(files[0]))
-			if err != nil || string(data) != "DATA" {
-				t.Fatalf("attachment = %q, %v", data, err)
-			}
-			got, _, duplicate, _, err := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "pending", Text: "retry"})
-			if err != nil || !duplicate || got != seq {
-				t.Fatalf("nonce was lost: %d, %v, %v", got, duplicate, err)
-			}
-			got, _, _, _, err = s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "next", Text: "next"})
-			if err != nil || got <= seq {
-				t.Fatalf("sequence reset: %d, %v", got, err)
-			}
-		})
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	store, err := session.LoadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ensure("tg:1", "pending", "/tmp", session.ScopeDefaults{}); err != nil {
+		t.Fatal(err)
+	}
+	sess := store.Active("tg:1")
+	s := Open("tg:1", sess.KlaxID)
+	seq, files, _, _, err := s.Enqueue(Incoming{ChatID: "tg:1", MsgID: "1", Nonce: "pending", Text: "message", Files: []NamedReader{nr("report.txt", "DATA")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := store.MergeKeys("user:test", []string{"tg:1"}); err != nil || !moved {
+		t.Fatalf("migration = %v, %v", moved, err)
+	}
+	store, err = session.LoadStore()
+	if err != nil || store.Get("user:test", sess.KlaxID) == nil || store.Get("tg:1", sess.KlaxID) != nil {
+		t.Fatalf("metadata migration failed: %v", err)
+	}
+	s = Open("user:test", sess.KlaxID)
+	pending, recovered, err := s.Replay()
+	if err != nil || len(pending) != 1 || len(recovered) != 0 || pending[0].Text != "message" {
+		t.Fatalf("replay = %+v, %+v, %v", pending, recovered, err)
+	}
+	data, err := os.ReadFile(s.Path(files[0]))
+	if err != nil || string(data) != "DATA" {
+		t.Fatalf("attachment = %q, %v", data, err)
+	}
+	got, _, duplicate, _, err := s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "pending", Text: "retry"})
+	if err != nil || !duplicate || got != seq {
+		t.Fatalf("nonce was lost: %d, %v, %v", got, duplicate, err)
+	}
+	got, _, _, _, err = s.Enqueue(Incoming{ChatID: "tg:1", Nonce: "next", Text: "next"})
+	if err != nil || got <= seq {
+		t.Fatalf("sequence reset: %d, %v", got, err)
 	}
 }
 

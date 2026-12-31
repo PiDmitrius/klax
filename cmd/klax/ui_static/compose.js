@@ -56,7 +56,6 @@ const recoveryQueues = {};      // klaxId -> remaining recovered drafts, each re
 // nonce. Only acceptance or an explicit edit/discard removes an entry. Storage failure preserves the
 // prior one and blocks sending.
 const OB_PREFIX = "klax_outbox.";
-const LEGACY_OB_PREFIX = "klax_ob."; // entries addressing numeric sessions, which no longer exist
 const OB_CAP = 500; // hard bound on retained unconfirmed entries per identity (never evicted — refused beyond)
 // idTag: a cheap, stable per-identity tag (djb2 of the auth token) so outbox keys are scoped to the
 // authenticated user and cannot leak across a token change on a shared browser.
@@ -82,7 +81,7 @@ function outboxDrop(nonce){
   catch(e){ return false; }
 }
 function discardUnsent(entry){ return entry.sent === false && outboxDrop(entry.nonce); }
-export function outboxList(prefix = OB_PREFIX){ const p = prefix + idTag() + "."; const out = []; obScan(k => { if(k.indexOf(p) === 0){ try { const e = JSON.parse(localStorage.getItem(k)); if(e) out.push(e); } catch(_){} } }); return out; }
+export function outboxList(){ const p = OB_PREFIX + idTag() + "."; const out = []; obScan(k => { if(k.indexOf(p) === 0){ try { const e = JSON.parse(localStorage.getItem(k)); if(e) out.push(e); } catch(_){} } }); return out; }
 
 const quoted = names => names.map(name => "«" + name + "»").join(", ");
 
@@ -400,7 +399,7 @@ export function recoverOutbox(deps, observedBeforeRequest = []){
   const isLive = deps && deps.isLive;
   const groups = new Map(); // target klaxId -> separate original drafts, in submission order
   const lost = []; // attachments of submitted messages: they lived in the page
-  let orphaned = outboxList(LEGACY_OB_PREFIX).filter(e => e.text).length;
+  let orphaned = 0;
   for(const e of list){
     const live = !isLive || isLive(e.klax_id);
     if(live) lost.push(...e.files || []);

@@ -26,6 +26,25 @@ func (s *Store) New(chatID, name, cwd string, fallback ScopeDefaults) *Session {
 	return s.Active(chatID)
 }
 
+func TestLoadStoreRefusesAnOldFormat(t *testing.T) {
+	t.Setenv("KLAX_DATA_DIR", t.TempDir())
+	path := filepath.Join(StoreDir(), "sessions.json")
+	for name, data := range map[string]string{
+		"flat":                `{"sessions": [{"id": "a", "name": "work", "created": 5}]}`,
+		"high water":          `{"high_water": 5, "chats": {}}`,
+		"session without id":  `{"chats": {"tg:1": {"sessions": [{"klax_id": "a1"}, {"id": "a", "created": 5}]}}}`,
+		"template of a model": `{"chats": {}, "scope_defaults": {"tg:1": {"model": "opus"}}}`,
+		"template of a group": `{"chats": {}, "scope_defaults": {"ym:g": {"group_attachments": true}}}`,
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadStore(); err != errOldStore {
+			t.Errorf("%s: LoadStore = %v, want %v", name, err, errOldStore)
+		}
+	}
+}
+
 func TestLoadStorePinsLegacyUsedSessionsToClaude(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("KLAX_DATA_DIR", tmp)
