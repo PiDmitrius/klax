@@ -6,16 +6,17 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 )
 
-const version = "0.10.125"
+const version = "0.10.127"
 
 func main() {
 	log.SetPrefix("klax: ")
 	// Every log line leaves through here; see redactSecrets.
 	log.SetOutput(redactingWriter{w: log.Writer()})
 
-	if len(os.Args) < 2 {
+	if !understood(os.Args[1:]) {
 		printUsage()
 		os.Exit(1)
 	}
@@ -52,6 +53,18 @@ func main() {
 		printUsage()
 		os.Exit(1)
 	}
+}
+
+// understood reports whether a command line has a command and no word that it would ignore: "klax uninstall --help"
+// must not uninstall anything.
+func understood(args []string) bool {
+	switch {
+	case len(args) == 2 && args[0] == "start":
+		return args[1] == "--foreground"
+	case len(args) == 2 && args[0] == "fallback":
+		return !strings.HasPrefix(args[1], "-")
+	}
+	return len(args) == 1
 }
 
 func printUsage() {
