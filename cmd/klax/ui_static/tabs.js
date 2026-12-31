@@ -678,17 +678,18 @@ export class TabStrip {
       if(!this.folders && t.classList.contains("active")) openSettings(t.dataset.klax_id);
       else t.click();
     });
-    // Use the same interval for opening settings and waiting for a single press.
-    const press = e => {
-      const klaxId = t.dataset.klax_id, previous = this.lastTap;
-      this.lastTap = null;
+    const press = ({currentTarget: tab}) => {
+      const klaxId = tab.dataset.klax_id, previous = this.lastTap;
       if(!klaxId) return;
-      if(!this.folders && previous?.id === klaxId && e.timeStamp - previous.time < DOUBLE_TAP_MS){
-        openSettings(klaxId);
-        return;
+      if(previous){
+        clearTimeout(previous.timer);
+        this.lastTap = null;
+        if(previous.tab === tab) return openSettings(klaxId);
+        previous.single?.(); // another row confirms the first press
       }
-      if(!this.folders) this.lastTap = {id:klaxId, time:e.timeStamp};
-      this.deps.select?.(klaxId, this.folders ? 0 : DOUBLE_TAP_MS);
+      const single = this.deps.select?.(klaxId);
+      const timer = setTimeout(() => { this.lastTap = null; single?.(); }, DOUBLE_TAP_MS);
+      this.lastTap = {tab, timer, single};
     };
     t.addEventListener("click", e => {
       if(this.didDrag){ this.didDrag = false; return; } // this click is the tail of a drop — don't also select
@@ -717,7 +718,7 @@ export class TabStrip {
       press(e);
     });
     t.addEventListener("pointercancel", e => {
-      if(e.pointerId === touchPointer){ touchPointer = 0; this.lastTap = null; }
+      if(e.pointerId === touchPointer) touchPointer = 0;
     });
     return t;
   }

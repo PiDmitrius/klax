@@ -12,7 +12,7 @@ for(const [ui, mobile] of [["groups", false], ["folders", true], ["classic", fal
   await choose(); await t.$("#tobottom").waitFor(); await t.idle();
   expect(Math.abs(await t.unread())).toBeLessThan(2);
   expect(t.sent("/api/read")).toEqual([]);
-  if(ui === "classic") await t.wait(350); // two separate presses
+  await t.wait(350); // two separate presses
   await choose();
   await expect.poll(() => t.sent("/api/read")).toEqual([{ klax_id, read_pos: "1.1" }]);
   await expect(t.page.locator(".readline")).toHaveCount(0);
@@ -24,15 +24,14 @@ for(const mobile of [false, true]) test(`a session can be marked read and left w
   const klax_id = t.tell("Layout", [turn(1, "run", [])]);
   t.byName("Layout").read_pos = "1.-1";
   await t.reload(); await t.openList();
-  await t.page.evaluate(mobile => {
+  await t.page.evaluate(() => {
     new MutationObserver((_, observer) => {
       if(!document.querySelector(".readline")) return;
       observer.disconnect();
       document.querySelector(".tab.active").click();
-      if(mobile) document.querySelector("[data-module=toggle]").click();
       document.querySelector(".tab:not(.active)").click();
     }).observe(document.getElementById("logcol"), { childList: true, subtree: true });
-  }, mobile);
+  });
   await t.send([{ klax_id, group: { key: "t:1", ord: "1", blocks: { start: 0, append: [{ role: "assistant", text: long(8) }] } } }]);
   await expect.poll(() => t.sent("/api/read")).toEqual([{ klax_id, read_pos: "1.0" }]);
   await expect(t.$(".tab.active .tname")).toHaveText("Texts");
@@ -153,10 +152,14 @@ const alone = async (stand, options, waiting) => {
   });
 };
 
-for(const mobile of [false, true]) test(`opening the settings by a double ${mobile ? "tap" : "click"} leaves the answer unread and in place`, async ({ stand }) => {
-  const t = await alone(stand, { ui: "classic", mobile }, 0), tab = t.row("Layout");
+for(const [ui, mobile] of [
+  ["classic", false], ["classic", true], ["groups", false], ["folders", false], ["groups-folders", false], ["groups", true],
+])
+test(`opening the settings by a double ${mobile ? "tap" : "click"} leaves the answer unread and in place: ${ui}`, async ({ stand }) => {
+  const t = await alone(stand, { ui, mobile }, 0), tab = t.row("Layout");
   await t.put(0, long(16)); await t.line.waitFor(); await t.idle();
   const before = await t.rest();
+  await t.openList();
   if(mobile){ await tab.tap(); await t.wait(100); await tab.tap(); }
   else await tab.dblclick({ delay: 75 });
   await expect(t.$("#smodal")).toBeVisible();
@@ -165,8 +168,20 @@ for(const mobile of [false, true]) test(`opening the settings by a double ${mobi
   expect(t.reads()).toEqual([]);
 });
 
-test("manual scrolling cancels a pending jump on a classic tab", async ({ stand }) => {
-  const t = await alone(stand, { ui: "classic" }, 0);
+test("a double click on another session opens its settings without reading it", async ({ stand }) => {
+  const t = await stand({ ui: "groups" });
+  t.tell("Texts", [turn(1, "done", [long(8)])]);
+  Object.assign(t.byName("Texts"), { read_pos: "1.-1", unread: 1 });
+  await t.reload();
+  await t.row("Texts").dblclick();
+  await expect(t.$("#sbody .sname")).toHaveValue("Texts");
+  await t.page.keyboard.press("Escape"); await t.idle();
+  expect(Math.abs(await t.unread())).toBeLessThan(2);
+  expect(t.sent("/api/read")).toEqual([]);
+});
+
+for(const ui of ["classic", "groups"]) test(`manual scrolling cancels a pending jump: ${ui}`, async ({ stand }) => {
+  const t = await alone(stand, { ui }, 0);
   await t.put(0, long(16)); await t.line.waitFor(); await t.idle();
   await t.row("Layout").click();
   await t.readAt(.5);

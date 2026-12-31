@@ -190,10 +190,12 @@ first. The others keep following activity. The pin of a session appears under th
 pointer. On a phone, open the session to see it. This browser keeps the pins of each
 sidebar layout.
 
-To open session settings, double-click or double-tap the tab in **Классика**
-or select the session name in the chat header in a sidebar layout. To delete the
-session, choose **Удалить** and confirm. Deleting a session stops any running
-turn. You cannot delete your last session.
+To open settings, double-click the session in the sidebar or its tab in
+**Классика**. On a phone, double-tap the open session. In sidebar layouts
+you can also select the session name in the chat header.
+
+To delete the session, choose **Удалить** and confirm. Deleting a session
+stops any running turn. You cannot delete your last session.
 
 Attach files with the paperclip, by pasting or by dropping them on the message
 field. The page copies a file when you add it and sends that copy. The attachments

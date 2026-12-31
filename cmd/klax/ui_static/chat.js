@@ -42,7 +42,7 @@ export class Chat {
     this.active = "";
     this.shownSession = "";
     this.covered = false;
-    this.bottomJumpTimer = 0;
+    this.pendingRead = null;
     this.bottomJumpFrame = 0;
     this.slide = null;
     this.lifting = null;
@@ -230,11 +230,11 @@ export class Chat {
     this.toggleToBottom();
   }
   // Keep the events shown at the first press while a second one could still open settings.
-  readToEnd(delay){
+  prepareReadToEnd(){
     this.resetReadScroll();
-    const id = this.active, items = this.readItems;
-    const go = () => {
-      if(id !== this.active) return;
+    const id = this.active, items = this.pendingRead = this.readItems;
+    return () => {
+      if(id !== this.active || items !== this.pendingRead) return;
       for(const item of items.values()) item.done = true;
       this.jumpToBottom(null); // the scroll itself must not read later arrivals
       // The reader may switch sessions before the drawer closes or a live update finishes.
@@ -243,7 +243,6 @@ export class Chat {
         this.commitLive(id);
       }
     };
-    if(delay) this.bottomJumpTimer = setTimeout(go, delay); else go();
   }
   jumpToBottom(items = this.readItems){
     this.releaseBottomJump();
@@ -276,8 +275,7 @@ export class Chat {
     this.bottomJumpFrame = requestAnimationFrame(frame);
   }
   releaseBottomJump(){
-    clearTimeout(this.bottomJumpTimer);
-    this.bottomJumpTimer = 0;
+    this.pendingRead = null;
     if(!this.bottomJumpFrame) return;
     cancelAnimationFrame(this.bottomJumpFrame);
     this.bottomJumpFrame = 0;

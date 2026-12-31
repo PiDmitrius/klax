@@ -389,11 +389,15 @@ function closeDrawer(){
   syncCover();
 }
 const strip = new TabStrip(modules.sessions, {
-  select(c, delay){
-    closeDrawer();
-    if(c !== chat.active || c !== chat.shownSession) return chat.selectSession(c);
+  select(c){
+    if(c !== chat.active || c !== chat.shownSession){
+      closeDrawer();
+      chat.selectLater(c);
+      return;
+    }
     chat.focusComposer();
-    chat.readToEnd(delay);
+    const read = chat.prepareReadToEnd();
+    return () => { closeDrawer(); read(); };
   },
   unread: badgeCount, notice: showNotice
 });
