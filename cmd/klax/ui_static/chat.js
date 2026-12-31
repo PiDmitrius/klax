@@ -42,6 +42,7 @@ export class Chat {
     this.active = "";
     this.shownSession = "";
     this.covered = false;
+    this.pendingRead = null;
     this.bottomJumpFrame = 0;
     this.slide = null;
     this.lifting = null;
@@ -118,10 +119,12 @@ export class Chat {
     window.addEventListener("pageshow", () => this.resetMobileComposerFocus());
     this.bindNavigation(log);
     this.initReadTouch(log);
-    ({clientWidth: this.width, clientHeight: this.height} = log);
+    this.width = this.col.clientWidth;
+    this.height = this.viewport.clientHeight;
     log.addEventListener("scroll", () => {
-      // The observer below has not followed yet. A shorter log hides the end of the chat until then.
-      if(log.clientWidth !== this.width || this.stick && !this.gestureItems && log.clientHeight < this.height) return;
+      // The browser can scroll to fit the new size before the observer restores the line or the end.
+      if(this.col.clientWidth !== this.width ||
+         !this.gestureItems && (this.stick || this.rest) && this.viewport.clientHeight !== this.height) return;
       if(log.scrollTop !== this.rest?.top) this.seekRest();
       if(!this.sessions.of(this.active).loaded) return;
       if(this.bottomJumpFrame) return;
@@ -152,7 +155,13 @@ export class Chat {
       this.unreadTarget()?.scrollIntoView({ block: "start", behavior: "smooth" });
     });
     const resized = () => { this.sampleRead(); this.scheduleReadProgress(); };
-    new ResizeObserver(() => { this.follow(); resized(); }).observe(log);
+    const observer = new ResizeObserver(entries => {
+      if(this.col.clientWidth === this.width && !entries.some(e => e.target === log)) return;
+      this.follow();
+      resized();
+    });
+    observer.observe(log);
+    observer.observe(this.col);
     window.visualViewport?.addEventListener("resize", resized);
     window.visualViewport?.addEventListener("scroll", resized);
   }
@@ -228,14 +237,28 @@ export class Chat {
     }
     this.toggleToBottom();
   }
-  jumpToBottom(){
+  // Keep the events shown at the first press while a second one could still open settings.
+  prepareReadToEnd(){
+    this.resetReadScroll();
+    const id = this.active, items = this.pendingRead = this.readItems;
+    return () => {
+      if(id !== this.active || items !== this.pendingRead) return;
+      for(const item of items.values()) item.done = true;
+      this.jumpToBottom(null); // the scroll itself must not read later arrivals
+      // The reader may switch sessions before the drawer closes or a live update finishes.
+      if(this.advanceRead()){
+        this.dividerAfter = this.sessions.of(id).read;
+        this.commitLive(id);
+      }
+    };
+  }
+  jumpToBottom(items = this.readItems){
     this.releaseBottomJump();
     this.drop();
     const log = this.log;
     if(!log) return;
     const from = log.scrollTop;
     this.stick = false;
-    const items = this.readItems;
     this.readTop = from;
     const overflow = log.style.overflowY;
     log.style.overflowY = "hidden";
@@ -260,6 +283,7 @@ export class Chat {
     this.bottomJumpFrame = requestAnimationFrame(frame);
   }
   releaseBottomJump(){
+    this.pendingRead = null;
     if(!this.bottomJumpFrame) return;
     cancelAnimationFrame(this.bottomJumpFrame);
     this.bottomJumpFrame = 0;
@@ -568,14 +592,15 @@ export class Chat {
     this.rest = Object.assign(rest, {top: this.log.scrollTop});
   }
 
-  // follow keeps the chat at its end or at its line when the log has got another size. In another width the text has
-  // already wrapped anew, and only `rest` knows the line.
+  // The text can wrap at another width or the end come into sight on a taller screen. Only `rest` knows the line.
   follow(){
-    const {log, rest} = this, rewrapped = log.clientWidth !== this.width;
-    ({clientWidth: this.width, clientHeight: this.height} = log);
+    const {rest} = this, width = this.col.clientWidth, height = this.viewport.clientHeight;
+    const changed = width !== this.width || height !== this.height;
+    this.width = width;
+    this.height = height;
     if(this.slide || this.shownSession !== this.active) return;
-    if(rewrapped && rest) this.returnTo(rest);
-    else if(this.stick) this.stickToBottom();
+    if(changed && rest) this.returnTo(rest);
+    else if(this.stick && (!rest || !this.atBottom())) this.stickToBottom();
     else this.toggleToBottom();
   }
 
@@ -655,6 +680,7 @@ export class Chat {
     const from = seen();
     stop();
     if(turned) return arrive(() => this.follow());
+    this.seekRest(); // the text goes with the composer and settles at another line
     const hold = this.heldPlace("bottom");
     lay(margins, hold);
     const to = seen(), scrolled = log.scrollTop;
@@ -901,9 +927,16 @@ export class Chat {
   }
 
   flushReadProgress(){
-    const id = this.active, {loaded, refreshing, read: base} = this.sessions.of(id);
+    const id = this.active, {loaded, refreshing} = this.sessions.of(id);
     if(id !== this.shownSession || this.covered || !documentVisible() || !loaded || refreshing ||
        this.liveBusy || this.moving()) return;
+    const advanced = this.advanceRead();
+    const capped = this.atBottom() && this.sessions.cap(id) > 0;
+    if(advanced || capped) this.commitLive(id);
+  }
+
+  advanceRead(){
+    const id = this.active, base = this.sessions.of(id).read;
     let next = base;
     if(this.readItems.size){
       turns: for(const t of this.sessions.rows(id)){
@@ -915,12 +948,10 @@ export class Chat {
         if(t.state === "run") break; // more of its blocks may come before a later turn
       }
     }
-    if(next > base){
-      this.sessions.advance(id, next);
-      this.page.onCounts();
-    }
-    const capped = this.atBottom() && this.sessions.cap(id) > 0;
-    if(next > base || capped) this.commitLive(id);
+    if(next === base) return false;
+    this.sessions.advance(id, next);
+    this.page.onCounts();
+    return true;
   }
 
   // The session on the screen dissolves over the next one. Only its visible part is copied: laying

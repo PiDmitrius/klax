@@ -252,9 +252,14 @@ function start(user){
     catch(_){ showNotice("Не удалось сохранить закрепление в браузере.", "warning"); }
   };
   strip.onFolded = () => preference.saveClosed(current, strip.closed);
+  const bar = new ResizeObserver(([{target}]) => {
+    modules.chat.parentElement.style.setProperty("--bar-width", target.offsetWidth + "px");
+    chat.follow();
+  });
   function setView(preset){
     if(current === preset) return;
     closeChipMenu();
+    bar.disconnect();
     mountLayout(app, document.getElementById("modules"), preset, modules);
     current = preset;
     strip.sections = preset.sections;
@@ -262,6 +267,7 @@ function start(user){
     strip.closed = preference.closed(preset);
     strip.setFolders(preset.sections ? modules : null);
     if(preset.sections){
+      bar.observe(modules.title.parentElement);
       const panel = modules.sessions.parentElement, width = preference.width();
       if(width) panel.style.setProperty("--panel-width", width + "px");
       dragEdge(modules.edge, () => chat.noteRest(), preference.saveWidth);
@@ -383,7 +389,17 @@ function closeDrawer(){
   syncCover();
 }
 const strip = new TabStrip(modules.sessions, {
-  select: c => { closeDrawer(); chat.selectSession(c); }, unread: badgeCount, notice: showNotice
+  select(c){
+    if(c !== chat.active || c !== chat.shownSession){
+      closeDrawer();
+      chat.selectLater(c);
+      return;
+    }
+    chat.focusComposer();
+    const read = chat.prepareReadToEnd();
+    return () => { closeDrawer(); read(); };
+  },
+  unread: badgeCount, notice: showNotice
 });
 const { renderChip, closeChipMenu } = initGroups(modules.groups);
 applyTheme((() => { try { return localStorage.getItem("klax_theme2"); } catch(e){ return null; } })() || "light");

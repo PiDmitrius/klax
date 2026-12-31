@@ -11,6 +11,19 @@ test("the page works under a path of a proxy", async ({ stand }) => {
   await expect(t.$("#sysversion")).toHaveText("v0.0.1");
 });
 
+test("the session name can reach beyond the margin of the chat and half a phone", async ({ stand }) => {
+  const t = await stand({ ui: "groups", width: 1524, height: 600 });
+  await t.patch("Layout", { name: "An evening at the water" }); await t.idle();
+  for(const width of [1524, 393, 1920]){
+    await t.page.setViewportSize({ width, height: 600 }); await t.frames();
+    const header = await t.page.evaluate(() => {
+      const name = document.querySelector("[data-module=title] strong"), bar = box(name.parentElement.parentElement);
+      return { clipped: name.scrollWidth > name.clientWidth, clear: bar.bottom <= box("#logwrap").top || bar.right < box(".msg.assistant").left, end: rest() };
+    });
+    expect(header, String(width)).toEqual({ clipped: false, clear: true, end: 0 });
+  }
+});
+
 test("the browser takes the colour of the header, whatever the theme", async ({ stand }) => {
   const t = await stand({ ui: "classic", mobile: true }), seen = new Set();
   const look = () => t.page.evaluate(() => {

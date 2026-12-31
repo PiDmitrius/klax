@@ -9,6 +9,7 @@ import { openDraft, openSettings } from "./settings.js";
 
 const DRAG_SETTLE_MS = 250;
 const HOLD_MS = 400;
+const DOUBLE_TAP_MS = 350;
 // The shell's <title> (product name, server-injected) — the base for the unread prefix.
 const BASE_TITLE = (typeof document !== "undefined" && document.title) || "klax";
 const sessionName = s => s.name || ("сессия " + s.klax_id);
@@ -677,19 +678,25 @@ export class TabStrip {
       if(!this.folders && t.classList.contains("active")) openSettings(t.dataset.klax_id);
       else t.click();
     });
+    const press = ({currentTarget: tab}) => {
+      const klaxId = tab.dataset.klax_id, previous = this.lastTap;
+      if(!klaxId) return;
+      if(previous){
+        clearTimeout(previous.timer);
+        this.lastTap = null;
+        if(previous.tab === tab) return openSettings(klaxId);
+        previous.single?.(); // another row confirms the first press
+      }
+      const single = this.deps.select?.(klaxId);
+      const timer = setTimeout(() => { this.lastTap = null; single?.(); }, DOUBLE_TAP_MS);
+      this.lastTap = {tab, timer, single};
+    };
     t.addEventListener("click", e => {
       if(this.didDrag){ this.didDrag = false; return; } // this click is the tail of a drop — don't also select
       if(pointerSelected){ pointerSelected = false; clearTimeout(pointerSelectTimer); return; }
       if(e.target.closest(".pin") || this.folders && document.body.classList.contains("dragging-tab")) return;
-      const klaxId = t.dataset.klax_id;
-      if(klaxId && this.deps.select) this.deps.select(klaxId);
+      press(e);
     });
-    t.addEventListener("dblclick", e => {
-      e.preventDefault();
-      if(e.target.closest(".pin")) return;
-      const klaxId = t.dataset.klax_id;
-      if(klaxId) openSettings(klaxId);
-    }); // settings via double-click (no per-tab gear)
     t.addEventListener("pointerdown", e => {
       if(e.button !== 0 || e.target.closest(".pin")) return;
       // Safari may swallow the later click when dismissing the keyboard moves the strip. Remember the
@@ -704,23 +711,14 @@ export class TabStrip {
     t.addEventListener("pointerup", e => {
       if(e.pointerType !== "touch" || e.pointerId !== touchPointer) return;
       touchPointer = 0;
-      const previous = this.lastTap;
-      this.lastTap = null;
       if(t.closest(".pulling") || this.grabbed || Math.hypot(e.clientX - touchX, e.clientY - touchY) > TOUCH_TAP_PX) return;
-      const klaxId = t.dataset.klax_id;
       pointerSelected = true;
       clearTimeout(pointerSelectTimer);
       pointerSelectTimer = setTimeout(() => { pointerSelected = false; }, 1200);
-      // Mobile WebKit can deliver two separate taps without a dblclick.
-      if(!this.folders && previous?.id === klaxId && e.timeStamp - previous.time < 350){
-        openSettings(klaxId);
-        return;
-      }
-      if(!this.folders) this.lastTap = {id:klaxId, time:e.timeStamp};
-      if(klaxId && this.deps.select) this.deps.select(klaxId);
+      press(e);
     });
     t.addEventListener("pointercancel", e => {
-      if(e.pointerId === touchPointer){ touchPointer = 0; this.lastTap = null; }
+      if(e.pointerId === touchPointer) touchPointer = 0;
     });
     return t;
   }

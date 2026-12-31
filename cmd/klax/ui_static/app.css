@@ -420,7 +420,6 @@
                       background: rgba(0,0,0,.4); opacity: 0; visibility: hidden;
                       transition: opacity var(--panel-motion), visibility var(--panel-motion); }
     .panel-open .drawer-dismiss { opacity: 1; visibility: visible; }
-    .layout-row > .layout-row { max-width: 50%; }
     [data-module="title"] { align-items: center; }
     [data-module="title"] span { display: none; }
     .layout-split .layout-row { padding-inline: calc(10px + env(safe-area-inset-left)) calc(10px + env(safe-area-inset-right)); }
@@ -457,20 +456,17 @@
                                                   line-height: 1.25; padding: 0 4px 0 1px; }
   @media (width > 760px) {
     [data-module="title"] { flex-wrap: wrap; }
-    /* On wide screens the controls move into the gutters, as soon as a usual session name fits there. */
+    /* The chat can reach the top once the whole title fits in its left margin. */
     .layout-split > .layout-column:not(.layout-panel) > * {
-      --bar-overlap: clamp(0px, 100cqw - var(--log-width) - 340px, var(--bar-height));
+      --bar-overlap: clamp(0px, 100cqw - var(--log-width) - 2 * max(170px, var(--bar-width, 0px)), var(--bar-height));
       --bar-space: calc(var(--bar-height) - var(--bar-overlap));
     }
   }
   /* Safari restyles the whole chat at every step of its width when it is a container. A window without such gutters needs none. */
-  @media (width > 1160px) { .layout-split > .layout-column:not(.layout-panel) { container: conversation / inline-size; } }
+  @media (width > 1160px) { .layout-split > .layout-column:not(.layout-panel) { container-type: inline-size; } }
   /* Scroll to the top edge but keep jump targets and read tracking clear of the controls. */
   .layout-split #logwrap { --under-bar: calc(var(--bar-edge) + var(--bar-space)); }
   .layout-split #log { margin-top: calc(-1 * var(--under-bar)); scroll-padding-top: var(--under-bar); }
-  @container conversation (width >= 1160px) {
-    .layout-row > .layout-row { max-width: calc((100cqw - var(--log-width)) / 2 - env(safe-area-inset-left)); }
-  }
 
   /* Drag-and-drop reorder (animated sortable): the grabbed tab LIFTS and glues to the cursor while
      the others slide apart to open its landing slot; on release it settles into place. No ghost, no
@@ -494,8 +490,10 @@
              background: var(--chat); box-shadow: 0 calc(-1 * var(--under-bar, 0px)) var(--chat); }
   #log { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; overflow-anchor: none; scrollbar-gutter: stable both-edges;
          display: flex; flex-direction: column; align-items: center; background: var(--chat); }
-  #logcol { position: relative; z-index: 0; width: 100%; max-width: var(--log-width);
-            padding: calc(16px + var(--under-bar, 0px)) calc(16px + env(safe-area-inset-right, 0px)) 16px calc(16px + var(--left));
+  /* Keep the notch outside the column so its width tells when the text wraps anew. */
+  #logcol { position: relative; z-index: 0; --right: env(safe-area-inset-right, 0px);
+            width: calc(min(100%, var(--log-width)) - var(--left) - var(--right)); margin-inline: var(--left) var(--right);
+            padding: calc(16px + var(--under-bar, 0px)) 16px 16px;
             display: flex; flex-direction: column; gap: 10px; }
   /* One container per user turn: a flex column so .msg.user right-aligns and the answer
      bubbles + the state indicator stack under their own message (per-turn DOM, §B2). */
