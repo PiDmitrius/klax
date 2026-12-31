@@ -1245,6 +1245,7 @@ test("the chat goes back to the line at which the reader has stopped when its te
   h.tick(1);
   assert.deepEqual(wrap(300, 200, 2000, 5000), [2020, false]);
   assert.deepEqual(wrap(500, 900, 600, 1200), [300, true]); // here that is the end
+  h.run("follow()"); // the header and the log both report the turn
   h.tick(1000);
   assert.deepEqual([wrap(400, 600, 880, 2000), h.run("noted")], [[900, false], 1]); // still the same line
   h.run("chat.whileSliding({finished:new Promise(() => {})}, () => {})"); // a panel on its way holds the place itself

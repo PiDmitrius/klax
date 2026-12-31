@@ -591,7 +591,7 @@ export class Chat {
     ({clientWidth: this.width, clientHeight: this.height} = log);
     if(this.slide || this.shownSession !== this.active) return;
     if(rewrapped && rest) this.returnTo(rest);
-    else if(this.stick) this.stickToBottom();
+    else if(this.stick && (!rest || !this.atBottom())) this.stickToBottom();
     else this.toggleToBottom();
   }
 
