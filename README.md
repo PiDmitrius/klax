@@ -249,9 +249,8 @@ Configure a local executable as an argument array:
 }
 ```
 
-The executable is started directly, without a shell. It receives one JSON
-document on stdin and must exit before processing continues. Klax invokes it
-twice per executed turn:
+Configure either hook or both. Klax runs each configured command directly,
+passes one JSON document on stdin and waits for the command to exit.
 
 - `turn.start` after the final prompt and launch options are known, immediately
   before the backend starts;
@@ -283,9 +282,9 @@ environment. On failure, its bounded stderr is included in the klax log, so a
 hook must never echo its input there. Treat the command and its destination as
 part of the trusted klax deployment.
 
-Klax constructs and hashes the audit snapshot only when at least one audit
-command is explicitly configured. Event consumers, including storage and
-forwarding integrations, live outside this repository.
+Klax also prepares event snapshots with attachment hashes for the session
+control API, even when no hooks are configured. Event consumers, including
+storage and forwarding integrations, live outside this repository.
 
 A process crash after `turn.start` can leave that event without a matching
 `turn.finish`; klax does not replay a backend turn after its durable run fence.
@@ -550,7 +549,7 @@ ready. Every `/api/*` error has this shape:
 | `bad-range` | 416 | The requested byte range of a file is unavailable. |
 | `unauthorized` | 401 | Missing or unknown token. |
 | `forbidden` | 403 | File reference not valid for this session. |
-| `bad-request`, `invalid-nonce`, `invalid-return-on`, `empty-message` | 400 | Invalid input; nothing enqueued or created. |
+| `bad-request`, `invalid-nonce`, `invalid-return-on`, `invalid-read`, `empty-message` | 400 | Invalid input; nothing enqueued or created. |
 | `invalid-settings` | 400 | Settings rejected: invalid value or unknown option. |
 | `session-busy` | 409 | Run settings cannot change while work is running or queued. |
 | `update-running` | 409 | An installation is already running. |
@@ -620,16 +619,21 @@ klax start       start the service (--foreground to run directly)
 klax stop        stop the service
 klax restart     restart the service
 klax update      update from GitHub release or rebuild from source_dir
-klax fallback    install latest GitHub release, ignoring source_dir
+klax reinstall   rebuild from source_dir without a version bump
+klax fallback    list compatible releases or install one by tag
 klax status      show service status
 klax version     print version
 ```
 
 ## Storage
 
-Session state is stored in:
+Data is stored in `~/.local/share/klax/`:
 
-- `~/.local/share/klax/sessions.json`
+- `sessions.json`: sessions with their settings and read positions
+- `sessions/<account>/<klax_id>/`: accepted messages (`queue.jsonl`), attachments and files of answers (`files/`), their links (`links.json`)
+- `models.json`, `state.json`: refreshed model catalogs, last known backend limits
+
+Answers are read from the transcripts the backends keep themselves. A backup needs both.
 
 Config is stored in:
 
@@ -651,7 +655,15 @@ Direct-message sessions are keyed by user identity. With `users` mapping configu
 `klax update` behaves in one of two ways:
 
 - If `source_dir` is empty, it downloads the latest GitHub release and installs it.
-- If `source_dir` is set, it rebuilds from local source and installs that binary instead.
+- If `source_dir` is set, it increments the patch version in `cmd/klax/main.go`,
+  builds from that source tree and installs the binary.
+
+`klax fallback <tag>` installs the specified release regardless of `source_dir`.
+
+v0.10.123 is the last release that converts data written before v0.9.22. Later
+ones refuse to install over it, so from such a version run `klax fallback v0.10.123`
+first and `klax update` once it has restarted. In v0.4 `fallback` ignores the tag:
+run the v0.10.123 file from the releases page with `install` instead.
 
 The daemon watches for the restart marker, finishes the current task, notifies chats, exits, and relies on `systemd --user` to come back up.
 
@@ -662,6 +674,7 @@ The daemon watches for the restart marker, finishes the current task, notifies c
 - `ExecStart=%h/.local/bin/klax start --foreground`
 - `Restart=always`
 - `RestartSec=5`
+- `OOMPolicy=continue`
 - `StartLimitBurst=3`
 - `StartLimitIntervalSec=60`
 
@@ -689,8 +702,12 @@ that file instead.
 
 ```text
 cmd/klax/           daemon, CLI entrypoints, chat command handling
+cmd/klax/ui_static/ web UI: ES modules and styles
+e2e/                checks of the web UI in browsers
 internal/config/    config load/save and normalization
 internal/session/   session store and scope defaults
+internal/sessfiles/ durable queue, attachments and file links of a session
+internal/history/   index of backend transcripts and their normalized view
 internal/runner/    backend adapters, streaming parser, tool formatting
 internal/tg/        Telegram transport
 internal/max/       MAX transport

@@ -634,8 +634,7 @@ func (d *daemon) installVersion(chatID, msgID, tag string) {
 	bin, _ := os.Executable()
 	outcome := "✅ Релизная версия установлена, перезапускаюсь..."
 	if out, err := exec.Command(bin, "fallback", tag).CombinedOutput(); err != nil {
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		outcome = "❌ " + lines[len(lines)-1]
+		outcome = "❌ " + lastLine(string(out))
 	}
 	_, _ = d.syncFinalMessageChainChunks(chatID, msgID, chain, []string{progress + "\n" + outcome}, "")
 }

@@ -90,10 +90,8 @@ func (d *daemon) accept(sr *sessionRunner, msg queuedMsg, attachments []attachme
 		return false, apiFailure("session-deleted")
 	}
 
-	// Durably accept the message BEFORE acking: write its files and append a fsynced
-	// enq record, holding only the durable-store lock — never sr.mu (the two-lock
-	// rule: no disk I/O under sr.mu). The bytes go to disk; the in-memory queue then
-	// holds only a reference (turnSeq + stored names).
+	// Write the files and the enq record before acking, with no disk I/O under sr.mu.
+	// The in-memory queue holds only the turn sequence and stored names.
 	readers := make([]sessfiles.NamedReader, 0, len(attachments))
 	for _, a := range attachments {
 		readers = append(readers, sessfiles.NamedReader{Name: a.filename, R: bytes.NewReader(a.data)})
@@ -301,6 +299,7 @@ func (d *daemon) warmTranscripts(refs ...transcriptRef) {
 }
 
 func (d *daemon) runWarmer() {
+	defer history.PruneIndexes(d.store.BackendIDs) // a queued scan can start after close
 	w := &d.warmer
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -340,8 +339,11 @@ func (d *daemon) processSessionQueue(sr *sessionRunner) {
 	defer func() {
 		sr.mu.Lock()
 		sr.processing = false
-		restart := len(sr.queue) > 0
+		restart, closing := len(sr.queue) > 0, sr.closing
 		sr.mu.Unlock()
+		if closing {
+			history.PruneIndexes(d.store.BackendIDs) // the last turn can read its transcript after close
+		}
 		if lastSK != "" {
 			d.broadcastSessions(lastSK)
 		}

@@ -11,9 +11,15 @@ import (
 
 	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/pathutil"
+	"github.com/PiDmitrius/klax/internal/session"
 )
 
 func runInstall() {
+	// The version that runs keeps running when this one cannot open its data.
+	if _, err := session.LoadStore(); err != nil {
+		fmt.Fprintf(os.Stderr, "cannot install over the current data: %v\n", err)
+		os.Exit(1)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot find executable: %v\n", err)

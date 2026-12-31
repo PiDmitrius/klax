@@ -6,16 +6,17 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 )
 
-const version = "0.10.123"
+const version = "0.10.130"
 
 func main() {
 	log.SetPrefix("klax: ")
 	// Every log line leaves through here; see redactSecrets.
 	log.SetOutput(redactingWriter{w: log.Writer()})
 
-	if len(os.Args) < 2 {
+	if !understood(os.Args[1:]) {
 		printUsage()
 		os.Exit(1)
 	}
@@ -54,6 +55,18 @@ func main() {
 	}
 }
 
+// understood reports whether a command line has a command and no word that it would ignore: "klax uninstall --help"
+// must not uninstall anything.
+func understood(args []string) bool {
+	switch {
+	case len(args) == 2 && args[0] == "start":
+		return args[1] == "--foreground"
+	case len(args) == 2 && args[0] == "fallback":
+		return !strings.HasPrefix(args[1], "-")
+	}
+	return len(args) == 1
+}
+
 func printUsage() {
 	fmt.Fprintf(os.Stderr, "klax %s — AI messaging bridge\n\n", version)
 	fmt.Fprintln(os.Stderr, "Commands:")
@@ -63,9 +76,9 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  start       Start the service (--foreground to run directly)")
 	fmt.Fprintln(os.Stderr, "  stop        Stop the service")
 	fmt.Fprintln(os.Stderr, "  restart     Restart the service")
-	fmt.Fprintln(os.Stderr, "  update      Download latest release and restart")
+	fmt.Fprintln(os.Stderr, "  update      Install the latest release or rebuild from source_dir")
 	fmt.Fprintln(os.Stderr, "  reinstall   Rebuild source without a version bump and restart")
 	fmt.Fprintln(os.Stderr, "  status      Show service status")
-	fmt.Fprintln(os.Stderr, "  fallback    Install latest release from GitHub")
+	fmt.Fprintln(os.Stderr, "  fallback    List compatible releases or install one by tag")
 	fmt.Fprintln(os.Stderr, "  version     Print version")
 }

@@ -74,8 +74,38 @@ BINARY
 	}
 }
 
+// An update by a version that cannot open the data leaves the one that runs in its place.
+func TestInstallRefusesDataItCannotOpen(t *testing.T) {
+	const env = "KLAX_TEST_INSTALL_DATA"
+	if dir := os.Getenv(env); dir != "" {
+		os.Setenv("KLAX_DATA_DIR", dir)
+		runInstall()
+		return
+	}
+	for store, want := range map[string]bool{`{"chats": {}}`: true, `{"high_water": 5}`: false} {
+		home, data := t.TempDir(), t.TempDir()
+		if err := os.WriteFile(filepath.Join(data, "sessions.json"), []byte(store), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestInstallRefusesDataItCannotOpen$")
+		cmd.Env = append(os.Environ(), env+"="+data, "HOME="+home, "PATH=") // no systemctl: it would reach the real service
+		out, err := cmd.CombinedOutput()
+		entries, _ := os.ReadDir(home)
+		if (err == nil) != want || (len(entries) > 0) != want || strings.Contains(string(out), "klax fallback v0.10.123") == want {
+			t.Errorf("install over %s: %v, home %v\n%s", store, err, entries, out)
+		}
+	}
+}
+
 func TestRenderServiceUnitPlacesStartLimitInUnitSection(t *testing.T) {
 	unit := renderServiceUnit("/home/test/.local/bin/klax")
+	example, err := os.ReadFile("../../klax.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unit != strings.ReplaceAll(string(example), "%h", "/home/test") {
+		t.Fatalf("klax.service differs from the installed unit:\n%s", unit)
+	}
 
 	want := "[Unit]\nDescription=klax — AI messaging bridge\nAfter=network.target\nStartLimitBurst=3\nStartLimitIntervalSec=60\n\n[Service]\nType=simple\nExecStart=/home/test/.local/bin/klax start --foreground\nRestart=always\nRestartSec=5\n"
 	if !strings.Contains(unit, "OOMPolicy=continue") {

@@ -8,8 +8,9 @@ test.skip(!existsSync("/before/index.html"), "no earlier version is given");
 // walk goes through the page and returns its pictures.
 const walk = async t => {
   const { page, ui, mobile } = t, panel = ui !== "classic", pictures = {};
-  const step = async (name, act, back) => { await act?.(); await t.rest(); await t.idle(); pictures[name] = await t.picture(); await back?.(); await t.idle(); };
-  const press = selector => () => t.press(t.$(selector)), escape = () => page.keyboard.press("Escape"), escapeTwice = async () => { await escape(); await t.idle(); await escape(); await t.idle(); };
+  const idle = async () => { await page.evaluate(() => release(true)); await t.idle(); };
+  const step = async (name, act, back) => { await act?.(); await t.rest(); await idle(); pictures[name] = await t.picture(); if(back){ await back(); await idle(); } };
+  const press = selector => () => t.press(t.$(selector)), escape = () => page.keyboard.press("Escape"), escapeTwice = async () => { await escape(); await idle(); await escape(); await idle(); };
   const list = async () => { if(mobile && panel && !await page.evaluate(() => document.getElementById("app").classList.contains("panel-open"))) await t.openList(); };
   await step("the chat");
   await step("the list", list);
@@ -23,7 +24,7 @@ const walk = async t => {
   await step("the views", press("#viewbtn"), async () => { await escapeTwice(); if(mobile && panel) await page.touchscreen.tap(385, 500); });
   await step("the settings", async () => {
     if(panel) return t.press(t.$("[data-module=title]"));
-    for(let i = 0; i < 4 && !await t.$(".end-session").isVisible(); i++){ await t.press(t.$(".tab.active"), 2); await t.idle(); } // two taps may come too late one after the other
+    for(let i = 0; i < 4 && !await t.$(".end-session").isVisible(); i++){ await t.press(t.$(".tab.active"), 2); await idle(); } // two taps may come too late one after the other
   });
   await step("the question", press(".end-session"), async () => { await escapeTwice(); await list(); });
   await step("a new session", press(["classic", "folders"].includes(ui) ? "#newtab" : ".folder-head .plus"), escape);

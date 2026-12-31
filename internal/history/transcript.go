@@ -114,6 +114,22 @@ var (
 	fullScans   sync.Mutex // files indexed whole are read and parsed in turns, see turnReader
 )
 
+// PruneIndexes drops only cached references. Readers keep their snapshots.
+// Take the candidates first so an index added after the session list was read is safe.
+func PruneIndexes(inUse func() map[string]bool) {
+	cached := make(map[string]*transcriptIndex)
+	transcripts.Range(func(path, index any) bool {
+		cached[path.(string)] = index.(*transcriptIndex)
+		return true
+	})
+	live := inUse()
+	for path, index := range cached {
+		if !live[index.session] {
+			transcripts.CompareAndDelete(path, index)
+		}
+	}
+}
+
 // turnReader gives other full scans a turn before each read of its own. Its scan holds
 // fullScans otherwise, so scans together use one CPU and a small file does not wait for the
 // end of a large one: a mutex passes to a waiter once it has waited a millisecond.

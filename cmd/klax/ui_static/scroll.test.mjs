@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { TurnModel } from "./model.js";
-import { pos, decodePos, answerBlock, readPositions, textOf } from "./render.js";
+import { pos, decodePos, answerBlock, readPositions, textOf, rowKey } from "./render.js";
 import { apiError, syncInterval } from "./base.js";
 import { onTouchEnd } from "./scroll.js";
 globalThis.document = { getElementById: () => ({ textContent: JSON.stringify({ sync_ms: 250, retry_min_ms: 625, retry_max_ms: 5000 }) }) };
@@ -13,12 +13,13 @@ function harness(){
   const timers = new Map(), calls = [];
   const log = { scrollTop: 1350, clientHeight: 600, scrollHeight: 2000, style: { overflowY: "auto" } };
   log.getBoundingClientRect = () => ({ top: 0, bottom: log.clientHeight });
+  log.scrollBy = (x, y) => { log.scrollTop += y; };
   const col = { offsetHeight: 2000, classList: { add(){}, toggle(){} }, querySelector: () => ({}), querySelectorAll: () => [], replaceChildren: () => calls.push("clear") };
   const logEvents = {}, documentEvents = {};
   log.addEventListener = (name, fn) => { const was = logEvents[name]; logEvents[name] = e => { was?.(e); fn(e); }; };
   const arm = (fn, delay) => { const id = ++nextTimer; timers.set(id, { fn, at: now + delay }); return id; };
   const context = vm.createContext({
-    performance: { now: () => now }, window: {innerHeight: 600}, TurnModel, calls, pos, decodePos, answerBlock, readPositions, textOf, isReadOnly: () => false, post: (path, body, opts) => context.api(path, { ...opts, body: JSON.stringify(body) }), apiError, syncInterval, fadeOutDivider: () => false,
+    performance: { now: () => now }, window: {innerHeight: 600}, TurnModel, calls, pos, decodePos, answerBlock, readPositions, textOf, rowKey, isReadOnly: () => false, post: (path, body, opts) => context.api(path, { ...opts, body: JSON.stringify(body) }), apiError, syncInterval, fadeOutDivider: () => false,
     document: { visibilityState: "visible", getElementById: id => id === "log" ? log : col, querySelector: () => null,
       addEventListener: (name, fn) => { documentEvents[name] = fn; } },
     onTouchEnd, setTimeout: arm, requestAnimationFrame: fn => arm(fn, 16),
@@ -1016,14 +1017,11 @@ test("whatever comes on the way of the keyboard, the chat stays where it is seen
     pressed.run(`chat.unreadTarget = () => null; chat.${name}.press()`);
     assert.deepEqual([pressed.log.scrollTop, pressed.run("room")], [900, 0], name);
   }
-  // The room of the messages taken off the top goes, or an earlier page comes in above.
+  // The room of the messages taken off the top goes.
   const trimmed = down(1000);
-  trimmed.run('chat.room = 800; chat.col.querySelector = () => ({style:{}}); chat.dropRoom()');
+  trimmed.run("chat.room = 800; chat.dropRoom()");
   assert.equal(trimmed.log.scrollTop, 536);
   assert.equal(trimmed.land()[0], 200);
-  const older = down(900);
-  older.run("chat.rerenderStructural = () => { chat.col.offsetHeight += 700; }; chat.extend(1)");
-  assert.deepEqual([older.log.scrollTop, older.run("room")], [1600, 0]);
   const asked = down(1400);
   asked.run(`
     globalThis.saveSelection = restoreSelection = renderSession = () => {};
@@ -1311,7 +1309,7 @@ test("a picture that takes its size above the line in sight does not move it", (
     chat.firstLine = () => ({});
     chat.lineTop = () => line - chat.log.scrollTop;
     chat.showTranscriptStatus = () => {};
-    chat.rerenderStructural = globalThis.grow = () => { line += 300; chat.col.offsetHeight += 300; };
+    chat.rerenderStructural = chat.draw = globalThis.grow = () => { line += 300; chat.col.offsetHeight += 300; };
   `);
   const load = () => {
     const img = {addEventListener(name, fn){ this[name] = fn; }};
@@ -1321,28 +1319,24 @@ test("a picture that takes its size above the line in sight does not move it", (
   };
   h.logEvents.scroll(); h.tick(160);
   assert.equal(load(), 1200);
-  for(const [act, want] of [["extend", 1800], ["replace", 2400]]){
-    h.run(`chat.${act}(1)`); h.logEvents.scroll(); // it comes with other messages, and at once
-    assert.equal(load(), want);
-  }
+  h.run("chat.replace(1)"); h.logEvents.scroll(); // it comes with other messages, and at once
+  assert.equal(load(), 1800);
   h.log.scrollTop = 0; h.logEvents.scroll(); h.tick(160);
   h.run("chat.extend(1, true)"); // the button opens the page from its top, and the chat does not scroll
   assert.equal(load(), 0);
 });
 
 test("the line in sight stays in its place when messages come in above it", () => {
-  for(const [act, from, want] of [["extend", 900, 1600], ["extend", 1400, 2100], ["replace", 900, 1600]]){
-    const h = lifting(from);
-    h.run(`
-      let line = ${from + 20};
-      chat.firstLine = () => ({});
-      chat.lineTop = () => line - chat.log.scrollTop;
-      chat.showTranscriptStatus = () => {};
-      chat.rerenderStructural = () => { line += 700; chat.col.offsetHeight += 700; };
-      chat.${act}(1);
-    `);
-    assert.equal(h.log.scrollTop, want);
-  }
+  const h = lifting(900);
+  h.run(`
+    let line = 920;
+    chat.firstLine = () => ({});
+    chat.lineTop = () => line - chat.log.scrollTop;
+    chat.showTranscriptStatus = () => {};
+    chat.rerenderStructural = () => { line += 700; chat.col.offsetHeight += 700; };
+    chat.replace(1);
+  `);
+  assert.equal(h.log.scrollTop, 1600);
 });
 
 test("a chat at its end stops at the beginning of a long answer", () => {
@@ -1434,7 +1428,7 @@ test("under the drawer or a dialog the chat shows new answers and follows them, 
   assert.equal(h.run("sessions.hold(1).read"), pos(1,0));
 });
 
-test("messages taken off the top leave their room, so the others stay where they are", () => {
+test("messages taken off the top leave their room, those that come take it up, and the others stay where they are", () => {
   const h = drawing();
   h.run(`
     const col = chat.col, rows = [["turn:1", 400.5], ["turn:2", 1300], ["turn:3", 500]].map(([renderKey, height]) => ({dataset:{renderKey}, style:{}, height}));
@@ -1450,9 +1444,10 @@ test("messages taken off the top leave their room, so the others stay where they
     rows.forEach(lay);
     col.getBoundingClientRect = () => ({top: -chat.log.scrollTop});
     col.insertBefore = el => { lay(el); col.children = [el, ...col.children]; };
-    col.querySelector = selector => selector === "#more" ? col.children[0] : null;
-    document.createElement = () => ({dataset:{}, style:{}, height:30, addEventListener(){}, get nextElementSibling(){ return col.children[1]; }});
-    globalThis.renderSession = () => { col.children = rows.slice(held); };
+    Object.defineProperty(col, "firstElementChild", {get: () => col.children[0]});
+    document.createElement = () => ({dataset:{}, style:{}, height:30, addEventListener(){}});
+    sessions.rows = () => [1, 2, 3].slice(held).map(turn_seq => ({role:"user", turn_seq, blocks:[]}));
+    globalThis.renderSession = (col, shown) => { col.children = rows.slice(-shown.length); };
     globalThis.top = chat.lineTop = () => place(rows[1]).top;
     chat.firstLine = () => ({});
     globalThis.held = 0; sessions.of(1).more = true; chat.stick = false; chat.log.scrollTop = 900.25;
@@ -1464,13 +1459,19 @@ test("messages taken off the top leave their room, so the others stay where they
   h.tick(300);
   h.run("chat.commitLive(1)"); // the room stays while nothing else goes
   assert.deepEqual([h.run("top()"), h.run("chat.room")], [at, 400.5]);
+  h.run("held = 0; chat.extend(1)");
+  assert.deepEqual([h.run("top()"), h.log.scrollTop, h.run("chat.room")], [at, 900.25, 0]);
   h.tick(300);
   const passed = h.run("chat.log.scrollTop - chat.readTop");
-  h.run("room = chat.room; chat.dropRoom()");
-  assert.deepEqual([h.run("top()"), h.run("chat.room"), h.run("chat.log.scrollTop - chat.readTop")], [at, 0, passed]);
-  h.run("chat.room = room; chat.log.scrollTop += room; chat.col.children[0].style.marginTop = room + 'px'");
-  h.run("chat.rerenderStructural(1, true)");
-  assert.deepEqual([h.run("top()"), h.run("chat.room")], [at, 0]);
+  h.run("held = 1; chat.commitLive(1); chat.dropRoom()"); // by whole pixels
+  assert.deepEqual([h.run("top()"), h.log.scrollTop, h.run("chat.room"), h.run("chat.log.scrollTop - chat.readTop")], [at, 499.25, -.5, passed]);
+  h.tick(300);
+  h.run("held = 0; chat.readTouching = true; chat.extend(1)"); // no room for the others: they wait beyond the edge
+  h.tick(300);
+  assert.deepEqual([h.run("top()"), h.log.scrollTop, h.run("chat.room")], [at, 499.25, -401]);
+  h.run("chat.readTouching = false; chat.scheduleReadProgress()");
+  h.tick(300);
+  assert.deepEqual([h.run("top()"), h.log.scrollTop, h.run("chat.room")], [at, 900.25, 0]);
 });
 
 test("a jump does not mark unrendered arrivals read", () => {

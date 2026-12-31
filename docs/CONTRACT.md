@@ -232,7 +232,8 @@ expresses it, so an entry can be checked and can be proven stale.
     close in, in one movement. Messages at rest are drawn the same throughout. Forbidden:
     animating the `transform` or `opacity` of a message in a live update. That puts it, and what
     lies over it, on layers where text looks different (`--fade` in `app.css`). Trimming the
-    history of a chat on the screen moves nothing (`Chat.room` in `chat.js`).
+    history of a chat on the screen or adding to it moves nothing. While a finger or its momentum
+    scrolls the chat, the page does not (`setRoom` in `chat.js`).
     Another session waits for its history for up to 250 ms before the previous one goes
     (`selectSession` in `chat.js`). What is out of sight changes at once (`sight` in `motion.js`),
     except rows that enter or leave a list: their places open and close together.

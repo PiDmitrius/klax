@@ -14,6 +14,8 @@ const BADGE_DELAY_MS = READ_DWELL_MS + 800;
 const SCROLL_IDLE_MS = 160;
 const BOTTOM_TOLERANCE = 2;
 const COMMIT_MS = 250;
+const HISTORY_AHEAD = 8; // screens of messages left when the next page is requested, more than a flick on a phone goes
+const TURNS_AT_ONCE = 4; // of an older page in a frame: while the page is at work, iOS scrolls on to what is not painted yet
 
 function documentVisible(){ return typeof document === "undefined" || document.visibilityState !== "hidden"; }
 
@@ -66,6 +68,7 @@ export class Chat {
     this.rest = null;
     this.restTimer = 0;
     this.room = 0;
+    this.addFrame = 0;
     this.watchedImages = new WeakSet();
   }
 
@@ -135,13 +138,11 @@ export class Chat {
         if(this.stick && !stick && log.scrollTop > this.readTop) this.readTop = Math.min(this.readTop, hung.top);
         hung.top = Infinity; // the text stays where the finger leaves it
       }
-      if(log.scrollTop < this.room + 300) this.dropRoom(); // before it comes in sight
-      // Auto-load older history: only while the user is scrolled UP (not `stick`) and nearing the top of
-      // what's loaded. The `!stick` guard is essential: when the whole window fits the viewport (short
-      // window / small screen) the view is simultaneously "at the bottom" (stick → Sessions.cap evicts) AND
-      // "near the top" (scrollTop small) — without it, auto-load and cap ping-pong the same page
-      // forever. loadOlder is guarded + preserves the scroll position, so this stays a smooth scroll up.
-      if(!this.stick && log.scrollTop < 300) this.sessions.loadOlder(this.active);
+      // Before the empty room comes in sight, or the edge with messages beyond it. At the edge itself iOS is bringing the
+      // chat back, so there they wait for it to come to rest.
+      if(this.room > 0 ? log.scrollTop < this.room + log.clientHeight : log.scrollTop > 0 && log.scrollTop < log.clientHeight) this.dropRoom();
+      // The trimmed space is empty. Loading at the bottom would immediately trim the page again.
+      if(!this.stick && !this.addFrame && log.scrollTop < this.room + HISTORY_AHEAD * log.clientHeight) this.sessions.loadOlder(this.active);
       this.sampleRead(this.gestureItems);
       this.scheduleReadProgress();
       this.toggleToBottom();
@@ -175,7 +176,7 @@ export class Chat {
       this.scheduleReadProgress();
     };
     if(log){
-      log.addEventListener("wheel", allowReadOnScroll, { passive: true });
+      log.addEventListener("wheel", () => { if(log.scrollTop <= 0) this.reach(); allowReadOnScroll(); }, { passive: true }); // it waits at the edge
       log.addEventListener("pointerdown", allowReadOnScroll, { passive: true });
       if("onscrollend" in log){
         // Native momentum can outlast the pause between delivered scroll events.
@@ -337,40 +338,44 @@ export class Chat {
     if(this.col) this.still(() => this.draw(klaxId, live));
   }
 
-  draw(klaxId, live){
+  // draw shows what is loaded of the session. For an older page (extend) it adds at most `above` turns over those there
+  // are, the others come with the next frames, and all the rest stays as it is, the unread line as well.
+  draw(klaxId, live, above){
     const {log, col} = this, {read, more} = this.sessions.of(klaxId);
     this.drop();
-    if(!live) this.dropRoom();
-    const keyed = el => el?.dataset.renderKey, place = el => el.getBoundingClientRect().top - col.getBoundingClientRect().top;
-    const rows = live ? Array.from(col.children).filter(keyed).map(el => [keyed(el), place(el)]) : [];
-    const previousDivider = live && col.querySelector(".readline");
+    const {room} = this, top = el => el.getBoundingClientRect().top - col.getBoundingClientRect().top;
+    const drawn = this.shownSession === klaxId ? Array.from(col.children).filter(el => el.dataset.renderKey) : [];
+    const tops = new Map(drawn.map(el => [el.dataset.renderKey, top(el)]));
+    const rows = this.sessions.rows(klaxId), first = rows.findIndex(row => tops.has(rowKey(row)));
+    const from = above ? Math.max(0, first - above) : 0;
+    if(from) this.addFrame ||= requestAnimationFrame(() => { this.addFrame = 0; this.extend(klaxId); });
+    const previousDivider = (live || above) && col.querySelector(".readline");
     // The line introduces a batch. Advancing its counter must not split and rejoin
     // the same bubble at every read timeout.
-    const dismissing = previousDivider && this.sessions.unread(klaxId) === 0;
+    const dismissing = live && previousDivider && this.sessions.unread(klaxId) === 0;
     const hold = live && !this.stick && this.holdPlace("top", dismissing && previousDivider);
     const snap = live ? beginShift(col) : null;
     if(!previousDivider || dismissing) this.dividerAfter = read;
-    else previousDivider.classList.remove("leaving");
+    else if(live) previousDivider.classList.remove("leaving");
     if(this.shownSession !== klaxId){
       col.replaceChildren(); // a turn of another session can have the same key
       this.seekRest();
     }
     this.shownSession = klaxId;
     const selection = saveSelection(col);
-    renderSession(col, this.sessions.rows(klaxId), this.dividerAfter, isReadOnly() ? null : (state, seq) => this.stopTurn(klaxId, state, seq), this.sessions.find(klaxId)?.ctx_window, isReadOnly());
+    this.setRoom(0);
+    renderSession(col, rows.slice(from), this.dividerAfter, isReadOnly() ? null : (state, seq) => this.stopTurn(klaxId, state, seq), this.sessions.find(klaxId)?.ctx_window, isReadOnly());
     restoreSelection(col, selection);
     this.watchInlineImages(col);
     if(more){ // older history exists → a "load earlier" button at the top
       const m = document.createElement("button");
       m.id = "more"; m.textContent = "↑ Загрузить раньше";
       m.addEventListener("click", () => this.sessions.loadOlder(klaxId, true)); // showTop: reveal the loaded rows
-      m.style.marginTop = this.room + "px";
       col.insertBefore(m, col.firstChild);
-      // The messages taken off the top (Sessions.cap) leave their room. Scrolling cannot make up for them exactly:
-      // WebKit does it by whole pixels, and the chat would twitch.
-      const first = m.nextElementSibling, was = rows.findIndex(([key]) => key === keyed(first));
-      if(was > 0) m.style.marginTop = (this.room += rows[was][1] - place(first)) + "px";
     }
+    const stays = Array.from(col.children).find(el => tops.has(el.dataset.renderKey));
+    this.setRoom(stays ? room : 0);
+    if(stays) this.setRoom(room + tops.get(stays.dataset.renderKey) - top(stays));
     const dv = col.querySelector(".readline");
     this.trackRead(dv);
     const view = this.view(klaxId);
@@ -381,7 +386,7 @@ export class Chat {
         this.stick = this.atBottom();
       }
       view.jump = false;
-    } else if(this.stick){
+    } else if(this.stick && !above){
       // Follow output only while its beginning fits. An insert above a queue stays above it.
       const target = this.unreadTarget(dv);
       const offset = target && target.getBoundingClientRect().top - this.viewport.getBoundingClientRect().top;
@@ -400,15 +405,31 @@ export class Chat {
 
   rerenderStructural(klaxId, force){ this.rerender(klaxId, false, force); }
 
-  // dropRoom takes the room of the trimmed messages away from above the others.
-  dropRoom(){
-    if(!this.room) return;
-    this.log.scrollTop -= this.room;
-    this.readTop -= this.room; // the reader has passed nothing
-    if(this.hung) this.hung.top -= this.room;
-    this.room = 0;
-    this.col.querySelector("#more").style.marginTop = "";
+  // setRoom keeps the messages in place whatever comes or goes above them, without a scroll. Those taken off
+  // (Sessions.cap) leave their room, and those that come take it up. What it does not hold lies beyond the edge, out of
+  // reach, and the room is below zero. While a finger or its momentum carries the chat, the page must not scroll it: on
+  // iOS it knows only where the chat was some frames ago, and the text would jump.
+  setRoom(room){
+    this.room = room;
+    const {firstElementChild: first} = this.col;
+    if(first) first.style.marginTop = room ? room + "px" : "";
   }
+
+  // dropRoom scrolls by the room instead. It leaves a part of a pixel: WebKit scrolls by whole ones, and the chat would
+  // twitch. Of all the ways to scroll only scrollBy counts from where iOS has got to meanwhile.
+  dropRoom(){
+    const by = Math.round(this.room), {log} = this;
+    if(!by) return;
+    if(by > 0) log.scrollBy(0, -by); // while the chat is long enough
+    this.setRoom(this.room - by);
+    if(by < 0) log.scrollBy(0, -by);
+    this.readTop -= by; // the reader has passed nothing
+    if(this.hung) this.hung.top -= by;
+    if(this.rest) this.rest.top = log.scrollTop;
+  }
+
+  // reach brings what lies beyond the edge within reach.
+  reach(){ if(this.room < 0) this.dropRoom(); }
 
   // scheduleLiveRerender funnels every live content update through the serialization gate.
   // Gate OPEN → commit on the next frame (same-frame events still coalesce via the rAF). Gate
@@ -562,7 +583,7 @@ export class Chat {
     else if(this.shownSession !== shown) this.stick = this.atBottom();
     else {
       const y = way();
-      if(y) this.log.scrollTop += y; // a write of the same place would end a smooth scroll
+      if(y) this.log.scrollBy(0, y); // even by nothing it would end a smooth scroll
     }
     this.toggleToBottom();
   }
@@ -795,6 +816,7 @@ export class Chat {
       this.lifting?.descend?.();
     };
     log.addEventListener("touchstart", e => {
+      this.reach(); // the finger has stopped the chat
       this.resetReadScroll();
       this.gestureItems = this.readItems;
       this.readTop = log.scrollTop;
@@ -921,7 +943,7 @@ export class Chat {
     this.readScrollTimer = setTimeout(() => {
       this.readScrollTimer = 0;
       if(this.readScrolling) return;
-      if(!this.readTouching) this.gestureItems = null;
+      if(!this.readTouching){ this.gestureItems = null; this.reach(); }
       if(klaxId === this.active) this.flushReadProgress();
     }, SCROLL_IDLE_MS);
   }
@@ -1081,27 +1103,23 @@ export class Chat {
     this.resumeRead();
   }
 
-  // extend shows an older page: from its top for the button, else with the line in sight in its place.
+  // extend adds an older page: from its top for the button, else with all in sight in its place.
   extend(klaxId, showTop){
-    if(klaxId !== this.active) return;
-    const prev = this.stick, hold = !showTop && this.holdPlace("top");
-    this.stick = false; // never snap to the bottom after loading old history
-    this.rerenderStructural(klaxId, true);
-    this.stick = prev;
-    if(showTop){ this.log.scrollTop = 0; this.seekRest(); }
-    else if(prev) this.stickToBottom();
-    else this.returnTo({hold});
+    const {loaded, refreshing} = this.sessions.of(klaxId);
+    if(klaxId !== this.active || !loaded || refreshing) return;
+    this.still(() => this.draw(klaxId, false, showTop ? Infinity : TURNS_AT_ONCE));
+    if(showTop){ this.dropRoom(); this.log.scrollTop = 0; this.seekRest(); }
+    else this.scheduleReadProgress(); // within reach once the chat is at rest
   }
 
-  // outOfSight returns how many of the first `n` rows of a session its reader can do without: on the screen the ones
-  // that lie ENTIRELY above the viewport and a one-screen scrollback buffer, otherwise those above the line where the
-  // session was left.
+  // Keep one screen beyond the loading threshold to avoid refetching on every short scroll.
+  // In the background keep the row at which the reader left.
   outOfSight(klaxId, all, n){
     if(klaxId !== this.active){
       const key = this.views.get(klaxId)?.rest?.hold.key, at = key ? all.findIndex(row => rowKey(row) === key) : -1;
       return at < 0 ? n : Math.min(n, at);
     }
-    const cutoff = this.log.getBoundingClientRect().top - this.log.clientHeight;
+    const cutoff = this.log.getBoundingClientRect().top - (HISTORY_AHEAD + 1) * this.log.clientHeight;
     let rows = 0; // DOM message elements are model rows in order; skip the #more button + the divider
     for(const el of this.col.children){
       if(el.id === "more" || el.classList.contains("readline")) continue;

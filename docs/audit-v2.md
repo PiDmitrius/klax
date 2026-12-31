@@ -237,7 +237,7 @@ required inside the nested objects; unavailable optional values are omitted.
 ```json
 {
   "original_text": "@bot inspect the report",
-  "effective_prompt": "inspect the report\n\nAttachments:\n- /tmp/klax-attach-123/report.pdf",
+  "effective_prompt": "inspect the report\n\nПрикреплённые файлы:\n/tmp/klax-attach-123/report.pdf",
   "attachments": [
     {
       "name": "report.pdf",
@@ -303,8 +303,7 @@ The backend-reported effective model belongs in `result.model_used`.
   "tokens": {
     "input": 1520,
     "output": 240,
-    "cache_read": 900,
-    "cache_creation": 0
+    "cache_read": 900
   },
   "context_after": {
     "used": 28410,
@@ -534,7 +533,7 @@ into blocks. Trace enrichment failure does not change the backend result status.
     },
     "request": {
       "original_text": "@bot inspect the report",
-      "effective_prompt": "inspect the report",
+      "effective_prompt": "inspect the report\n\nПрикреплённые файлы:\n/tmp/klax-attach-123/report.pdf",
       "attachments": [
         {
           "name": "report.pdf",
@@ -592,7 +591,7 @@ into blocks. Trace enrichment failure does not change the backend result status.
     },
     "request": {
       "original_text": "@bot inspect the report",
-      "effective_prompt": "inspect the report",
+      "effective_prompt": "inspect the report\n\nПрикреплённые файлы:\n/tmp/klax-attach-123/report.pdf",
       "attachments": [
         {
           "name": "report.pdf",
@@ -637,7 +636,7 @@ into blocks. Trace enrichment failure does not change the backend result status.
       "blocks": [
         {
           "role": "user",
-          "text": "inspect the report",
+          "text": "inspect the report\n\nПрикреплённые файлы:\n/tmp/klax-attach-123/report.pdf",
           "time": "2026-07-26T12:00:01.300Z"
         },
         {

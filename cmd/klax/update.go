@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/PiDmitrius/klax/internal/config"
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/httpclient"
 	"github.com/PiDmitrius/klax/internal/pathutil"
 	"github.com/PiDmitrius/klax/internal/timing"
@@ -24,7 +26,14 @@ import (
 var versionRe = regexp.MustCompile(`(const version = ")(\d+)\.(\d+)\.(\d+)(")`)
 
 func bumpPatchTo(srcDir string, logw io.Writer) (string, error) {
-	path := filepath.Join(srcDir, "cmd", "klax", "main.go")
+	path, err := filepath.EvalSymlinks(filepath.Join(srcDir, "cmd", "klax", "main.go"))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
@@ -46,12 +55,12 @@ func bumpPatchTo(srcDir string, logw io.Writer) (string, error) {
 	updated = append(updated, newVersion...)
 	updated = append(updated, data[m[1]:]...)
 	newNumber := fmt.Sprintf("%s.%s.%d", string(data[m[4]:m[5]]), string(data[m[6]:m[7]]), patch+1)
+	if err := durable.WriteFile(path, updated, info.Mode().Perm()); err != nil {
+		return "", err
+	}
 	fmt.Fprintf(logw, "version: %s.%s.%d → %s\n",
 		string(data[m[4]:m[5]]), string(data[m[6]:m[7]]), patch,
 		newNumber)
-	if err := os.WriteFile(path, updated, 0644); err != nil {
-		return "", err
-	}
 	return newNumber, nil
 }
 
@@ -210,11 +219,19 @@ func performArtifactInstall(ctx context.Context, binPath, artifactVersion string
 	return updateResult{OK: true, Version: artifactVersion, Message: "Установлено, перезапуск будет выполнен после завершения текущих задач"}
 }
 
+// runUpdateCommand runs a step of an update. Its error carries the last line of the output: the web UI
+// and the messengers show nothing else of it.
 func runUpdateCommand(ctx context.Context, out io.Writer, dir, name string, args ...string) error {
+	var said bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Stdout, cmd.Stderr = out, out
-	return cmd.Run()
+	cmd.Stdout = io.MultiWriter(out, &said)
+	cmd.Stderr = cmd.Stdout
+	err := cmd.Run()
+	if last := lastLine(said.String()); err != nil && last != "" {
+		return fmt.Errorf("%w: %s", err, last)
+	}
+	return err
 }
 
 // parseVersion extracts major, minor, patch from "v0.4.39" or "0.5.11".

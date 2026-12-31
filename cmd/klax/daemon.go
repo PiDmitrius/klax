@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -355,9 +354,6 @@ func runDaemon() {
 // openDaemon opens the stores, brings what is stored under older keys to the current ones and
 // prepares the channels. Nothing runs yet.
 func openDaemon(cfg *config.Config) (*daemon, error) {
-	if err := sessfiles.MigrateStore(); err != nil {
-		return nil, fmt.Errorf("cannot migrate the session store: %w", err)
-	}
 	store, err := session.LoadStore()
 	if err != nil {
 		return nil, fmt.Errorf("cannot load sessions: %w", err)
@@ -401,24 +397,8 @@ func openDaemon(cfg *config.Config) (*daemon, error) {
 
 // migrateSessionKeys brings sessions stored under a messenger's chat id to their canonical user.
 func (d *daemon) migrateSessionKeys() error {
-	// A flat store belongs to the first allowed Telegram user.
-	if len(d.cfg.AllowedUsers) > 0 {
-		key := d.sessionKey(fmt.Sprintf("tg:%d", d.cfg.AllowedUsers[0]))
-		if migrated, err := d.store.MigrateTo(key); err != nil {
-			return fmt.Errorf("migrate session key: %w", err)
-		} else if migrated {
-			log.Printf("migrated legacy sessions to %s", key)
-		}
-	}
 	for _, u := range d.cfg.Users {
-		keys := u.DirectChats()
-		if u.TelegramID != 0 {
-			keys = append(keys, strconv.FormatInt(u.TelegramID, 10)) // legacy, without a prefix
-		}
-		if u.MaxID != 0 {
-			keys = append(keys, fmt.Sprintf("max:%d", u.MaxID)) // legacy prefix
-		}
-		if merged, err := d.store.MergeKeys("user:"+u.ID, keys); err != nil {
+		if merged, err := d.store.MergeKeys("user:"+u.ID, u.DirectChats()); err != nil {
 			return fmt.Errorf("merge session keys: %w", err)
 		} else if merged {
 			log.Printf("merged sessions into user:%s", u.ID)

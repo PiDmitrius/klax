@@ -39,7 +39,7 @@ function requests(){
     }
   }
   const context = {
-    AbortController, DOMException, Response, Headers, FormData, XMLHttpRequest, Blob,
+    AbortController, DOMException, Response, Headers, FormData, XMLHttpRequest,
     location: { pathname: "/mount/" }, localStorage: { getItem: () => "token" },
     document: { getElementById: () => ({ textContent: JSON.stringify({ request_ms: 10000, retry_min_ms: 625, retry_max_ms: 5000 }) }) },
     setTimeout: (fn, ms) => { timers.set(++id, { fn, ms, at: now + ms }); return id; },
@@ -183,11 +183,18 @@ test("a stream response stays alive while its heartbeat arrives and fails after 
   assert.equal(h.timers.size, 0);
 });
 
-test("a stream response is assembled from its chunks", async () => {
+test("a stream response can split a character across chunks", async () => {
   const h = requests();
   const poll = h.context.api("/api/changes", { method: "POST" }, true);
-  h.calls[0].resolve(new Response("\n\n" + '{"at":"epoch.9"}'));
-  assert.deepEqual(await (await poll).json(), { at: "epoch.9" });
+  const bytes = new TextEncoder().encode('\n\n{"at":"epoch.9","text":"🌊"}');
+  h.calls[0].resolve(new Response(new ReadableStream({
+    start(controller){
+      controller.enqueue(bytes.subarray(0, -4));
+      controller.enqueue(bytes.subarray(-4));
+      controller.close();
+    },
+  })));
+  assert.deepEqual(await (await poll).json(), { at: "epoch.9", text: "🌊" });
   assert.equal(h.timers.size, 0);
 });
 

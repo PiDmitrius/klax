@@ -219,11 +219,20 @@ func TestReceivePacesItself(t *testing.T) {
 	})
 }
 
+// What is meant for a messenger that is not configured does not go to another one.
+func TestUnconfiguredChannelGetsNothing(t *testing.T) {
+	tp := &fakeTransport{}
+	d := newTestDeliveryDaemon(tp)
+	if _, err := d.performTransportOp(context.Background(), transportOp{fullChatID: "vk:5", text: "x", useDefault: true}); err == nil || tp.sendCalls != 0 {
+		t.Fatalf("error %v, %d messages sent", err, tp.sendCalls)
+	}
+}
+
 // Opening the daemon prepares every configured channel and brings stored state to its current place.
 func TestOpenDaemon(t *testing.T) {
 	seed := newTestDaemon(t)
 	addSession(seed.store, "tg:1", "from telegram", "/tmp", session.ScopeDefaults{})
-	addSession(seed.store, "max:2", "legacy prefix", "/tmp", session.ScopeDefaults{})
+	addSession(seed.store, "mx:2", "from max", "/tmp", session.ScopeDefaults{})
 	if err := seed.store.Save(); err != nil {
 		t.Fatal(err)
 	}

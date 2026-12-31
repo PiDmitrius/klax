@@ -91,6 +91,34 @@ test("markdown code spans close on a backtick run of their own length", () => {
     "<table><thead><tr><th>k</th><th>v</th></tr></thead><tbody><tr><td><code>a | b</code></td><td>e</td></tr></tbody></table>");
 });
 
+globalThis.location = { pathname: "/mount/" }; // the files of a message are asked for under it
+test("markdown writes links and images out of the message", () => {
+  const link = (href, text) => `<a href="${href}" target="_blank" rel="noopener">${text}</a>`;
+  for(const [text, html] of [
+    ["[**a** `b`](https://x/y)", link("https://x/y", "<b>a</b> <code>b</code>")],
+    ["**see [a*b](https://x/*y*).**", "<b>see " + link("https://x/*y*", "a*b") + ".</b>"],
+    ["[f](/api/file?ref=t&w=2)", link("/mount/api/file?ref=t&amp;w=2", "f")],
+    ["[a](b/c) [https://x](d)", "<u>a</u> <u>https://x</u>"],
+    ["![*a* `b`](/api/file?ref=t&w=2&h=3)", '<img class="att" src="/mount/api/file?ref=t&amp;w=2&amp;h=3" alt="*a* b" loading="lazy" width="2" height="3">'],
+    ["[![a](https://x/b.png)](https://y)", link("https://y", '<img class="att" src="https://x/b.png" alt="a" loading="lazy">')],
+    ["(https://x/a_(b)). **https://y** `https://z`", "(" + link("https://x/a_(b)", "https://x/a_(b)") + "). <b>" + link("https://y", "https://y") + "</b> <code>https://z</code>"],
+  ]) assert.equal(mdSafe(text), "<p>" + html + "</p>", text);
+});
+
+// Apart from these tags the page gets nothing but escaped text, so a message cannot bring a script.
+test("no message reaches into the tags of markdown", () => {
+  const url = String.raw`(?:\/mount\/api\/file\?|https?:\/\/)[^"<>\0]*`;
+  const tags = new RegExp(String.raw`<(?:\/?(?:p|b|i|s|u|h[1-6]|ul|ol|li|blockquote|table|thead|tbody|tr|pre|code)|\/(?:a|td|th|button)|br|hr|ol start="\d+"|t[dh](?: style="text-align:(?:left|center|right)")?`
+    + String.raw`|button class="copy" title="Копировать"|a href="${url}" target="_blank" rel="noopener"|img class="att" src="${url}" alt="[^"<>\0]*" loading="lazy"(?: width="\d+" height="\d+")?)>`, "g");
+  const parts = ["![a](https://x/b)", "![a](https://x/", "[a](https://x/", "![", "[", "](", ")", "]", "https://x/", "/api/file?ref=t", "&w=1&h=1", "*", "**", "~~", "`a`", "`", "```", "\n", " ", "|", "|-|-|\n", "- ", "> ", "# ", "a", "0", '"', "'", "<", ">", "&", "\0"];
+  let seed = 1;
+  const next = n => (seed = seed * 48271 % 2147483647) % n;
+  for(let i = 0; i < 30000; i++){
+    const text = Array.from({ length: 3 + next(14) }, () => parts[next(parts.length)]).join("");
+    assert.doesNotMatch(mdSafe(text).replace(tags, ""), /[<>"]/, JSON.stringify(text));
+  }
+});
+
 test("markdown reads CRLF line breaks as LF", () => {
   assert.equal(mdSafe("- one\r\n\r\ntwo"), mdSafe("- one\n\ntwo"));
   assert.equal(mdSafe("- one\r\n\r\ntwo"), "<ul><li>one</li></ul><p>two</p>");

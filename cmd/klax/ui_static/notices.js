@@ -7,7 +7,7 @@ export function noticeSeverity(text, requested){
   if(requested && requested.warning) return "warning";
   const s = String(text || "").toLowerCase();
   if(/[❌⛔]/.test(s) || /ошиб|не удалось|недоступ|не отправ|не принят|отменен|отменён|потер|failed|unauthorized|forbidden/.test(s)) return "error";
-  if(/[⚠⏳🔄]/.test(s) || /перезапуск|перезапуска|занят|подожд|дождитесь|попробуйте|не восстановлено/.test(s)) return "warning";
+  if(/[⚠⏳🔄]/u.test(s) || /перезапуск|перезапуска|занят|подожд|дождитесь|попробуйте|не восстановлено/.test(s)) return "warning";
   return "info";
 }
 

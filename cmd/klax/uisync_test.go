@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -773,6 +774,74 @@ func TestSyncReadOnlyStripPublishedOnDemand(t *testing.T) {
 	}
 }
 
+func TestCloseReleasesOnlyUnusedTranscripts(t *testing.T) {
+	f := newSyncFixture(t)
+	f.write("s1", "u:hello", "hi")
+	addSession(f.d.store, "user:alice", "other", "/tmp/proj", session.ScopeDefaults{})
+	second := addSession(f.d.store, "user:bob", "shared", "/tmp/proj", session.ScopeDefaults{})
+	f.d.store.UpdateSession("user:bob", second.KlaxID, func(s *session.Session) { s.BackendID = "s1" })
+	addSession(f.d.store, "user:bob", "other", "/tmp/proj", session.ScopeDefaults{})
+	active, err := history.ReadAuditSession("claude", "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.closeSession("user:alice", f.klaxID); err != nil {
+		t.Fatal(err)
+	}
+	if !history.Indexed("claude", "s1") {
+		t.Fatal("dropped another chat's index")
+	}
+	if _, err := f.d.closeSession("user:bob", second.KlaxID); err != nil {
+		t.Fatal(err)
+	}
+	if history.Indexed("claude", "s1") {
+		t.Fatal("retained the closed transcript")
+	}
+	if _, err := active.Turn(0); err != nil {
+		t.Fatalf("reading the open snapshot: %v", err)
+	}
+}
+
+func TestSessionsDoNotWaitForAnothersAttachment(t *testing.T) {
+	f := newSyncFixture(t)
+	f.write("s1", "u:hello", "hi")
+	other := addSession(f.d.store, "user:alice", "other", "/tmp/proj", session.ScopeDefaults{})
+	store := f.d.sessionStore("user:alice", other.KlaxID)
+	r, w := io.Pipe()
+	defer w.Close()
+	done := make(chan error, 1)
+	go func() {
+		defer r.Close()
+		_, _, _, _, err := store.Enqueue(sessfiles.Incoming{Text: "upload", Files: []sessfiles.NamedReader{{Name: "note.txt", R: r}}})
+		done <- err
+	}()
+	if _, err := io.WriteString(w, "a file"); err != nil {
+		t.Fatal(err)
+	}
+	// The first window of either session must open while the file is still arriving.
+	timer := time.AfterFunc(5*time.Second, func() { w.CloseWithError(context.DeadlineExceeded) })
+	defer timer.Stop()
+	if len(f.window(f.klaxID, "").Groups) == 0 {
+		t.Fatal("missing history of the other chat")
+	}
+	before := f.window(other.KlaxID, "")
+	if len(before.Groups) != 0 {
+		t.Fatal("an incomplete attachment was published")
+	}
+	w.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	after := f.window(other.KlaxID, "")
+	if len(after.Groups) != 1 {
+		t.Fatal("missing accepted attachment")
+	}
+	rp := replica{}
+	rp.load(before)
+	rp.apply(t, other.KlaxID, f.changes(before.At).Events)
+	sameGroups(t, rp.list(), after.Groups)
+}
+
 // While one session's transcript is indexed for the first time, the user's other sessions are
 // shown and run; the tab strip gets the late session's unread count when it is ready.
 func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
@@ -812,7 +881,7 @@ func TestSessionsDoNotWaitForAnothersIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attach(big, "big", "question", 16<<30)
+	attach(big, "big", "question", 1<<30)
 	attach(f.klaxID, "small", "question", 0)
 
 	indexed := make(chan error, 1)

@@ -208,11 +208,15 @@ class Stand {
 
   order(){ return { tabs: this.sessions.map(s => s.klax_id) }; }
 
-  #deliver(events){
+  #takePoll(){
     clearTimeout(this.#idle);
     const route = this.#changes;
     this.#changes = null; this.#next = Promise.withResolvers();
-    return route.fulfill({ json: { at: this.cursor, events } }).catch(() => {}); // the page may be gone
+    return route;
+  }
+
+  #deliver(events){
+    return this.#takePoll().fulfill({ json: { at: this.cursor, events } }).catch(() => {}); // the page may be gone
   }
 
   // send delivers events and waits until the page has taken them.
@@ -235,10 +239,7 @@ class Stand {
   // resync tells the page that it has missed something and has to ask for everything anew.
   async resync(){
     if(!this.#changes) await this.#next.promise;
-    clearTimeout(this.#idle);
-    const route = this.#changes;
-    this.#changes = null; this.#next = Promise.withResolvers();
-    await route.fulfill({ json: { at: this.cursor, resync: true } });
+    await this.#takePoll().fulfill({ json: { at: this.cursor, resync: true } });
   }
 
   // restart is a new process of the service: it has other cursors and has just begun.
@@ -259,10 +260,7 @@ class Stand {
   async disconnect(){
     if(!this.#changes) await this.#next.promise;
     this.#offline = true;
-    clearTimeout(this.#idle);
-    const route = this.#changes;
-    this.#changes = null; this.#next = Promise.withResolvers();
-    await route.abort();
+    await this.#takePoll().abort();
   }
   connect(){
     this.#offline = false;
@@ -291,10 +289,15 @@ class Stand {
     await this.page.keyboard.press("Escape"); await this.idle();
   }
 
-  // readAt scrolls the chat to a part of its height and waits until the page has noted the place.
-  async readAt(share, wait = true){
-    await this.page.evaluate(share => { const log = document.getElementById("log"); wheelTo(Math.round((log.scrollHeight - log.clientHeight) * share)); }, share);
-    if(wait) await this.wait(350); else await this.frames(1);
+  // readAt scrolls the chat to a part of its height and waits until the page has noted the place. Without `rest` the chat
+  // goes on being scrolled till it gets another width: a slow machine would let it come to rest before that.
+  async readAt(share, rest = true){
+    await this.page.evaluate(([share, rest]) => {
+      const log = document.getElementById("log"), { clientWidth } = log;
+      wheelTo(Math.round((log.scrollHeight - log.clientHeight) * share));
+      const scrolling = !rest && setInterval(() => { if(log.clientWidth === clientWidth) log.dispatchEvent(new Event("scroll")); else clearInterval(scrolling); }, 20);
+    }, [share, rest]);
+    if(rest) await this.wait(350); else await this.frames(1);
   }
 
   // unread is how far the line of the unread is from the top of the chat, NaN without one: no comparison holds for that.
@@ -326,6 +329,9 @@ class Stand {
   }
 
   async reload(){
+    // Let navigation cancel the held poll. A reply during unload starts a fetch WebKit rejects.
+    if(!this.#changes) await this.#next.promise;
+    this.#takePoll();
     await this.page.reload();
     await this.page.locator(".msg").last().waitFor();
     await this.idle();

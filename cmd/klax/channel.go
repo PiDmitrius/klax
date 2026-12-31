@@ -162,21 +162,16 @@ func isPermanentStartupError(err error) bool {
 
 // transportPrefix extracts the transport prefix from a chatID (e.g. "tg" from "tg:123").
 func transportPrefix(chatID string) string {
-	if prefix, _, ok := strings.Cut(chatID, ":"); ok {
-		return prefix
-	}
-	return "tg" // legacy chatIDs without prefix are telegram
+	prefix, _, _ := strings.Cut(chatID, ":")
+	return prefix
 }
 
 // transportFor returns the transport, raw chatID (prefix stripped), and format for a prefixed chatID.
+// The transport is nil when its channel is not configured.
 func (d *daemon) transportFor(chatID string) (transport.Transport, string, string) {
-	if prefix, raw, ok := strings.Cut(chatID, ":"); ok {
-		if c, ok := d.channels[prefix]; ok {
-			return c.Transport, raw, c.format
-		}
-	}
-	c := d.channels["tg"]
-	return c.Transport, chatID, c.format
+	prefix, raw, _ := strings.Cut(chatID, ":")
+	c := d.channels[prefix]
+	return c.Transport, raw, c.format
 }
 
 // answerFormat is the delivery format for a rendered agent answer (and its

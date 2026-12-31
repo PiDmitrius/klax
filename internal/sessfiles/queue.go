@@ -123,32 +123,13 @@ type Incoming struct {
 // streams the files to disk (each fsynced), then appends a fsynced enq record.
 // Returns the turn_seq, the stored file names, whether this was a duplicate nonce that had already
 // been accepted, and the timestamp written to the enq record.
-// Holds the durable-store lock across the whole acceptance, so turn_seq allocation,
-// file writes and the enq append are one atomic unit.
+// Only another enqueue or removal waits for the files. A reader sees the previous
+// turns until the enq record publishes the new one with all its files.
 func (s *Store) Enqueue(m Incoming) (seq int64, stored []string, duplicate bool, acceptedAt int64, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.removed {
-		err = ErrRemoved
-		return
-	}
-	if err = s.ensureLoaded(); err != nil {
-		return
-	}
-	if m.Nonce != "" {
-		var turns []Turn
-		if turns, err = s.turns(); err != nil {
-			return
-		}
-		for _, t := range turns {
-			if t.Nonce == m.Nonce {
-				return t.Seq, append([]string(nil), t.Files...), true, t.TS, nil
-			}
-		}
-	}
-	s.seq++
-	seq = s.seq
-	if err = s.appendRecord(record{Ev: "reserve", Seq: seq}); err != nil {
+	s.enqueueMu.Lock()
+	defer s.enqueueMu.Unlock()
+	seq, stored, duplicate, acceptedAt, err = s.reserve(m.Nonce)
+	if err != nil || duplicate {
 		return
 	}
 	for i, f := range m.Files {
@@ -158,8 +139,37 @@ func (s *Store) Enqueue(m Incoming) (seq int64, stored []string, duplicate bool,
 		}
 		stored = append(stored, name)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	acceptedAt = time.Now().UnixNano()
 	err = s.appendRecord(record{Ev: "enq", Seq: seq, ChatID: m.ChatID, MsgID: m.MsgID, Nonce: m.Nonce, Text: m.Text, OriginalText: m.OriginalText, Files: stored, TS: acceptedAt, Origin: m.Origin, Read: m.Read})
+	return
+}
+
+func (s *Store) reserve(nonce string) (seq int64, stored []string, duplicate bool, acceptedAt int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.removed {
+		err = ErrRemoved
+		return
+	}
+	if err = s.ensureLoaded(); err != nil {
+		return
+	}
+	if nonce != "" {
+		if err = s.refreshQueue(); err != nil {
+			return
+		}
+		for i := range s.queue.turns {
+			t := &s.queue.turns[i]
+			if t.Nonce == nonce {
+				return t.Seq, slices.Clone(t.Files), true, t.TS, nil
+			}
+		}
+	}
+	s.seq++
+	seq = s.seq
+	err = s.appendRecord(record{Ev: "reserve", Seq: seq})
 	return
 }
 
