@@ -184,6 +184,12 @@ func htmlToPlain(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// lastLine is the last line of a program's output, where it says what went wrong.
+func lastLine(out string) string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return lines[len(lines)-1]
+}
+
 // plainFallback turns formatted text into the plain text used when a formatted
 // send is rejected. Only HTML-shaped formats are flattened; any other format
 // (e.g. markdown, were it ever wired up) is passed through unchanged.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -218,11 +219,19 @@ func performArtifactInstall(ctx context.Context, binPath, artifactVersion string
 	return updateResult{OK: true, Version: artifactVersion, Message: "Установлено, перезапуск будет выполнен после завершения текущих задач"}
 }
 
+// runUpdateCommand runs a step of an update. Its error carries the last line of the output: the web UI
+// and the messengers show nothing else of it.
 func runUpdateCommand(ctx context.Context, out io.Writer, dir, name string, args ...string) error {
+	var said bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
-	cmd.Stdout, cmd.Stderr = out, out
-	return cmd.Run()
+	cmd.Stdout = io.MultiWriter(out, &said)
+	cmd.Stderr = cmd.Stdout
+	err := cmd.Run()
+	if last := lastLine(said.String()); err != nil && last != "" {
+		return fmt.Errorf("%w: %s", err, last)
+	}
+	return err
 }
 
 // parseVersion extracts major, minor, patch from "v0.4.39" or "0.5.11".

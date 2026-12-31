@@ -49,6 +49,22 @@ func TestOlderReleasesDoNotReadCurrentData(t *testing.T) {
 	}
 }
 
+// The web UI and the messengers show only the message of a failed update.
+func TestFailedInstallSaysWhy(t *testing.T) {
+	for script, want := range map[string]string{
+		"echo installing; echo 'disk full' >&2; exit 1": "install failed: exit status 1: disk full",
+		"exit 1": "install failed: exit status 1",
+	} {
+		bin := filepath.Join(t.TempDir(), "klax")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+script+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if res := performArtifactInstall(context.Background(), bin, "9.9.9", io.Discard); res.OK || res.Message != want {
+			t.Errorf("%s: %+v, want %q", script, res, want)
+		}
+	}
+}
+
 type releaseDownloadProbe struct{ calls int }
 
 func (p *releaseDownloadProbe) RoundTrip(*http.Request) (*http.Response, error) {
