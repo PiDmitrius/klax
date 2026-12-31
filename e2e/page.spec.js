@@ -11,6 +11,18 @@ test("the page works under a path of a proxy", async ({ stand }) => {
   await expect(t.$("#sysversion")).toHaveText("v0.0.1");
 });
 
+// The renderer lets no markup of a message through. Should it ever do so, the page still runs only its own files.
+test("a script in the markup of the page does not run", async ({ stand }) => {
+  const t = await stand();
+  expect(await t.page.evaluate(() => new Promise(done => {
+    const el = document.createElement("p");
+    el.innerHTML = '<img src="data:," onerror="window.ran = true">';
+    el.firstChild.addEventListener("error", () => done(!!window.ran)); // comes after the handler of the markup
+    document.body.append(el);
+  }))).toBe(false);
+  t.errors.splice(0); // the browser reports what it has refused
+});
+
 test("the session name can reach beyond the margin of the chat and half a phone", async ({ stand }) => {
   const t = await stand({ ui: "groups", width: 1524, height: 600 });
   await t.patch("Layout", { name: "An evening at the water" }); await t.idle();

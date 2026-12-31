@@ -1,7 +1,6 @@
 // markdown.js — the in-browser Markdown→HTML engine, extracted from the old monolith
-// (working, security-reviewed code: escape-first, code-span isolation, bounded regexes,
-// our /api/file capability images). Pure functions; the only dependency is apiHref for
-// mount-aware image/link URLs.
+// (escape-first, finished HTML out of reach, bounded regexes, our /api/file capability
+// images). Pure functions; the only dependency is apiHref for mount-aware image/link URLs.
 
 import { apiHref } from "./base.js";
 
@@ -21,41 +20,40 @@ export function fmtTime(unix){
 
 // Inline-level Markdown for a single line.
 export function inline(s){
-  // Pull `code` spans out as placeholders FIRST so their content is never transformed (a *,
-  // [ or | inside code stays literal), yet bold/italic/links can still SPAN a code span —
-  // the old split-on-code approach put the ** open/close in separate segments, so bold
-  // wrapping code never matched (the screenshot bug). The delimiter is a NUL char, which can
-  // never appear in real text; _underscore_ emphasis stays unsupported (snake_case fills
-  // this tool's output).
-  const Z = String.fromCharCode(0);
-  s = (s || "").split(Z).join("");
-  const codes = [];
+  // Code spans, images and links are held aside finished, a NUL-delimited number stands for each. So bold
+  // and italic can span them, and no later replacement reaches into their HTML: an attribute only ever
+  // has escaped text of the message. _underscore_ emphasis stays unsupported (snake_case fills this
+  // tool's output).
+  s = (s || "").replaceAll("\0", "");
+  const held = [];
+  const hold = html => "\0" + (held.push(html) - 1) + "\0";
+  const bring = h => h.replace(/\0(\d+)\0/g, (_, i) => bring(held[i]));
   let h = "";
   for(let i = 0; i < s.length;){
     const j = s.indexOf("`", i);
     if(j < 0){ h += s.slice(i); break; }
     const span = codeSpan(s, j);
-    h += s.slice(i, j) + (span.text === null ? s.slice(j, span.end) : Z + (codes.push("<code>" + esc(span.text) + "</code>") - 1) + Z);
+    h += s.slice(i, j) + (span.text === null ? s.slice(j, span.end) : hold("<code>" + esc(span.text) + "</code>"));
     i = span.end;
   }
   h = esc(h);
+  // Images: ![alt](url) -> <img> for our /api/file capability refs or remote http(s).
+  if(h.indexOf("![") !== -1)
+    h = h.replace(/!\[([^\]]*)\]\((\/api\/file\?[^)\s\0]+|https?:\/\/[^)\s\0]+)\)/g,
+      (_, alt, href) => hold('<img class="att" src="'+apiHref(href)+'" alt="'+bring(alt).replace(/<\/?code>/g, "")+'" loading="lazy"'+imageSizeAttrs(href)+'>'));
+  // Bound the link regex (it backtracks O(n^2) on bracket-heavy text with no early "]").
+  if(h.indexOf("](") !== -1 && h.length < 50000 && (h.match(/\[/g) || []).length < 200)
+    h = h.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, text, href) =>
+      hold(/^(https?:\/\/[^\s\0]+|\/api\/file\?[^\0]*)$/.test(href)
+        ? '<a href="'+apiHref(href)+'" target="_blank" rel="noopener">'+emphasis(text)+'</a>' : '<u>'+emphasis(text)+'</u>'));
+  return bring(linkifyBare(emphasis(h)));
+}
+
+function emphasis(h){
   if(h.indexOf("**") !== -1) h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
   if(h.indexOf("~~") !== -1) h = h.replace(/~~([^~]+)~~/g, '<s>$1</s>');
   if(h.indexOf("*")  !== -1) h = h.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>'); // *italic*, never part of **bold**
-  // Images: ![alt](url) -> <img> for our /api/file capability refs or remote http(s).
-  if(h.indexOf("![") !== -1)
-    h = h.replace(/!\[([^\]]*)\]\((\/api\/file\?[^)\s]+|https?:\/\/[^)\s]+)\)/g,
-      (m, alt, href) => '<img class="att" src="'+apiHref(href)+'" alt="'+alt+'" loading="lazy"'+imageSizeAttrs(href)+'>');
-  // Bound the link regex (it backtracks O(n^2) on bracket-heavy text with no early "]").
-  if(h.indexOf("](") !== -1 && h.length < 50000 && (h.match(/\[/g) || []).length < 200)
-    h = h.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(m, text, href){
-      if(/^https?:\/\/[^\s]+$/.test(href)) return '<a href="'+href+'" target="_blank" rel="noopener">'+text+'</a>';
-      if(/^\/api\/file\?/.test(href)) return '<a href="'+apiHref(href)+'" target="_blank" rel="noopener">'+text+'</a>'; // our file capability URL
-      return '<u>'+text+'</u>';
-    });
-  // Restore code spans (already escaped); linkifyBare then leaves <code>/<a>/<u> alone.
-  h = h.replace(new RegExp(Z + "(\\d+)" + Z, "g"), (m, i) => codes[+i] || "");
-  return linkifyBare(h);
+  return h;
 }
 
 // codeSpan reads the backtick run at i as a CommonMark code span: it closes at the next run of
@@ -86,14 +84,10 @@ function imageSizeAttrs(href){
   return ' width="'+w+'" height="'+h+'"';
 }
 
-// Turn bare http(s) URLs into links, leaving existing HTML tags and protected spans
-// untouched. This must not linkify URLs inside attributes of HTML we just generated,
-// such as <img src="https://...">.
-// Safe: h is already escaped, so a URL match holds no raw <, >, or "; only https?:// matches.
+// Turn the bare http(s) URLs of escaped text into links.
 function linkifyBare(h){
-  return h.replace(/(<a\b[^>]*>[\s\S]*?<\/a>|<code>[\s\S]*?<\/code>|<u>[\s\S]*?<\/u>|<[^>]+>)|(https?:\/\/[^\s<]+)/g, function(m, span, url){
-    if(span) return span;
-    var u = url, tail = "";
+  return h.replace(/https?:\/\/[^\s<\0]+/g, function(u){
+    var tail = "";
     var p = u.match(/[.,;:!?]+$/);
     if(p){ tail = p[0]; u = u.slice(0, -p[0].length); }
     var opens = 0, closes = 0;
