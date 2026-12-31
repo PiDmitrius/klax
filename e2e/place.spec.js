@@ -133,6 +133,110 @@ test("a scroll into trimmed history has the next screen ready", async ({ stand }
   expect(Math.abs(await place() - top)).toBeLessThanOrEqual(1);
 });
 
+// Under a finger and coasting the system carries the chat. On a phone the page knows only where it was some frames ago,
+// and what it scrolls by itself then, or moves in sight, is seen as a jump.
+for(const way of ["under a finger", "coasting"]) test(`older messages that come ${way} are out of its way`, async ({ stand }) => {
+  const t = await stand({ ui: "groups", mobile: true }), { page } = t;
+  // The height of a heading is not of whole pixels.
+  t.tell("Layout", Array.from({ length: 60 }, (_, i) => turn(i + 1, "done", [`### Answer ${i + 1}\n\n` + "words ".repeat(40 + i)])));
+  t.byName("Layout").read_pos = "60.0";
+  t.turns = 20;
+  await t.reload();
+  const give = t.hold("/api/transcript"), send = await t.finger(), calls = [];
+  const touch = async type => { await send(type, { x: 200, y: 400 }); await page.waitForFunction(type => touched === type.toLowerCase(), type); };
+  page.on("request", r => { if(new URL(r.url()).searchParams.has("to")) calls.push(r); });
+  await page.evaluate(() => {
+    const log = document.getElementById("log"), { get, set } = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+    window.scrolls = []; window.film = []; window.touched = "";
+    Object.defineProperty(log, "scrollTop", { get, set(top){ scrolls.push("to " + top); set.call(this, top); } });
+    log.scrollBy = (x, y) => { scrolls.push(y); Element.prototype.scrollBy.call(log, x, y); };
+    // carry goes on up as the system does, a little a frame until it is stopped, with one end for all the way. The film
+    // has where a message is seen that has been there all along, apart from this way.
+    const kept = document.querySelector("#logcol .turn");
+    let gone = 0;
+    window.shot = () => ({ seen: below(kept) - gone, turns: all("#logcol .turn").length });
+    window.carry = async () => {
+      window.carried = true;
+      while(carried){ set.call(log, get.call(log) - 2); gone += 2; await new Promise(done => requestAnimationFrame(done)); film.push(shot()); }
+    };
+    document.addEventListener("scrollend", e => { if(window.carried) e.stopPropagation(); }, true);
+    for(const type of ["touchstart", "touchend"]) log.addEventListener(type, () => { window.touched = type; });
+    log.addEventListener("touchstart", () => { window.carried = false; });
+    set.call(log, 3 * log.clientHeight);
+  });
+  await expect.poll(() => calls.length).toBe(1);
+  await touch("touchStart");
+  const before = await page.evaluate(() => { film.push(shot()); return shot(); }), up = page.evaluate(() => carry());
+  await page.waitForFunction(() => film.length > 3); // the finger has set it going
+  if(way === "coasting") await touch("touchEnd");
+  give();
+  await expect.poll(() => page.evaluate(() => shot().turns)).toBe(before.turns + 20);
+  const { film, scrolls } = await page.evaluate(() => ({ film, scrolls }));
+  for(const { seen } of film) expect(seen).toBeCloseTo(before.seen, 1);
+  expect(scrolls, "scrolled by the page").toEqual([]);
+  // A frame for each part of them: it has no time for them all.
+  expect(Math.max(...film.map(({ turns }, i) => i && turns - film[i - 1].turns))).toBeLessThanOrEqual(8);
+  expect(calls).toHaveLength(1);
+  // They come within reach once a finger stops the chat or it is at rest, and nothing moves.
+  if(way === "coasting") await touch("touchStart");
+  else { await page.evaluate(() => { carried = false; }); await touch("touchEnd"); }
+  await up;
+  await expect.poll(() => page.evaluate(() => scrolls.length)).toBe(1);
+  const [{ seen }, [by]] = await page.evaluate(() => [shot(), scrolls]);
+  expect(by).toBeGreaterThan(2000);
+  expect(seen).toBeCloseTo(before.seen, 1);
+  if(way === "coasting") await touch("touchEnd");
+});
+
+// A long way up goes on without a stop: the page scrolls before the edge, by what has come and not to a place of its own.
+test("a long way up meets no edge where older messages have come", async ({ stand }) => {
+  const t = await stand({ ui: "groups", mobile: true }), { page } = t;
+  t.tell("Layout", Array.from({ length: 80 }, (_, i) => turn(i + 1, "done", [`Answer ${i + 1}. ` + "words ".repeat(40 + i)])));
+  t.byName("Layout").read_pos = "80.0";
+  t.turns = 20;
+  await t.reload();
+  const touch = await t.finger();
+  await touch("touchStart", { x: 200, y: 400 });
+  const { steps, writes, turns } = await page.evaluate(async () => {
+    const log = document.getElementById("log"), { get, set } = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+    const steps = {}, writes = [];
+    Object.defineProperty(log, "scrollTop", { get, set(top){ writes.push(top); set.call(this, top); } });
+    set.call(log, 3 * log.clientHeight);
+    let mark = document.querySelector("#logcol .turn:last-child"), top = below(mark);
+    for(let i = 0; i < 220 && document.getElementById("more"); i++){
+      set.call(log, get.call(log) - 60); await new Promise(done => requestAnimationFrame(done));
+      const step = Math.round(below(mark) - top);
+      steps[step] = (steps[step] || 0) + 1;
+      top = below(mark);
+    }
+    return { steps, writes, turns: all("#logcol .turn").length };
+  });
+  await touch("touchEnd");
+  expect(turns).toBeGreaterThan(60);
+  expect(Object.keys(steps)).toEqual(["60"]);
+  expect(writes, "places written by the page").toEqual([]);
+});
+
+test("a wheel turned at the edge goes on into the older messages", async ({ stand }) => {
+  const t = await stand({ ui: "groups" }), { page } = t;
+  t.tell("Layout", Array.from({ length: 60 }, (_, i) => turn(i + 1, "done", [long(2, 20)])));
+  t.byName("Layout").read_pos = "60.0";
+  t.turns = 20;
+  await t.reload();
+  const give = t.hold("/api/transcript");
+  await page.evaluate(() => wheelTo(0)); await t.frames(2);
+  await page.evaluate(() => {
+    const log = document.getElementById("log");
+    window.turning = setInterval(() => log.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true })), 20); // without a rest
+  });
+  const { turns, top } = await page.evaluate(() => ({ turns: all("#logcol .turn").length, top: document.getElementById("log").scrollTop }));
+  expect(top).toBe(0);
+  give();
+  await expect.poll(() => page.evaluate(() => all("#logcol .turn").length)).toBe(turns + 20);
+  await t.frames(3);
+  expect(await page.evaluate(() => { clearInterval(turning); return document.getElementById("log").scrollTop; })).toBeGreaterThan(100);
+});
+
 // A long history is cut above, and its room is kept until the messages are there again.
 for(const ui of ["groups", "classic"]) test(`the room of the cut history is never in sight: ${ui}`, async ({ stand }) => {
   const t = await stand({ ui });
