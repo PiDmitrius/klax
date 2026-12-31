@@ -31,6 +31,7 @@ function harness(){
     refreshStrip = () => {};
     const page = {onSelect: () => refreshStrip(), onCounts: () => refreshStrip(), onHealth(){}};
     const root = {
+      get clientHeight(){ return document.getElementById("log").clientHeight; },
       querySelector: s => document.getElementById(s.slice(1)),
       getBoundingClientRect: () => document.getElementById("log").getBoundingClientRect()
     };
@@ -786,7 +787,7 @@ function lifting(from, content = 2000){
     window.addEventListener = showNotice = () => {};
     bindButtonActivation = (button, press) => { button.press = press; };
     chat.status = {querySelector:() => ({addEventListener(){}})};
-    ResizeObserver = class { constructor(fn){ this.fn = fn; } observe(el){ if(el === chat.log) globalThis.follow ??= this.fn; } disconnect(){} };
+    ResizeObserver = class { constructor(fn){ this.fn = fn; } observe(el){ if(el === chat.log) globalThis.follow ??= () => this.fn([{target: el}]); } disconnect(){} };
     chat.mount(composer);
     const app = {querySelector:() => null, classList:{add(){}, remove(){}}, style:{set marginBlock(value){
       chat.log.clientHeight = value ? 264 : 600;
@@ -1235,7 +1236,7 @@ test("the chat goes back to the line at which the reader has stopped when its te
     chat.firstLine = () => { noted++; return {}; };
     chat.lineTop = () => line - chat.log.scrollTop;
     globalThis.wrap = (width, height, place, content) => {
-      chat.log.clientWidth = width; chat.log.clientHeight = height; line = place; chat.col.offsetHeight = content;
+      chat.col.clientWidth = width; chat.log.clientHeight = height; line = place; chat.col.offsetHeight = content;
       chat.log.scrollTop = scrolled; // not beyond the end
     };
   `);
@@ -1267,7 +1268,7 @@ test("a noted line belongs to its session, and only until the chat is taken to i
       chat.col.querySelector = () => null;
       chat.firstLine = () => ({});
       chat.lineTop = () => 80 - chat.log.scrollTop;
-      globalThis.wrap = (width, height, content) => { chat.log.clientWidth = width; chat.log.clientHeight = height; chat.col.offsetHeight = content; chat.log.scrollTop = scrolled; follow(); };
+      globalThis.wrap = (width, height, content) => { chat.col.clientWidth = width; chat.log.clientHeight = height; chat.col.offsetHeight = content; chat.log.scrollTop = scrolled; follow(); };
     `);
     h.logEvents.scroll(); h.tick(160);
     return h;
@@ -1362,7 +1363,7 @@ test("a chat at its end stops at the beginning of a long answer", () => {
       chat.rerenderStructural(1, true);
     `);
     assert.deepEqual([h.log.scrollTop, h.run("chat.stick")], want);
-    h.run("line += 100; chat.col.offsetHeight += 300; chat.log.clientWidth = 200; chat.follow()"); // another width at once
+    h.run("line += 100; chat.col.offsetHeight += 300; chat.col.clientWidth = 200; chat.follow()"); // another width at once
     assert.equal(h.log.scrollTop, want[0] + (want[1] ? 300 : 100));
   }
 });

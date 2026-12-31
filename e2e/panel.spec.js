@@ -53,7 +53,7 @@ test("a drag of the border selects nothing and leaves the focus in the field", a
 });
 
 // iOS keeps 59 px for the notch on both sides. The browsers know nothing of it, so the styles get the numbers.
-const NOTCH = readFileSync(UI + "/app.css", "utf8").replace(/env\(safe-area-inset-(left|right)[^)]*\)/g, "59px");
+const NOTCH = readFileSync(UI + "/app.css", "utf8").replace(/env\(safe-area-inset-(left|right)[^)]*\)/g, "var(--notch, 59px)");
 const turned = async stand => {
   const t = await stand({ ui: "groups", mobile: true });
   await t.page.route("**/app.css", route => route.fulfill({ contentType: "text/css", body: NOTCH }));
@@ -87,6 +87,35 @@ test("the sidebar of a turned phone keeps off the notch", async ({ stand }) => {
     return [before, at("#composer.ghost #cbar")];
   });
   expect(places[1]).toEqual(places[0]);
+});
+
+test("the notch comes after the turn beside a sidebar of a saved width", async ({ stand }) => {
+  const t = await turned(stand);
+  fill(t); await t.reload(); await pull(t, 380, 361);
+  const rotate = async wide => {
+    await t.page.setViewportSize(wide ? { width: 852, height: 393 } : { width: 393, height: 852 });
+    await t.frames();
+    await t.page.evaluate(wide => document.documentElement.style.setProperty("--notch", wide ? "59px" : "0px"), wide);
+    await t.frames();
+  };
+  for(const wide of [false, true, false, true, false]){
+    await rotate(wide);
+    expect(await t.page.evaluate(() => rest())).toBe(0);
+  }
+  await t.readAt(.4);
+  const [word, top] = await t.page.evaluate(() => firstWord());
+  await rotate(true);
+  expect(Math.abs(await t.page.evaluate(word => wordAt(word), word) - top)).toBeLessThanOrEqual(1);
+  await t.page.evaluate(() => {
+    const log = document.getElementById("log");
+    wheelTo(log.scrollHeight - log.clientHeight - 150);
+  });
+  await t.wait(350);
+  const before = await t.page.evaluate(() => firstWord());
+  await rotate(false);
+  expect(await t.page.evaluate(() => rest())).toBe(0);
+  await rotate(true);
+  expect(await t.page.evaluate(() => [firstWord(), rest()])).toEqual([before, 150]);
 });
 
 // When a phone is turned, the sidebar is in its place at once or not there at all, and so is the text beside it.

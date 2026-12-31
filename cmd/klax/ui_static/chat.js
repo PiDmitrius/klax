@@ -119,10 +119,12 @@ export class Chat {
     window.addEventListener("pageshow", () => this.resetMobileComposerFocus());
     this.bindNavigation(log);
     this.initReadTouch(log);
-    ({clientWidth: this.width, clientHeight: this.height} = log);
+    this.width = this.col.clientWidth;
+    this.height = this.viewport.clientHeight;
     log.addEventListener("scroll", () => {
-      // The observer below has not followed yet. A shorter log hides the end of the chat until then.
-      if(log.clientWidth !== this.width || this.stick && !this.gestureItems && log.clientHeight < this.height) return;
+      // The browser can scroll to fit the new size before the observer restores the line or the end.
+      if(this.col.clientWidth !== this.width ||
+         !this.gestureItems && (this.stick || this.rest) && this.viewport.clientHeight !== this.height) return;
       if(log.scrollTop !== this.rest?.top) this.seekRest();
       if(!this.sessions.of(this.active).loaded) return;
       if(this.bottomJumpFrame) return;
@@ -153,7 +155,13 @@ export class Chat {
       this.unreadTarget()?.scrollIntoView({ block: "start", behavior: "smooth" });
     });
     const resized = () => { this.sampleRead(); this.scheduleReadProgress(); };
-    new ResizeObserver(() => { this.follow(); resized(); }).observe(log);
+    const observer = new ResizeObserver(entries => {
+      if(this.col.clientWidth === this.width && !entries.some(e => e.target === log)) return;
+      this.follow();
+      resized();
+    });
+    observer.observe(log);
+    observer.observe(this.col);
     window.visualViewport?.addEventListener("resize", resized);
     window.visualViewport?.addEventListener("scroll", resized);
   }
@@ -584,13 +592,14 @@ export class Chat {
     this.rest = Object.assign(rest, {top: this.log.scrollTop});
   }
 
-  // follow keeps the chat at its end or at its line when the log has got another size. In another width the text has
-  // already wrapped anew, and only `rest` knows the line.
+  // The text can wrap at another width or the end come into sight on a taller screen. Only `rest` knows the line.
   follow(){
-    const {log, rest} = this, rewrapped = log.clientWidth !== this.width;
-    ({clientWidth: this.width, clientHeight: this.height} = log);
+    const {rest} = this, width = this.col.clientWidth, height = this.viewport.clientHeight;
+    const changed = width !== this.width || height !== this.height;
+    this.width = width;
+    this.height = height;
     if(this.slide || this.shownSession !== this.active) return;
-    if(rewrapped && rest) this.returnTo(rest);
+    if(changed && rest) this.returnTo(rest);
     else if(this.stick && (!rest || !this.atBottom())) this.stickToBottom();
     else this.toggleToBottom();
   }
@@ -671,6 +680,7 @@ export class Chat {
     const from = seen();
     stop();
     if(turned) return arrive(() => this.follow());
+    this.seekRest(); // the text goes with the composer and settles at another line
     const hold = this.heldPlace("bottom");
     lay(margins, hold);
     const to = seen(), scrolled = log.scrollTop;

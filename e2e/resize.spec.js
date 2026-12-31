@@ -66,15 +66,20 @@ for(const [ui, mobile] of [["classic"], ["groups"], ["groups", true]]) test(`a c
   expect(await rest(), "and one in the middle does not come there").toBeGreaterThan(1000);
 });
 
-test("a line near the end goes to the end on a higher screen and comes back", async ({ stand }) => {
-  const t = await stand({ ui: "groups", mobile: true });
-  fill(t, "Layout"); await t.reload(); await resize(t, 852, 393);
-  await t.page.evaluate(() => wheelTo(document.getElementById("log").scrollTop - 150)); await t.wait(400);
+for(const [what, ui, mobile, from, to, back] of [
+  ["a phone", "groups", true, [852, 393], [393, 852], 150],
+  ["a tablet", "classic", true, [1366, 1024], [1024, 1366], 150],
+  ["a taller window", "groups", false, [1400, 700], [1400, 1000], 150],
+  ["the header fits in the margin", "groups", false, [1400, 700], [1900, 700], 25],
+]) test(`a line near the end goes to the end and comes back: ${what}`, async ({ stand }) => {
+  const t = await stand({ ui, mobile });
+  fill(t, "Layout"); await t.reload(); await resize(t, ...from);
+  await t.page.evaluate(back => wheelTo(document.getElementById("log").scrollTop - back), back); await t.wait(400);
   const before = await t.page.evaluate(() => firstWord());
-  await resize(t, 393, 852);
+  await resize(t, ...to);
   expect(await t.page.evaluate(() => rest())).toBe(0);
-  await resize(t, 852, 393);
-  expect(await t.page.evaluate(() => [firstWord(), rest()])).toEqual([before, 150]);
+  await resize(t, ...from);
+  expect(await t.page.evaluate(() => [firstWord(), rest()])).toEqual([before, back]);
 });
 
 test("a session left at another width opens at the same line, one left at its end at the end", async ({ stand }) => {
