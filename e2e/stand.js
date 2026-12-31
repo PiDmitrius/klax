@@ -208,11 +208,15 @@ class Stand {
 
   order(){ return { tabs: this.sessions.map(s => s.klax_id) }; }
 
-  #deliver(events){
+  #takePoll(){
     clearTimeout(this.#idle);
     const route = this.#changes;
     this.#changes = null; this.#next = Promise.withResolvers();
-    return route.fulfill({ json: { at: this.cursor, events } }).catch(() => {}); // the page may be gone
+    return route;
+  }
+
+  #deliver(events){
+    return this.#takePoll().fulfill({ json: { at: this.cursor, events } }).catch(() => {}); // the page may be gone
   }
 
   // send delivers events and waits until the page has taken them.
@@ -235,10 +239,7 @@ class Stand {
   // resync tells the page that it has missed something and has to ask for everything anew.
   async resync(){
     if(!this.#changes) await this.#next.promise;
-    clearTimeout(this.#idle);
-    const route = this.#changes;
-    this.#changes = null; this.#next = Promise.withResolvers();
-    await route.fulfill({ json: { at: this.cursor, resync: true } });
+    await this.#takePoll().fulfill({ json: { at: this.cursor, resync: true } });
   }
 
   // restart is a new process of the service: it has other cursors and has just begun.
@@ -259,10 +260,7 @@ class Stand {
   async disconnect(){
     if(!this.#changes) await this.#next.promise;
     this.#offline = true;
-    clearTimeout(this.#idle);
-    const route = this.#changes;
-    this.#changes = null; this.#next = Promise.withResolvers();
-    await route.abort();
+    await this.#takePoll().abort();
   }
   connect(){
     this.#offline = false;
@@ -326,6 +324,9 @@ class Stand {
   }
 
   async reload(){
+    // Let navigation cancel the held poll. A reply during unload starts a fetch WebKit rejects.
+    if(!this.#changes) await this.#next.promise;
+    this.#takePoll();
     await this.page.reload();
     await this.page.locator(".msg").last().waitFor();
     await this.idle();

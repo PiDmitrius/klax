@@ -7,6 +7,7 @@ import { expect, test } from "./stand.js";
 // other picture and the colour of its surroundings is another one as well: smoothing and a shift of less than a pixel
 // do not count. `all` has them too. What is under the mask is left out.
 export function difference(before, after, mask){
+  if(before.equals(after)) return { all: 0, count: 0, where: "" };
   const { width: w, height: h, data: A } = PNG.sync.read(before), { data: B } = PNG.sync.read(after);
   const at = (x, y) => 4 * (Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x)));
   const around = (data, x, y, c) => { const values = []; for(let i = 0; i < 9; i++) values.push(data[at(x + i % 3 - 1, y + (i / 3 | 0) - 1) + c]); return values; };
