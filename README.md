@@ -209,11 +209,12 @@ below it.
 In the open, visible conversation, the first unread badge waits briefly for
 you to read new messages. If you keep up, the tab and browser title stay
 quiet. Switching away shows any remaining unread count immediately. So does
-opening the list on a phone or a dialog: the conversation goes on underneath, but
-nothing in it counts as read.
+opening the list on a phone or a dialog. The conversation keeps updating
+underneath while automatic reading pauses.
 
-Scrolling down to the end or pressing **↓** marks earlier messages as read,
-including any you skipped. This applies only to events already displayed in
+Select the open session again to scroll to the end and mark earlier messages
+as read, including any you skipped. Scrolling down to the end or pressing
+**↓** does the same. This applies only to events already displayed in
 the conversation when you started the gesture. Automatic scrolling and
 opening a session still follow the normal visibility rules.
 

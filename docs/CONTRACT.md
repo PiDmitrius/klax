@@ -64,10 +64,11 @@ expresses it, so an entry can be checked and can be proven stale.
    A dwell at the second edge or a manual scroll past both edges counts the event. Only
    the contiguous prefix of the loaded events advances the marker. Opening a chat loads at
    most 25 older pages to reach the unread line; unread events above them count along with
-   the first one read below. Manually reaching the bottom from above
-   or using the down arrow also counts events rendered at the start of that gesture,
-   including those above the viewport. Auto-follow, layout changes and arrivals during
-   the gesture do not qualify for this shortcut. Never advance past a running turn's
+   the first one read below. Manually reaching the bottom from above, using the
+   down arrow or selecting the open session again also counts events rendered
+   at the start of that gesture, including those above the viewport.
+   Auto-follow, layout changes and arrivals during the gesture do not qualify
+   for this shortcut. Never advance past a running turn's
    future output. A message in the queue stands past that output, so it is not unread
    while it waits. The visible chat briefly delays its first unread badge.
    The oldest remaining unread event sets the deadline. Leaving or covering the
@@ -204,7 +205,8 @@ expresses it, so an entry can be checked and can be proven stale.
     it accessible. Hiding the panel and opening the drawer are separate states, so a change
     of width does not turn one into the other. A newly selected session appears as soon as its
     history is available, even while the drawer closes. A covered chat goes on with its live
-    updates, and only its read progress waits (`Chat.setCovered` in `chat.js`).
+    updates. Automatic read progress waits (`Chat.setCovered` in `chat.js`).
+    Selecting the open session in the drawer explicitly marks it read (§6).
 
 22. **The innermost scrolling pane owns the gesture.** The browser scrolls overflowing content
     vertically in the folder panel (`#tabswrap`) and horizontally in the tab strip (`#tabs`).

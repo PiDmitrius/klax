@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-const version = "0.10.116"
+const version = "0.10.118"
 
 func main() {
 	log.SetPrefix("klax: ")

@@ -3,6 +3,41 @@ import { expect, long, test, turn } from "./stand.js";
 
 const reported = (t, timeout) => t.page.waitForRequest(r => r.url().endsWith("/api/read"), { timeout }).then(r => r.postDataJSON().read_pos);
 
+for(const [ui, mobile] of [["groups", false], ["folders", true], ["classic", false]]) test(`choosing the open session reads to the end: ${ui}`, async ({ stand }) => {
+  const t = await stand({ ui, mobile });
+  const klax_id = t.tell("Texts", [turn(1, "done", [long(8), "Last answer"])]);
+  Object.assign(t.byName("Texts"), { read_pos: "1.-1", unread: 2 });
+  await t.reload();
+  const choose = async () => { await t.openList(); await t.press(t.row("Texts")); };
+  await choose(); await t.$("#tobottom").waitFor(); await t.idle();
+  expect(Math.abs(await t.unread())).toBeLessThan(2);
+  expect(t.sent("/api/read")).toEqual([]);
+  if(ui === "classic") await t.wait(350); // two separate presses
+  await choose();
+  await expect.poll(() => t.sent("/api/read")).toEqual([{ klax_id, read_pos: "1.1" }]);
+  await expect(t.page.locator(".readline")).toHaveCount(0);
+  expect(await t.page.evaluate(() => rest())).toBeLessThanOrEqual(1);
+});
+
+for(const mobile of [false, true]) test(`a session can be marked read and left while an answer appears${mobile ? ", on a phone" : ""}`, async ({ stand }) => {
+  const t = await stand({ ui: "groups", mobile });
+  const klax_id = t.tell("Layout", [turn(1, "run", [])]);
+  t.byName("Layout").read_pos = "1.-1";
+  await t.reload(); await t.openList();
+  await t.page.evaluate(mobile => {
+    new MutationObserver((_, observer) => {
+      if(!document.querySelector(".readline")) return;
+      observer.disconnect();
+      document.querySelector(".tab.active").click();
+      if(mobile) document.querySelector("[data-module=toggle]").click();
+      document.querySelector(".tab:not(.active)").click();
+    }).observe(document.getElementById("logcol"), { childList: true, subtree: true });
+  }, mobile);
+  await t.send([{ klax_id, group: { key: "t:1", ord: "1", blocks: { start: 0, append: [{ role: "assistant", text: long(8) }] } } }]);
+  await expect.poll(() => t.sent("/api/read")).toEqual([{ klax_id, read_pos: "1.0" }]);
+  await expect(t.$(".tab.active .tname")).toHaveText("Texts");
+});
+
 test("what is read while the history comes anew is reported", async ({ stand }) => {
   const t = await stand({ ui: "classic" });
   t.tell("Layout", [turn(1, "done", ["A short answer"])]);
@@ -117,6 +152,40 @@ const alone = async (stand, options, waiting) => {
     put: (start, text) => t.send([{ klax_id, group: { key: "t:" + seq, ord: String(seq), blocks: { start, append: [{ role: "assistant", text }] } } }]),
   });
 };
+
+for(const mobile of [false, true]) test(`opening the settings by a double ${mobile ? "tap" : "click"} leaves the answer unread and in place`, async ({ stand }) => {
+  const t = await alone(stand, { ui: "classic", mobile }, 0), tab = t.row("Layout");
+  await t.put(0, long(16)); await t.line.waitFor(); await t.idle();
+  const before = await t.rest();
+  if(mobile){ await tab.tap(); await t.wait(100); await tab.tap(); }
+  else await tab.dblclick({ delay: 75 });
+  await expect(t.$("#smodal")).toBeVisible();
+  await t.page.keyboard.press("Escape"); await t.idle();
+  expect(await t.calm()).toBe(before);
+  expect(t.reads()).toEqual([]);
+});
+
+test("manual scrolling cancels a pending jump on a classic tab", async ({ stand }) => {
+  const t = await alone(stand, { ui: "classic" }, 0);
+  await t.put(0, long(16)); await t.line.waitFor(); await t.idle();
+  await t.row("Layout").click();
+  await t.readAt(.5);
+  const left = await t.rest();
+  expect(left).toBeGreaterThan(0);
+  expect(await t.calm()).toBe(left);
+  expect(t.reads()).toEqual([]);
+});
+
+for(const ui of ["groups", "classic"]) test(`an answer arriving after the press gets its own unread line: ${ui}`, async ({ stand }) => {
+  const t = await alone(stand, { ui }, 0);
+  await t.put(0, long(16)); await t.line.waitFor(); await t.idle();
+  await t.row("Layout").click();
+  await t.put(1, long(18));
+  await expect.poll(t.reads).toEqual(["7.0"]);
+  await t.calm();
+  await expect(t.$(".msg.assistant + .readline")).toBeVisible();
+  expect(t.reads()).toEqual(["7.0"]);
+});
 
 for(const mobile of [false, true]) test(`an answer is counted when it has not been read for a while${mobile ? ", on a phone" : ""}`, async ({ stand }) => {
   const t = await alone(stand, { mobile }, 0);

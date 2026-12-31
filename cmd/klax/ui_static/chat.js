@@ -42,6 +42,7 @@ export class Chat {
     this.active = "";
     this.shownSession = "";
     this.covered = false;
+    this.bottomJumpTimer = 0;
     this.bottomJumpFrame = 0;
     this.slide = null;
     this.lifting = null;
@@ -228,14 +229,29 @@ export class Chat {
     }
     this.toggleToBottom();
   }
-  jumpToBottom(){
+  // Keep the events shown at the first press while a second one could still open settings.
+  readToEnd(delay){
+    this.resetReadScroll();
+    const id = this.active, items = this.readItems;
+    const go = () => {
+      if(id !== this.active) return;
+      for(const item of items.values()) item.done = true;
+      this.jumpToBottom(null); // the scroll itself must not read later arrivals
+      // The reader may switch sessions before the drawer closes or a live update finishes.
+      if(this.advanceRead()){
+        this.dividerAfter = this.sessions.of(id).read;
+        this.commitLive(id);
+      }
+    };
+    if(delay) this.bottomJumpTimer = setTimeout(go, delay); else go();
+  }
+  jumpToBottom(items = this.readItems){
     this.releaseBottomJump();
     this.drop();
     const log = this.log;
     if(!log) return;
     const from = log.scrollTop;
     this.stick = false;
-    const items = this.readItems;
     this.readTop = from;
     const overflow = log.style.overflowY;
     log.style.overflowY = "hidden";
@@ -260,6 +276,8 @@ export class Chat {
     this.bottomJumpFrame = requestAnimationFrame(frame);
   }
   releaseBottomJump(){
+    clearTimeout(this.bottomJumpTimer);
+    this.bottomJumpTimer = 0;
     if(!this.bottomJumpFrame) return;
     cancelAnimationFrame(this.bottomJumpFrame);
     this.bottomJumpFrame = 0;
@@ -901,9 +919,16 @@ export class Chat {
   }
 
   flushReadProgress(){
-    const id = this.active, {loaded, refreshing, read: base} = this.sessions.of(id);
+    const id = this.active, {loaded, refreshing} = this.sessions.of(id);
     if(id !== this.shownSession || this.covered || !documentVisible() || !loaded || refreshing ||
        this.liveBusy || this.moving()) return;
+    const advanced = this.advanceRead();
+    const capped = this.atBottom() && this.sessions.cap(id) > 0;
+    if(advanced || capped) this.commitLive(id);
+  }
+
+  advanceRead(){
+    const id = this.active, base = this.sessions.of(id).read;
     let next = base;
     if(this.readItems.size){
       turns: for(const t of this.sessions.rows(id)){
@@ -915,12 +940,10 @@ export class Chat {
         if(t.state === "run") break; // more of its blocks may come before a later turn
       }
     }
-    if(next > base){
-      this.sessions.advance(id, next);
-      this.page.onCounts();
-    }
-    const capped = this.atBottom() && this.sessions.cap(id) > 0;
-    if(next > base || capped) this.commitLive(id);
+    if(next === base) return false;
+    this.sessions.advance(id, next);
+    this.page.onCounts();
+    return true;
   }
 
   // The session on the screen dissolves over the next one. Only its visible part is copied: laying
