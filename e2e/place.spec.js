@@ -103,6 +103,36 @@ for(const visit of [false, true]) test(`a session opened while its history comes
   expectPlace(await t.page.evaluate(() => firstWord()), before);
 });
 
+// The first upward scroll needs the older page before the button comes into sight.
+test("a scroll into trimmed history has the next screen ready", async ({ stand }) => {
+  const t = await stand(), { page } = t;
+  t.tell("Layout", Array.from({ length: 40 }, (_, i) => ({
+    ...turn(i + 1, "done", [...Array.from({ length: 8 }, (_, j) => ({ role: "tool", text: "Step " + j })), "Done"]),
+    ord: (i + 1) + "." + (10 * i),
+  })));
+  t.byName("Layout").read_pos = "40.8";
+  t.turns = 20;
+  await t.reload();
+  await page.waitForFunction(() => parseFloat(document.getElementById("more")?.style.marginTop) > 0);
+  const give = t.hold("/api/transcript");
+  const calls = [];
+  page.on("request", r => { if(new URL(r.url()).searchParams.has("to")) calls.push(r); });
+  await page.evaluate(() => wheelTo(document.getElementById("log").scrollTop - 300));
+  await t.frames(3);
+  expect(calls).toHaveLength(0);
+  const first = await page.evaluate(() => {
+    const log = document.getElementById("log"), first = document.querySelector("#logcol .turn");
+    wheelTo(log.scrollTop + below(first) + 3 * log.clientHeight);
+    return first.dataset.seq;
+  });
+  await expect.poll(() => calls.length).toBe(1);
+  const place = () => page.evaluate(id => below(document.querySelector(`.turn[data-seq="${id}"]`)), first);
+  const top = await place();
+  give();
+  await expect(page.locator("#logcol .turn").first()).not.toHaveAttribute("data-seq", first);
+  expect(Math.abs(await place() - top)).toBeLessThanOrEqual(1);
+});
+
 // A long history is cut above, and its room is kept until the messages are there again.
 for(const ui of ["groups", "classic"]) test(`the room of the cut history is never in sight: ${ui}`, async ({ stand }) => {
   const t = await stand({ ui });

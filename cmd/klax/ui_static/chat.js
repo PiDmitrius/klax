@@ -14,6 +14,7 @@ const BADGE_DELAY_MS = READ_DWELL_MS + 800;
 const SCROLL_IDLE_MS = 160;
 const BOTTOM_TOLERANCE = 2;
 const COMMIT_MS = 250;
+const HISTORY_AHEAD = 4; // screens of messages left when the next page is requested
 
 function documentVisible(){ return typeof document === "undefined" || document.visibilityState !== "hidden"; }
 
@@ -136,12 +137,8 @@ export class Chat {
         hung.top = Infinity; // the text stays where the finger leaves it
       }
       if(log.scrollTop < this.room + 300) this.dropRoom(); // before it comes in sight
-      // Auto-load older history: only while the user is scrolled UP (not `stick`) and nearing the top of
-      // what's loaded. The `!stick` guard is essential: when the whole window fits the viewport (short
-      // window / small screen) the view is simultaneously "at the bottom" (stick → Sessions.cap evicts) AND
-      // "near the top" (scrollTop small) — without it, auto-load and cap ping-pong the same page
-      // forever. loadOlder is guarded + preserves the scroll position, so this stays a smooth scroll up.
-      if(!this.stick && log.scrollTop < 300) this.sessions.loadOlder(this.active);
+      // The trimmed space is empty. Loading at the bottom would immediately trim the page again.
+      if(!this.stick && log.scrollTop < this.room + HISTORY_AHEAD * log.clientHeight) this.sessions.loadOlder(this.active);
       this.sampleRead(this.gestureItems);
       this.scheduleReadProgress();
       this.toggleToBottom();
@@ -1093,15 +1090,14 @@ export class Chat {
     else this.returnTo({hold});
   }
 
-  // outOfSight returns how many of the first `n` rows of a session its reader can do without: on the screen the ones
-  // that lie ENTIRELY above the viewport and a one-screen scrollback buffer, otherwise those above the line where the
-  // session was left.
+  // Keep one screen beyond the loading threshold to avoid refetching on every short scroll.
+  // In the background keep the row at which the reader left.
   outOfSight(klaxId, all, n){
     if(klaxId !== this.active){
       const key = this.views.get(klaxId)?.rest?.hold.key, at = key ? all.findIndex(row => rowKey(row) === key) : -1;
       return at < 0 ? n : Math.min(n, at);
     }
-    const cutoff = this.log.getBoundingClientRect().top - this.log.clientHeight;
+    const cutoff = this.log.getBoundingClientRect().top - (HISTORY_AHEAD + 1) * this.log.clientHeight;
     let rows = 0; // DOM message elements are model rows in order; skip the #more button + the divider
     for(const el of this.col.children){
       if(el.id === "more" || el.classList.contains("readline")) continue;
