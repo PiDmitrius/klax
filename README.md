@@ -549,7 +549,7 @@ ready. Every `/api/*` error has this shape:
 | `bad-range` | 416 | The requested byte range of a file is unavailable. |
 | `unauthorized` | 401 | Missing or unknown token. |
 | `forbidden` | 403 | File reference not valid for this session. |
-| `bad-request`, `invalid-nonce`, `invalid-return-on`, `empty-message` | 400 | Invalid input; nothing enqueued or created. |
+| `bad-request`, `invalid-nonce`, `invalid-return-on`, `invalid-read`, `empty-message` | 400 | Invalid input; nothing enqueued or created. |
 | `invalid-settings` | 400 | Settings rejected: invalid value or unknown option. |
 | `session-busy` | 409 | Run settings cannot change while work is running or queued. |
 | `update-running` | 409 | An installation is already running. |
@@ -627,9 +627,13 @@ klax version     print version
 
 ## Storage
 
-Session state is stored in:
+Data is stored in `~/.local/share/klax/`:
 
-- `~/.local/share/klax/sessions.json`
+- `sessions.json`: sessions with their settings and read positions
+- `sessions/<account>/<klax_id>/`: accepted messages (`queue.jsonl`), attachments and files of answers (`files/`), their links (`links.json`)
+- `models.json`, `state.json`: refreshed model catalogs, last known backend limits
+
+Answers are read from the transcripts the backends keep themselves. A backup needs both.
 
 Config is stored in:
 
@@ -693,8 +697,12 @@ that file instead.
 
 ```text
 cmd/klax/           daemon, CLI entrypoints, chat command handling
+cmd/klax/ui_static/ web UI: ES modules and styles
+e2e/                checks of the web UI in browsers
 internal/config/    config load/save and normalization
 internal/session/   session store and scope defaults
+internal/sessfiles/ durable queue, attachments and file links of a session
+internal/history/   index of backend transcripts and their normalized view
 internal/runner/    backend adapters, streaming parser, tool formatting
 internal/tg/        Telegram transport
 internal/max/       MAX transport
