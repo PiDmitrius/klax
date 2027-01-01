@@ -88,7 +88,8 @@ func TestInstallRefusesDataItCannotOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(os.Args[0], "-test.run=^TestInstallRefusesDataItCannotOpen$")
-		cmd.Env = append(os.Environ(), env+"="+data, "HOME="+home, "PATH=") // no systemctl: it would reach the real service
+		// No systemctl: it would reach the real service. What TestMain makes for the process, its exit leaves in TMPDIR.
+		cmd.Env = append(os.Environ(), env+"="+data, "HOME="+home, "PATH=", "TMPDIR="+data)
 		out, err := cmd.CombinedOutput()
 		entries, _ := os.ReadDir(home)
 		if (err == nil) != want || (len(entries) > 0) != want || strings.Contains(string(out), "klax fallback v0.10.123") == want {
