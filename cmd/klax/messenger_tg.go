@@ -31,9 +31,6 @@ func (d *daemon) openTG(token string) channel {
 			if err != nil {
 				return err
 			}
-			if err := bot.DrainUpdates(); err != nil {
-				log.Printf("warning: tg drain updates: %v", err)
-			}
 			bot.SetMyCommands(tgMenuCommands)
 			registerSelfMentionTrigger(me.Username)
 			log.Printf("[OK] Telegram bot: @%s", me.Username)

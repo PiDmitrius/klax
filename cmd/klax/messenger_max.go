@@ -1,11 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/inbound"
 	"github.com/PiDmitrius/klax/internal/max"
@@ -14,6 +16,7 @@ import (
 
 func (d *daemon) openMAX(token string) channel {
 	bot := max.New(token)
+	var account string
 	return channel{
 		Transport: bot,
 		format:    "html",
@@ -22,14 +25,16 @@ func (d *daemon) openMAX(token string) channel {
 			if err != nil {
 				return err
 			}
-			if err := bot.DrainUpdates(); err != nil {
-				log.Printf("warning: max drain updates: %v", err)
-			}
+			account = fmt.Sprintf("mx:%d", me.UserID)
+			bot.Position = cmp.Or(bot.Position, d.state.Position(account))
 			log.Printf("[OK] MAX bot: [%d] %s (@%s)", me.UserID, me.Name, me.Username)
 			return nil
 		},
 		run: func(ctx context.Context) {
-			receive(ctx, d, "mx", 0, bot.GetUpdates, func(u max.Update) (posting, bool) { return readMAX(bot, u) })
+			receive(ctx, d, "mx", 0, func(hold time.Duration) ([]max.Update, error) {
+				d.keepPosition(account, bot.Position)
+				return bot.GetUpdates(hold)
+			}, func(u max.Update) (posting, bool) { return readMAX(bot, u) })
 		},
 	}
 }

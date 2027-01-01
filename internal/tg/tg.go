@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/httpclient"
 	"github.com/PiDmitrius/klax/internal/timing"
@@ -30,27 +31,6 @@ func New(token string) *Bot {
 		token:  token,
 		client: &http.Client{Timeout: timing.RequestTimeout},
 	}
-}
-
-// DrainUpdates advances the offset past all pending updates without processing them.
-// Call once on startup to skip accumulated messages.
-func (b *Bot) DrainUpdates() error {
-	payload := map[string]interface{}{
-		"offset":  -1,
-		"timeout": 0,
-	}
-	raw, err := b.call("getUpdates", payload)
-	if err != nil {
-		return err
-	}
-	var updates []Update
-	if err := json.Unmarshal(raw, &updates); err != nil {
-		return err
-	}
-	if len(updates) > 0 {
-		b.offset = updates[len(updates)-1].UpdateID + 1
-	}
-	return nil
 }
 
 // --- Telegram types (minimal) ---
@@ -212,13 +192,14 @@ type BotCommand struct {
 	Description string `json:"description"`
 }
 
-// GetUpdates performs a single long-poll call and returns new updates.
-func (b *Bot) GetUpdates() ([]Update, error) {
+// GetUpdates returns new updates, waiting for them up to hold, and confirms the ones it returned before.
+// What has not been confirmed Telegram returns again, also to a new process.
+func (b *Bot) GetUpdates(hold time.Duration) ([]Update, error) {
 	payload := map[string]interface{}{
 		"offset":  b.offset,
-		"timeout": int(timing.PollHold.Seconds()),
+		"timeout": int(hold.Seconds()),
 	}
-	raw, err := b.callWithClient(httpclient.Poll(b.client), "getUpdates", payload)
+	raw, err := b.callWithClient(httpclient.Poll(b.client, hold), "getUpdates", payload)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +207,6 @@ func (b *Bot) GetUpdates() ([]Update, error) {
 	if err := json.Unmarshal(raw, &updates); err != nil {
 		return nil, err
 	}
-	// Advance offset so processed updates are not returned again.
 	if len(updates) > 0 {
 		b.offset = updates[len(updates)-1].UpdateID + 1
 	}
@@ -311,6 +291,9 @@ func (b *Bot) DownloadFile(fileID string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", &APIError{Platform: "tg", Code: resp.StatusCode, Description: resp.Status}
+	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, "", err

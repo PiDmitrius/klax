@@ -37,12 +37,17 @@ func fileLabel(kind, name string) string {
 }
 
 // receive feeds a messenger's updates to the daemon until ctx is cancelled; read turns one into a
-// posting, or refuses what is not a message. pause follows an empty answer of a platform that does
-// not hold the request open.
-func receive[U any](ctx context.Context, d *daemon, name string, pause time.Duration, updates func() ([]U, error), read func(U) (posting, bool)) {
+// posting, or refuses what is not a message. updates waits for new ones up to hold and confirms those
+// it returned before. pause follows an empty answer of a platform that does not hold the request open.
+//
+// What came while klax was away is confirmed as a whole before it is handled: a message that brings klax
+// down is repeated after the restart once, not for ever.
+func receive[U any](ctx context.Context, d *daemon, name string, pause time.Duration, updates func(hold time.Duration) ([]U, error), read func(U) (posting, bool)) {
+	var missed []U
+	var hold time.Duration
 	attempt := 0
 	for d.waitOutboundReady(ctx, name) && ctx.Err() == nil {
-		batch, err := updates()
+		batch, err := updates(hold)
 		if err != nil {
 			wait := retryWait(err, timing.RetryDelay(attempt))
 			attempt++
@@ -53,6 +58,12 @@ func receive[U any](ctx context.Context, d *daemon, name string, pause time.Dura
 			continue
 		}
 		attempt = 0
+		if hold == 0 {
+			if missed = append(missed, batch...); len(batch) > 0 {
+				continue
+			}
+			batch, missed, hold = missed, nil, timing.PollHold
+		}
 		for _, u := range batch {
 			if p, ok := read(u); ok {
 				d.handlePosting(p)
@@ -77,10 +88,15 @@ func (d *daemon) handlePosting(p posting) {
 		return
 	}
 	msgID := p.origin.Message.ID
+	// A message klax has not confirmed in time comes again. VK numbers every message of a group chat 0.
+	var nonce string
+	if msgID != "" && msgID != "0" {
+		nonce = p.chatID + ":" + msgID
+	}
 	allowed := slices.ContainsFunc(d.cfg.AllowedChats(), func(chat string) bool { return strings.EqualFold(chat, p.sender) })
 	if !d.isGroupChat(p.chatID) {
 		if allowed {
-			d.handleInbound(Inbound{ChatID: p.chatID, MsgID: msgID, Text: p.text, Attachments: d.fetchFiles(p), Origin: p.origin})
+			d.handleInbound(Inbound{ChatID: p.chatID, MsgID: msgID, Text: p.text, Attachments: d.fetchFiles(p), Origin: p.origin, Nonce: nonce})
 		}
 		return
 	}
@@ -104,7 +120,7 @@ func (d *daemon) handlePosting(p posting) {
 		return
 	}
 	d.ensureSession(p.chatID, d.sessionKey(p.chatID))
-	d.enqueueToSessionOrigin(p.chatID, msgID, prompt, p.text, attachments, "", "", p.origin, nil)
+	d.enqueueToSessionOrigin(p.chatID, msgID, prompt, p.text, attachments, "", nonce, p.origin, nil)
 }
 
 // fetchFiles downloads the files of a posting and tells its sender which of them could not be.
@@ -143,9 +159,7 @@ type Inbound struct {
 	// chat commands (every action is a native control), so a message that starts
 	// with "/" is just text for the agent.
 	RawMessage bool
-	// Nonce is the web UI's per-send id, echoed back in the "user" event so the
-	// sending tab skips its own optimistic echo while other tabs render it. Empty
-	// for messenger sources (every UI tab then renders their message live).
+	// Nonce names the message: a repeated one is not queued again. "" is never repeated.
 	Nonce string
 }
 

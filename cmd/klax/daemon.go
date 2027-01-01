@@ -534,6 +534,13 @@ func (d *daemon) saveState() {
 	}
 }
 
+// keepPosition saves how far the updates of an account are taken, for a messenger that does not keep it.
+func (d *daemon) keepPosition(account, position string) {
+	if err := d.state.SetPosition(account, position); err != nil {
+		log.Printf("save state: %v", err)
+	}
+}
+
 func (d *daemon) shutdown() {
 	log.Println("shutting down")
 	os.Exit(0)

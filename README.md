@@ -17,7 +17,7 @@ Messenger -> klax daemon -> agent CLI -> Messenger
 
 At a high level:
 
-1. `klax` polls enabled messengers.
+1. `klax` polls enabled messengers, first for what was sent while it was not running.
 2. It maps the incoming chat to a stored session.
 3. It starts or resumes the selected backend in that session's working directory.
 4. It streams tool activity and the final result back to the messenger.
@@ -632,7 +632,7 @@ Data is stored in `~/.local/share/klax/`:
 
 - `sessions.json`: sessions with their settings and read positions
 - `sessions/<account>/<klax_id>/`: accepted messages (`queue.jsonl`), attachments and files of answers (`files/`), their links (`links.json`)
-- `models.json`, `state.json`: refreshed model catalogs, last known backend limits
+- `models.json`, `state.json`: refreshed model catalogs, last known backend limits and the position in MAX and VK updates
 
 Answers are read from the transcripts the backends keep themselves. A backup needs both.
 

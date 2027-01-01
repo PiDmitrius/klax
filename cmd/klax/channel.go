@@ -88,9 +88,8 @@ type connection struct {
 // does not answer holds up nothing else. Used at startup and by `/transports on`, so enabling always
 // revalidates.
 //
-// Idempotent, and that is load-bearing: the handshake drains the platform's pending updates, which
-// DISCARDS them. Re-running it against a transport that is already polling would eat live messages
-// and mutate the bot's cursor underneath its own poll loop.
+// Idempotent, and that is load-bearing: a second poll loop of a transport would confirm the messages of
+// the first one and move the bot's cursor underneath it.
 func (d *daemon) connect(name string) {
 	c, ok := d.channels[name]
 	d.mu.Lock()

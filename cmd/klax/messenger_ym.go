@@ -23,9 +23,6 @@ func (d *daemon) openYM(token string) channel {
 			if err != nil {
 				return err
 			}
-			if err := bot.DrainUpdates(); err != nil {
-				log.Printf("warning: ym drain updates: %v", err)
-			}
 			registerSelfMentionTrigger(me.Login)
 			log.Printf("[OK] Yandex Messenger bot: [%s] %s", me.ID, me.Login)
 			return nil

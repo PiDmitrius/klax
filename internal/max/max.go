@@ -4,13 +4,14 @@ package max
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/httpclient"
-	"github.com/PiDmitrius/klax/internal/timing"
 	"github.com/PiDmitrius/klax/internal/transport"
 )
 
@@ -19,7 +20,8 @@ const apiBase = "https://platform-api2.max.ru"
 type Bot struct {
 	token  string
 	client *http.Client
-	marker *int64
+	// Position is where the next update is expected, "" when that is not known. MAX keeps none itself.
+	Position string
 }
 
 func New(token string) *Bot {
@@ -140,8 +142,8 @@ type Update struct {
 }
 
 type updatesResp struct {
-	Updates []Update `json:"updates"`
-	Marker  *int64   `json:"marker"`
+	Updates []Update    `json:"updates"`
+	Marker  json.Number `json:"marker"`
 }
 
 type sentMessage struct {
@@ -193,47 +195,34 @@ func (b *Bot) GetMe() (*User, error) {
 	return &u, json.NewDecoder(resp.Body).Decode(&u)
 }
 
-// GetUpdates performs a single long-poll call and returns new updates.
-func (b *Bot) GetUpdates() ([]Update, error) {
-	path := "/updates?timeout=" + strconv.Itoa(int(timing.PollHold.Seconds())) + "&types=message_created"
-	if b.marker != nil {
-		path += "&marker=" + strconv.FormatInt(*b.marker, 10)
+// GetUpdates returns the updates from Position on, waiting for them up to hold, and moves it past them.
+func (b *Bot) GetUpdates(hold time.Duration) ([]Update, error) {
+	path := "/updates?timeout=" + strconv.Itoa(int(hold.Seconds())) + "&types=message_created"
+	if b.Position != "" {
+		path += "&marker=" + b.Position
 	}
-	resp, err := b.requestWithClient(httpclient.Poll(b.client), "GET", path, nil)
+	resp, err := b.requestWithClient(httpclient.Poll(b.client, hold), "GET", path, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		data, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusBadRequest {
+			b.Position = "" // one that MAX refuses would be refused for ever
+		}
 		return nil, httpError(resp.StatusCode, "GET /updates: "+string(data))
 	}
 	var r updatesResp
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		return nil, err
 	}
-	b.marker = r.Marker
+	// Asked from no position for what is there already, MAX answers with the last update, taken or not.
+	if b.Position == "" && hold == 0 {
+		r.Updates = nil
+	}
+	b.Position = cmp.Or(r.Marker.String(), b.Position)
 	return r.Updates, nil
-}
-
-// DrainUpdates advances past all pending updates.
-func (b *Bot) DrainUpdates() error {
-	// Do a poll with timeout=0 to get current marker.
-	path := "/updates?timeout=0&types=message_created"
-	if b.marker != nil {
-		path += "&marker=" + strconv.FormatInt(*b.marker, 10)
-	}
-	resp, err := b.request("GET", path, nil)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	var r updatesResp
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return err
-	}
-	b.marker = r.Marker
-	return nil
 }
 
 // SendMessage sends a text message. For DM use userID>0, chatID=0. For group use chatID.
@@ -292,6 +281,9 @@ func (b *Bot) DownloadURL(url string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, httpError(resp.StatusCode, resp.Status)
+	}
 	return io.ReadAll(resp.Body)
 }
 
