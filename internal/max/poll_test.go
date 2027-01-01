@@ -1,6 +1,7 @@
 package max
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/PiDmitrius/klax/internal/timing"
+	"github.com/PiDmitrius/klax/internal/transport"
 )
 
 type pollTransport func(*http.Request) (*http.Response, error)
@@ -94,5 +96,24 @@ func TestDownloadURLReportsARefusal(t *testing.T) {
 	})
 	if data, err := b.DownloadURL("https://files.test/a"); err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
 		t.Fatalf("file %q, error %v", data, err)
+	}
+}
+
+// MAX refuses an edit with the status of a success.
+func TestEditMessageReportsARefusal(t *testing.T) {
+	b := New("test-token")
+	for answer, refused := range map[string]bool{
+		`{"success":true}`: false,
+		`{"success":false,"code":"not.found","message":"Resource not found"}`:   true,
+		`{"success":"false","code":"not.found","message":"Resource not found"}`: true,
+	} {
+		b.client.Transport = pollTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(answer))}, nil
+		})
+		var apiErr *transport.APIError
+		err := b.EditMessage("5", "m1", "text", "", "")
+		if (err != nil) != refused || refused && (!errors.As(err, &apiErr) || apiErr.IsRetryable() || !strings.Contains(err.Error(), "not.found")) {
+			t.Errorf("%s: %v", answer, err)
+		}
 	}
 }

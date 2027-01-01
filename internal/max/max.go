@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -142,8 +143,8 @@ type Update struct {
 }
 
 type updatesResp struct {
-	Updates []Update    `json:"updates"`
-	Marker  json.Number `json:"marker"`
+	Updates transport.Updates[Update] `json:"updates"`
+	Marker  json.Number               `json:"marker"`
 }
 
 type sentMessage struct {
@@ -302,9 +303,18 @@ func (b *Bot) EditMessage(chatID, messageID, text, replyTo, format string) error
 		return err
 	}
 	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode != 200 {
-		data, _ := io.ReadAll(resp.Body)
 		return httpError(resp.StatusCode, "PUT /messages: "+string(data))
+	}
+	var answer struct {
+		Success any `json:"success"` // false, or "false", when the edit is refused
+	}
+	if _ = json.Unmarshal(data, &answer); fmt.Sprint(answer.Success) == "false" {
+		return httpError(http.StatusBadRequest, "PUT /messages: "+string(data))
 	}
 	return nil
 }
