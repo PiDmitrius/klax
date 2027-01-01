@@ -28,7 +28,7 @@ export function initAuth(start){
     document.getElementById("app").classList.remove("active");
     if(message) message.textContent = text;
   };
-  onAuthFailure(() => {
+  const refuse = () => {
     if(invalidated) return;
     setToken("");
     if(started){
@@ -37,9 +37,11 @@ export function initAuth(start){
     } else {
       fail("Токен недействителен. Введите действующий токен.");
     }
-  });
+  };
+  onAuthFailure(refuse);
   const login = async token => {
     if(checking || started || !token) return;
+    if(/[^ -~]/.test(token)) return refuse(); // no request can carry it
     checking = true;
     button.disabled = true;
     setToken(token);

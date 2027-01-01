@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -53,7 +54,7 @@ func TestPathInRoots(t *testing.T) {
 func TestHandleFileUsesDisplayNameForDownload(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	cwd := t.TempDir()
-	src := filepath.Join(cwd, "report.md")
+	src := filepath.Join(cwd, "отчёт\u00a0№1.md")
 	if err := os.WriteFile(src, []byte("plan"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -88,11 +89,8 @@ func TestHandleFileUsesDisplayNameForDownload(t *testing.T) {
 		t.Fatalf("Cache-Control = %q, want %q", got, fileCacheControl)
 	}
 	cd := rec.Header().Get("Content-Disposition")
-	if !strings.Contains(cd, `filename="report.md"`) {
+	if kind, params, err := mime.ParseMediaType(cd); err != nil || kind != "attachment" || params["filename"] != "отчёт\u00a0№1.md" {
 		t.Fatalf("Content-Disposition = %q, want display filename", cd)
-	}
-	if strings.Contains(cd, "out-") {
-		t.Fatalf("Content-Disposition leaked durable name: %q", cd)
 	}
 	if rec.Body.String() != "plan" {
 		t.Fatalf("download body = %q", rec.Body.String())

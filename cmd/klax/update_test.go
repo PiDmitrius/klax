@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -89,5 +90,36 @@ func TestReleaseUpdateRejectsOlderDataFormatBeforeDownload(t *testing.T) {
 	res := performReleaseUpdate(context.Background(), "v0.9.0", io.Discard)
 	if probe.calls != 1 || !strings.Contains(res.Message, "download probe") {
 		t.Fatalf("a supported release did not reach the download path: %+v, requests=%d", res, probe.calls)
+	}
+}
+
+// The list takes one request, and a refusal of GitHub is told in its own words.
+func TestFetchReleases(t *testing.T) {
+	prior := apiClient
+	t.Cleanup(func() { apiClient = prior })
+	for _, tc := range []struct {
+		status           int
+		answer, tags, no string
+	}{
+		{200, `[{"tag_name":"v0.10.2"},{"tag_name":"v0.9.0"},{"tag_name":"v0.8.10"}]`, "v0.10.2 v0.9.0", ""},
+		{403, `{"message":"API rate limit exceeded"}`, "", "GitHub: API rate limit exceeded"},
+		{502, `<html>`, "", "GitHub: 502 Bad Gateway"},
+	} {
+		calls := 0
+		apiClient = &http.Client{Transport: tgInboundTransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: tc.status, Status: fmt.Sprint(tc.status, " ", http.StatusText(tc.status)), Body: io.NopCloser(strings.NewReader(tc.answer))}, nil
+		})}
+		releases, err := fetchReleases()
+		var tags []string
+		for _, r := range releases {
+			tags = append(tags, r.Tag)
+		}
+		if err == nil {
+			err = errors.New("")
+		}
+		if got := strings.Join(tags, " "); got != tc.tags || err.Error() != tc.no || calls != 1 {
+			t.Errorf("%d: releases %q, error %q after %d requests; want %q, %q", tc.status, got, err, calls, tc.tags, tc.no)
+		}
 	}
 }

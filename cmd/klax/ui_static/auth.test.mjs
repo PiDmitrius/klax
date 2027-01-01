@@ -56,6 +56,20 @@ test("an invalid saved token returns to a working login form",async()=>{
   assert.equal(h.elements.token.value,"");
 });
 
+test("a token no request can carry is refused like a wrong one",async()=>{
+  for(const token of ["пароль","a\u00e9b","a\nb"]){
+    const h=harness();
+    h.elements.token.value=token;h.elements.tokenbtn.fire("click");await tick();
+    assert.equal(h.calls.length,0);
+    assert.equal(h.elements.autherror.textContent,"Токен недействителен. Введите действующий токен.");
+    assert.equal(h.elements.tokenbtn.disabled,false);
+    assert.equal(h.store.has("klax_ui_token"),false);
+  }
+  const h=harness("",encodeURI("#login=пароль"));await tick();
+  assert.equal(h.calls.length,0);
+  assert.equal(h.store.has("klax_ui_token"),false);
+});
+
 test("login fragment replaces cached management token and is absent from requests",async()=>{
   const h=harness("manager","#login=view%2Bsecret");
   assert.equal(h.ctx.cleanedURL,"/mount/");
