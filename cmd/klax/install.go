@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,7 +69,8 @@ func runInstall() {
 	// Write restart marker if not already present (update writes it before build).
 	if readMarker() == nil {
 		if err := writeMarker("update"); err != nil {
-			log.Printf("warning: could not write restart marker: %v", err)
+			fmt.Fprintf(os.Stderr, "installed, but the service cannot be told to restart: %v\n", err)
+			os.Exit(1)
 		}
 	}
 
@@ -103,7 +103,9 @@ StartLimitIntervalSec=60
 Type=simple
 ExecStart=%s start --foreground
 Restart=always
-RestartSec=5
+RestartSec=1
+# A stop asks the daemon alone, and it waits for the running turns: a signal to their agents would cut them.
+KillMode=mixed
 # An OOM kill inside the cgroup (a runaway turn subprocess) must not take
 # down the daemon and every other session with it; systemd's default
 # OOMPolicy=stop would stop the whole unit.

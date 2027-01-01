@@ -98,6 +98,20 @@ func TestInstallRefusesDataItCannotOpen(t *testing.T) {
 	}
 }
 
+// An installed file that the service will not take up by itself is no success.
+func TestInstallFailsWhenTheServiceCannotBeToldToRestart(t *testing.T) {
+	home, data := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(data, "restart.marker", "in the way"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestInstallRefusesDataItCannotOpen$")
+	cmd.Env = append(os.Environ(), "KLAX_TEST_INSTALL_DATA="+data, "HOME="+home, "PATH=", "TMPDIR="+data)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(lastLine(string(out)), "cannot be told to restart") {
+		t.Fatalf("install without a marker: %v\n%s", err, out)
+	}
+}
+
 func TestRenderServiceUnitPlacesStartLimitInUnitSection(t *testing.T) {
 	unit := renderServiceUnit("/home/test/.local/bin/klax")
 	example, err := os.ReadFile("../../klax.service")
@@ -108,14 +122,17 @@ func TestRenderServiceUnitPlacesStartLimitInUnitSection(t *testing.T) {
 		t.Fatalf("klax.service differs from the installed unit:\n%s", unit)
 	}
 
-	want := "[Unit]\nDescription=klax — AI messaging bridge\nAfter=network.target\nStartLimitBurst=3\nStartLimitIntervalSec=60\n\n[Service]\nType=simple\nExecStart=/home/test/.local/bin/klax start --foreground\nRestart=always\nRestartSec=5\n"
+	want := "[Unit]\nDescription=klax — AI messaging bridge\nAfter=network.target\nStartLimitBurst=3\nStartLimitIntervalSec=60\n\n[Service]\nType=simple\nExecStart=/home/test/.local/bin/klax start --foreground\nRestart=always\nRestartSec=1\n"
+	if !strings.Contains(unit, "\nKillMode=mixed\n") {
+		t.Fatalf("a stop must not signal the agents of the running turns:\n%s", unit)
+	}
 	if !strings.Contains(unit, "OOMPolicy=continue") {
 		t.Fatalf("service unit must keep the daemon alive across member OOM kills:\n%s", unit)
 	}
 	if !strings.Contains(unit, want) {
 		t.Fatalf("service unit missing expected structure:\n%s", unit)
 	}
-	if strings.Contains(unit, "[Service]\nType=simple\nExecStart=/home/test/.local/bin/klax start --foreground\nRestart=always\nRestartSec=5\nStartLimitBurst=3") {
+	if strings.Contains(unit, "[Service]\nType=simple\nExecStart=/home/test/.local/bin/klax start --foreground\nRestart=always\nRestartSec=1\nStartLimitBurst=3") {
 		t.Fatalf("start limit settings must not be in [Service]:\n%s", unit)
 	}
 }

@@ -16,10 +16,7 @@ import (
 func TestModelRefreshFeedsAllSelectorsAndKeepsSelection(t *testing.T) {
 	f := readerFixture(t)
 	var err error
-	f.d.models, err = modelcatalog.Open(filepath.Join(f.dir, "models.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	f.d.models = modelcatalog.Open(filepath.Join(f.dir, "models.json"))
 	// The fake accepts control initialization only; a generation request fails the exchange.
 	bin := filepath.Join(t.TempDir(), "claude")
 	script := `#!/bin/sh
@@ -67,9 +64,9 @@ cat >/dev/null
 	if !strings.Contains(text, "/m_"+selected.alias) {
 		t.Fatal("messenger uses another catalog")
 	}
-	f.d.models, err = modelcatalog.Open(filepath.Join(f.dir, "models.json"))
-	if err != nil || f.d.modelsForBackend("claude")[0] != selected {
-		t.Fatal("restart changed catalog", err)
+	f.d.models = modelcatalog.Open(filepath.Join(f.dir, "models.json"))
+	if f.d.modelsForBackend("claude")[0] != selected {
+		t.Fatal("restart changed catalog")
 	}
 	for _, tc := range []struct {
 		body, token string
@@ -183,10 +180,7 @@ func TestModelEffortsDriveSettingsAndCommands(t *testing.T) {
 			if err = os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			f.d.models, err = modelcatalog.Open(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			f.d.models = modelcatalog.Open(path)
 			f.d.store.UpdateSession("user:test", f.klaxID, func(s *session.Session) { s.Backend = backend })
 			view, _ := f.d.uiSessionSettings("user:test", f.klaxID)
 			if len(view.Models[0].ThinkLevels) != 3 || view.Models[0].ThinkLevels[0] != "low" {
@@ -247,10 +241,7 @@ func setTestModelCatalog(t *testing.T, d *daemon, models []modelcatalog.Model) {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	d.models, err = modelcatalog.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d.models = modelcatalog.Open(path)
 }
 
 func TestModelCommandPreservesCase(t *testing.T) {

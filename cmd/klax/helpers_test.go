@@ -68,12 +68,8 @@ func newTestDaemon(t *testing.T) *daemon {
 	if err = os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	models, err := modelcatalog.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	return &daemon{
-		models:     models,
+		models:     modelcatalog.Open(path),
 		cfg:        &config.Config{DefaultBackend: "codex", DefaultCWD: "/tmp"},
 		store:      store,
 		runners:    make(map[runnerKey]*sessionRunner),

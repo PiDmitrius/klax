@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	_ "image/png"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -577,5 +578,38 @@ func TestUIErrorsAreJSON(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Error.Code != c.code || body.Error.Message == "" {
 			t.Fatalf("%s %s: %d %s, want JSON error %s", c.method, c.path, w.Code, w.Body.String(), c.code)
 		}
+	}
+}
+
+// The page comes up by itself once its address is there.
+func TestPageWaitsForItsAddress(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := taken.Addr().String()
+	d := newTestDaemon(t)
+	d.uiHub = newUIHub()
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() {
+		(&uiServer{d: d, addr: addr}).run(ctx)
+		close(ended)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	taken.Close()
+	for until := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if resp, err := http.Get("http://" + addr + "/"); err == nil {
+			resp.Body.Close()
+			break
+		} else if time.Now().After(until) {
+			t.Fatalf("the page is not served: %v", err)
+		}
+	}
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the page is served after the end")
 	}
 }

@@ -308,11 +308,13 @@ func runDaemon() {
 	if !hasConfiguredTransport(cfg) {
 		log.Fatal("no tokens configured. Run 'klax setup'.")
 	}
+	if _, err := lockData(); err != nil {
+		log.Fatal(err)
+	}
 	d, err := openDaemon(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
-	writePID()
 	log.Printf("klax %s started (pid %d)", version, os.Getpid())
 
 	// The marker distinguishes a completed install from every other kind of process start.
@@ -358,13 +360,9 @@ func openDaemon(cfg *config.Config) (*daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot load sessions: %w", err)
 	}
-	models, err := modelcatalog.Open(filepath.Join(session.StoreDir(), "models.json"))
-	if err != nil {
-		return nil, fmt.Errorf("cannot load model catalog: %w", err)
-	}
 	d := &daemon{
 		system:     newSystemState(time.Now()),
-		models:     models,
+		models:     modelcatalog.Open(filepath.Join(session.StoreDir(), "models.json")),
 		cfg:        cfg,
 		state:      session.LoadState(),
 		disabled:   make(map[string]bool),
@@ -538,7 +536,6 @@ func (d *daemon) saveState() {
 
 func (d *daemon) shutdown() {
 	log.Println("shutting down")
-	removePID()
 	os.Exit(0)
 }
 

@@ -2,12 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 
+	"github.com/PiDmitrius/klax/internal/durable"
 	"github.com/PiDmitrius/klax/internal/session"
 )
 
@@ -56,14 +60,11 @@ func writeMarker(reason string) error {
 		Version:   version,
 		Timestamp: time.Now().Unix(),
 	}
-	if err := os.MkdirAll(session.StoreDir(), 0700); err != nil {
-		return err
-	}
 	data, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(markerPath(), data, 0600)
+	return durable.WriteFile(markerPath(), data, 0600)
 }
 
 func readMarker() *restartMarker {
@@ -82,17 +83,25 @@ func removeMarker() {
 	os.Remove(markerPath())
 }
 
-// --- PID file ---
+// --- Data lock ---
 
-func pidPath() string {
-	return filepath.Join(session.StoreDir(), "klax.pid")
-}
-
-func writePID() {
-	os.MkdirAll(session.StoreDir(), 0700)
-	os.WriteFile(pidPath(), []byte(fmt.Sprintf("%d", os.Getpid())), 0600)
-}
-
-func removePID() {
-	os.Remove(pidPath())
+// lockData refuses the data to a second klax: both would run the same queue and save sessions over one
+// another. The lock is held through the returned descriptor and ends with the process.
+func lockData() (fd int, err error) {
+	dir := session.StoreDir()
+	if err := durable.MkdirAll(dir); err != nil {
+		return -1, err
+	}
+	if fd, err = syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0); err != nil {
+		return -1, err
+	}
+	err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		syscall.Close(fd)
+		return -1, fmt.Errorf("another klax is running on %s", dir)
+	}
+	if err != nil {
+		log.Printf("cannot lock %s, a second klax would not be noticed: %v", dir, err)
+	}
+	return fd, nil
 }
