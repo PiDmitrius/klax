@@ -199,9 +199,7 @@ func (m *messengerDelivery) Final(res runner.RunResult) {
 		if m.hasTransport {
 			// Deliver with chatFmt so a rich-formatted failure goes out as a Rich
 			// Message (and reuses the rich-born progress chain when present).
-			if _, err := d.syncFinalMessageChainChunks(m.chatID, m.replyTo, m.chain, finalChunks, m.chatFmt); err != nil {
-				log.Printf("final error delivery failed: %v", err)
-			}
+			d.deliverOutcome(m.chatID, m.replyTo, m.chain, finalChunks, m.chatFmt)
 		} else {
 			d.sendMessage(m.chatID, m.replyTo, strings.Join(finalChunks, "\n\n"))
 		}
@@ -235,9 +233,7 @@ func (m *messengerDelivery) Final(res runner.RunResult) {
 	}
 
 	if m.hasTransport {
-		if _, err := d.syncFinalMessageChainChunks(m.chatID, m.replyTo, m.chain, finalChunks, m.chatFmt); err != nil {
-			log.Printf("final delivery failed: %v", err)
-		}
+		d.deliverOutcome(m.chatID, m.replyTo, m.chain, finalChunks, m.chatFmt)
 	}
 }
 

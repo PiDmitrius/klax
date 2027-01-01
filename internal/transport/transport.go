@@ -32,6 +32,9 @@ func (e *APIError) IsRetryable() bool {
 	if e.RetryAfter > 0 {
 		return true
 	}
+	if e.Platform == "vk" { // its codes are not HTTP statuses: both of these ask to come back later
+		return e.Code == 1 || e.Code == 10
+	}
 	// 429 = rate limit, 5xx = server errors
 	return e.Code == 429 || e.Code >= 500
 }

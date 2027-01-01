@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -626,5 +628,94 @@ func TestRetryWaitHonorsPlatformDelay(t *testing.T) {
 	}
 	if got := retryWait(errors.New("offline"), 625*time.Millisecond); got != 625*time.Millisecond {
 		t.Fatalf("network retry delay: %v", got)
+	}
+}
+
+// pickyTransport refuses to edit one message and is out of reach while down is set.
+type pickyTransport struct {
+	mu   sync.Mutex
+	gone string
+	down bool
+	log  []string
+	lost []string // what it was asked while down
+}
+
+func (p *pickyTransport) do(op string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.down {
+		p.lost = append(p.lost, op)
+		return "", errors.New("network is unreachable")
+	}
+	if p.gone != "" && strings.HasPrefix(op, "edit "+p.gone) {
+		return "", &transport.APIError{Platform: "tg", Code: 400, Description: "Bad Request: message to edit not found"}
+	}
+	p.log = append(p.log, op)
+	return fmt.Sprintf("m%d", len(p.log)), nil
+}
+
+func (p *pickyTransport) SendMessage(_, text, replyTo, _ string) error {
+	_, err := p.do("send " + text + " to " + replyTo)
+	return err
+}
+
+func (p *pickyTransport) SendMessageReturnID(_, text, replyTo, _ string) (string, error) {
+	return p.do("send " + text + " to " + replyTo)
+}
+
+func (p *pickyTransport) EditMessage(_, id, text, _, _ string) error {
+	_, err := p.do("edit " + id + " " + text)
+	return err
+}
+
+func (p *pickyTransport) told() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return strings.Join(p.log, "|")
+}
+
+// A message that was deleted in the chat is replaced, and the turn goes on in the new one.
+func TestAnswerReplacesAMessageThatCannotBeEdited(t *testing.T) {
+	tp := &pickyTransport{gone: "progress"}
+	d := newTestDeliveryDaemon(tp)
+	chain := newMessageChain("progress", "second")
+	for _, text := range []string{"step", "answer"} {
+		var err error
+		if chain, err = d.syncMessageChainChunks(context.Background(), "tg:1", "question", chain, []string{text, text + " 2"}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := tp.told(), "send step to question|edit second step 2|edit m1 answer|edit second answer 2"; got != want {
+		t.Fatalf("messenger was told %q, want %q", got, want)
+	}
+}
+
+// A messenger that is out of reach gets the answer once it is back; the session does not wait for it.
+func TestAnswerArrivesAfterAnOutage(t *testing.T) {
+	saved := sendTimeout
+	sendTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { sendTimeout = saved })
+	tp := &pickyTransport{down: true}
+	d := newTestDeliveryDaemon(tp)
+	if _, err := d.syncMessageChainChunks(context.Background(), "tg:1", "question", newMessageChain("progress"), []string{"step"}, ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("progress during the outage: %v", err)
+	}
+	soon(t, func() {
+		d.deliverOutcome("tg:1", "question", newMessageChain("progress"), []string{"answer", "the rest"}, "html")
+	})
+	time.Sleep(5 * sendTimeout)
+	tp.mu.Lock()
+	tp.down = false
+	tp.mu.Unlock()
+	want := "edit progress answer|send the rest to "
+	for until := time.Now().Add(5 * time.Second); tp.told() != want; time.Sleep(time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("messenger was told %q, want %q", tp.told(), want)
+		}
+	}
+	for _, op := range tp.lost {
+		if !strings.HasPrefix(op, "edit progress ") {
+			t.Fatalf("an outage is no refusal, yet the chat was to read %q", op)
+		}
 	}
 }
