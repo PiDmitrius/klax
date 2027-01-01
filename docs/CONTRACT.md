@@ -24,10 +24,10 @@ expresses it, so an entry can be checked and can be proven stale.
    `turnErrorReason` (`cmd/klax/error_reason.go`) maps a run failure onto the fixed set of reasons
    stored in the queue, and `turnErrText` there words them for the page and the messengers alike. A
    backend that exits with a failure or is killed has given no answer unless a successful `result` was
-   its last word (`Run`, `internal/runner/runner.go`). The exact message lives only in the backend's own transcript and is parsed
-   in one place per backend (`runner.ParseCodexTerminalError` for codex). Forbidden: persisting a
-   copy of the message into the queue, and forbidden: a second formatter for it — the messenger and
-   the reconstructed UI render the same parse.
+   its last word (`Run`, `internal/runner/runner.go`). The exact message lives only in the backend's
+   own transcript and is parsed in one place per backend (`runner.ParseCodexTerminalError` for codex).
+   Forbidden: persisting a copy of the message into the queue, and forbidden: a second formatter for
+   it — the messenger and the reconstructed UI render the same parse.
 
 ## Delivery
 
