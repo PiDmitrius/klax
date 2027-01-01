@@ -537,7 +537,7 @@ func alignUTF8Cut(text string, cut int) int {
 
 // --- Retry logic ---
 
-const sendTimeout = 2 * time.Minute
+var sendTimeout = 2 * time.Minute // a var so tests can shrink it
 
 func withDeliveryTimeout(parent context.Context) (context.Context, context.CancelFunc) {
 	if deadline, ok := parent.Deadline(); ok && time.Until(deadline) <= sendTimeout {
@@ -871,9 +871,14 @@ func (d *daemon) syncMessageChainChunks(ctx context.Context, fullChatID, replyTo
 			if err == nil {
 				chain.msgs[cacheKey] = cacheVal
 			}
-		} else {
+			var refused *transport.APIError
+			if errors.As(err, &refused) {
+				chain.ids[i] = "" // deleted in the chat, or no longer editable: a new message takes its place
+			}
+		}
+		if i >= len(chain.ids) || chain.ids[i] == "" {
 			chunkReplyTo := ""
-			if len(chain.ids) == 0 {
+			if i == 0 {
 				chunkReplyTo = chain.anchorReplyTo
 			} else if chain.anchorReplyTo != "" && d.chatActivity(fullChatID) != chain.lastCreateActivity {
 				chunkReplyTo = chain.anchorReplyTo
@@ -887,7 +892,11 @@ func (d *daemon) syncMessageChainChunks(ctx context.Context, fullChatID, replyTo
 			})
 			err = sendErr
 			if err == nil {
-				chain.ids = append(chain.ids, res.messageID)
+				if i < len(chain.ids) {
+					chain.ids[i] = res.messageID
+				} else {
+					chain.ids = append(chain.ids, res.messageID)
+				}
 				chain.msgs[res.messageID] = chunk + "\x00" + format
 				chain.replyTos[res.messageID] = chunkReplyTo
 				chain.lastCreateActivity = res.activity
@@ -897,7 +906,8 @@ func (d *daemon) syncMessageChainChunks(ctx context.Context, fullChatID, replyTo
 		if err != nil {
 			log.Printf("deliver error (chunk %d/%d): %v", i+1, len(chunks), err)
 			// Last resort: try to notify user about the failure.
-			if i == 0 && ctx.Err() == nil {
+			var refused *transport.APIError
+			if i == 0 && errors.As(err, &refused) {
 				notifyCtx, notifyCancel := withDeliveryTimeout(ctx)
 				_, _ = d.performTransportOp(notifyCtx, transportOp{
 					fullChatID: fullChatID,
@@ -915,6 +925,25 @@ func (d *daemon) syncFinalMessageChainChunks(fullChatID, replyTo string, chain *
 	ctx, cancel := withDeliveryTimeout(context.Background())
 	defer cancel()
 	return d.syncMessageChainChunks(ctx, fullChatID, replyTo, chain, chunks, format)
+}
+
+// deliverOutcome brings the last word of a turn to its chat. The next turn of the session waits for that no
+// longer than sendTimeout: a messenger out of reach gets it from the background, once it is back.
+func (d *daemon) deliverOutcome(fullChatID, replyTo string, chain *messageChain, chunks []string, format string) {
+	var err error
+	deliver := func() bool {
+		chain, err = d.syncFinalMessageChainChunks(fullChatID, replyTo, chain, chunks, format)
+		if err != nil {
+			log.Printf("final delivery failed: %v", err)
+		}
+		return !errors.Is(err, context.DeadlineExceeded)
+	}
+	if !deliver() {
+		go func() {
+			for !deliver() {
+			}
+		}()
+	}
 }
 
 func (d *daemon) sendMessage(chatID, replyTo, text string) {

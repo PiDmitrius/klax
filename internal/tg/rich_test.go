@@ -12,7 +12,7 @@ func TestRichMessageFromGetUpdates(t *testing.T) {
 	bot := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":[{"update_id":1,"message":{"message_id":2,"from":{"id":3},"chat":{"id":3},"rich_message":{"blocks":[{"type":"heading","size":2,"text":"Заголовок"},{"type":"paragraph","text":["Текст ",{"type":"bold","text":{"type":"italic","text":"важно"}}," и ",{"type":"url","text":"ссылка","url":"https://example.com/a(b)"}]}]}}}]}`))
 	})
-	updates, err := bot.GetUpdates()
+	updates, err := bot.GetUpdates(0)
 	if err != nil {
 		t.Fatal(err)
 	}

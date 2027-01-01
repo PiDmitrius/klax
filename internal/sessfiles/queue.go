@@ -24,8 +24,8 @@ var ErrRemoved = errors.New("sessfiles: session store removed")
 // log: append-only records reserve → enq → run → done/err, never deleted. fsync on every
 // append; reserve burns the sequence before files are written, and enq accepts the turn.
 // A turn's files are fsynced first. Replay
-// re-enqueues enq-without-run and flags run-without-terminal for transcript
-// reconciliation. `turn_seq` is the monotonic canonical turn id. Legacy enqueues
+// re-enqueues enq-without-run and hands over run-without-terminal to be closed as
+// interrupted. `turn_seq` is the monotonic canonical turn id. Legacy enqueues
 // may carry a prompt marker; new runs bind to physical transcript coordinates.
 
 type record struct {
@@ -240,7 +240,7 @@ func (s *Store) mark(rec record) error {
 // Replay reconstructs queue state after a restart: reenqueue = turns whose last
 // record is enq (never reached the backend → safe to re-run); recover = turns
 // whose last record is run (the backend may already have run side effects → the
-// caller reconciles against the transcript by Marker and NEVER auto-reruns).
+// caller closes them as interrupted and NEVER auto-reruns).
 // Terminal (done/err) turns are skipped. Both lists are in turn_seq order.
 func (s *Store) Replay() (reenqueue, recover []Turn, err error) {
 	s.mu.Lock()

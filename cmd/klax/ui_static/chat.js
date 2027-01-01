@@ -487,12 +487,14 @@ export class Chat {
   // drops only itself. Resolves false when the button should become usable again.
   stopTurn(klaxId, state, seq){
     if(isReadOnly() || this.active !== klaxId) return false;
-    if(state !== "enq"){ post("/api/abort", { klax_id: klaxId }).catch(()=>{}); return true; }
-    return post("/api/cancel", { klax_id: klaxId, turn_seq: seq }).then(r => {
+    const [path, body, failed] = state === "enq"
+      ? ["/api/cancel", { klax_id: klaxId, turn_seq: seq }, "Не удалось отменить сообщение"]
+      : ["/api/abort", { klax_id: klaxId }, "Остановка не подтверждена — агент может работать дальше"];
+    return post(path, body).then(r => {
       if(r.ok) return true;
-      return r.json().then(b => b.error.message).catch(() => "Не удалось отменить сообщение")
+      return r.json().then(b => b.error.message).catch(() => failed)
         .then(m => { showNotice(m, "warning"); return false; });
-    }, () => { showNotice("Не удалось отменить сообщение", "error"); return false; });
+    }, () => { showNotice(failed, "error"); return false; });
   }
 
   showTranscriptStatus(message = "", retry = false){

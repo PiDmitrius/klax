@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"slices"
 	"sync"
@@ -21,28 +23,30 @@ type Store struct {
 	updating map[string]bool
 }
 
-func Open(path string) (*Store, error) {
-	s := &Store{path: path, models: map[string][]Model{}, updating: map[string]bool{}}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return s, nil
+// Open reads the catalogs saved at path. One that cannot be read is a lost cache, which a refresh makes anew.
+func Open(path string) *Store {
+	models, err := load(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("model catalog starts empty: %v", err)
 	}
+	return &Store{path: path, models: models, updating: map[string]bool{}}
+}
+
+func load(path string) (models map[string][]Model, err error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if err = json.Unmarshal(data, &s.models); err != nil {
-		return nil, err
+	if err = json.Unmarshal(data, &models); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	adoptEfforts(data, s.models)
-	if s.models == nil {
-		s.models = map[string][]Model{}
-	}
-	for _, models := range s.models {
-		if err = validate(models); err != nil {
-			return nil, err
+	adoptEfforts(data, models)
+	for _, list := range models {
+		if err = validate(list); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
-	return s, nil
+	return models, nil
 }
 
 func (s *Store) Models(backend string) []Model {

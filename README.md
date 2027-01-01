@@ -17,7 +17,7 @@ Messenger -> klax daemon -> agent CLI -> Messenger
 
 At a high level:
 
-1. `klax` polls enabled messengers.
+1. `klax` polls enabled messengers, first for what was sent while it was not running.
 2. It maps the incoming chat to a stored session.
 3. It starts or resumes the selected backend in that session's working directory.
 4. It streams tool activity and the final result back to the messenger.
@@ -565,6 +565,7 @@ ready. Every `/api/*` error has this shape:
 | `not-queued` | 409 | The turn has already started or settled; queue cancellation cannot apply. |
 | `enqueue-failed` | 500 | Durable acceptance failed. |
 | `attachments-missing`, `run-start-failed`, `audit-start-failed` | 500 | Preparation, registration or start gate failed. |
+| `transcript-missing` | 500 | The agent no longer has this session, so it cannot go on. |
 | `result-save-failed`, `settings-save-failed` | 500 | Result or settings persistence failed. |
 | `read-save-failed`, `reorder-save-failed`, `close-save-failed`, `cancel-failed` | 500 | Read-marker, tab-order, closure or queue-cancellation persistence failed. |
 | `models-refresh-failed` | 409, 502 | The model catalog refresh is already running or failed. |
@@ -631,7 +632,7 @@ Data is stored in `~/.local/share/klax/`:
 
 - `sessions.json`: sessions with their settings and read positions
 - `sessions/<account>/<klax_id>/`: accepted messages (`queue.jsonl`), attachments and files of answers (`files/`), their links (`links.json`)
-- `models.json`, `state.json`: refreshed model catalogs, last known backend limits
+- `models.json`, `state.json`: refreshed model catalogs, last known backend limits and the position in MAX and VK updates
 
 Answers are read from the transcripts the backends keep themselves. A backup needs both.
 
@@ -673,10 +674,15 @@ The daemon watches for the restart marker, finishes the current task, notifies c
 
 - `ExecStart=%h/.local/bin/klax start --foreground`
 - `Restart=always`
-- `RestartSec=5`
+- `RestartSec=1`
+- `KillMode=mixed`
 - `OOMPolicy=continue`
 - `StartLimitBurst=3`
 - `StartLimitIntervalSec=60`
+
+`klax stop` and `klax restart` wait for the running turns, for up to systemd's stop timeout.
+Queued messages wait for the next start.
+One klax at a time works on a data directory: another one refuses to start.
 
 ### Troubleshooting
 

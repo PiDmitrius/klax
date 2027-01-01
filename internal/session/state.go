@@ -27,9 +27,10 @@ type BackendState struct {
 // State holds runtime state (not user config, not session data).
 // Stored in ~/.local/share/klax/state.json.
 type State struct {
-	mu       sync.Mutex
-	path     string
-	Backends map[string]*BackendState `json:"backends,omitempty"`
+	mu        sync.Mutex
+	path      string
+	Backends  map[string]*BackendState `json:"backends,omitempty"`
+	Positions map[string]string        `json:"positions,omitempty"` // messenger account → where its updates go on
 }
 
 func LoadState() *State {
@@ -49,11 +50,42 @@ func LoadState() *State {
 func (s *State) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.save()
+}
+
+// save is Save for a caller that holds s.mu.
+func (s *State) save() error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
 	return durable.WriteFile(s.path, data, 0600)
+}
+
+// Position returns where the updates of a messenger account go on, "" when that is not known.
+func (s *State) Position(account string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Positions[account]
+}
+
+// SetPosition saves a position that has changed.
+func (s *State) SetPosition(account, position string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.Positions[account]
+	if position == before {
+		return nil
+	}
+	if s.Positions == nil {
+		s.Positions = make(map[string]string)
+	}
+	s.Positions[account] = position
+	if err := s.save(); err != nil {
+		s.Positions[account] = before
+		return err
+	}
+	return nil
 }
 
 // backend returns the state for a backend, creating it if needed.

@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -277,29 +280,10 @@ const oldestDataRelease = "v0.9.0"
 
 func readsCurrentData(tag string) bool { return !versionLess(tag, oldestDataRelease) }
 
-// fetchReleases lists the releases that can run on the current data, newest first.
+// fetchReleases lists the newest releases that can run on the current data, newest first: one page of
+// them, more than is ever shown.
 func fetchReleases() ([]releaseInfo, error) {
-	var all []releaseInfo
-	for page := 1; page <= 10; page++ {
-		releases, err := fetchReleasePage(page)
-		if err != nil {
-			return nil, err
-		}
-		if len(releases) == 0 {
-			break
-		}
-		for _, r := range releases {
-			if readsCurrentData(r.Tag) {
-				all = append(all, r)
-			}
-		}
-	}
-	return all, nil
-}
-
-func fetchReleasePage(page int) ([]releaseInfo, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=100&page=%d", repo, page)
-	resp, err := apiClient.Get(url)
+	resp, err := apiClient.Get("https://api.github.com/repos/" + repo + "/releases?per_page=100")
 	if err != nil {
 		return nil, err
 	}
@@ -308,11 +292,16 @@ func fetchReleasePage(page int) ([]releaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode != http.StatusOK {
+		var refusal struct{ Message string }
+		json.Unmarshal(body, &refusal)
+		return nil, errors.New("GitHub: " + cmp.Or(refusal.Message, resp.Status))
+	}
 	var releases []releaseInfo
 	if err := json.Unmarshal(body, &releases); err != nil {
 		return nil, err
 	}
-	return releases, nil
+	return slices.DeleteFunc(releases, func(r releaseInfo) bool { return !readsCurrentData(r.Tag) }), nil
 }
 
 // releaseAge formats "2026-04-09T11:17:22Z" as relative time using timeAgo.

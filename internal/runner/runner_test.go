@@ -1486,3 +1486,97 @@ func TestSuppressedNarrationKeepsReplyAcrossCompactEvent(t *testing.T) {
 		t.Fatalf("final text must survive a compact progress event, got %q", res.Text)
 	}
 }
+
+// What a backend has said before it was killed or failed is narration next to the error. Only a successful
+// result with nothing after it makes an answer, whatever the exit code.
+func TestRunTellsACutAnswerFromAWholeOne(t *testing.T) {
+	const (
+		said   = `{"type":"assistant","message":{"content":[{"type":"text","text":"Checking the backup first."}]}}`
+		more   = `{"type":"assistant","message":{"content":[{"type":"text","text":"Now the second part."}]}}`
+		result = `{"type":"result","subtype":"success","is_error":false,"result":"Checking the backup first."}`
+		failed = `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found"]}`
+
+		message   = `{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"Checking the backup first."}}`
+		completed = `{"type":"turn.completed","usage":{}}`
+	)
+	claude := func(script string) Backend { return &stdinEchoBackend{script: script} }
+	codex := func(script string) Backend { return &codexStreamBackend{script: script} }
+	say := func(lines ...string) string { return "printf '%s\\n' " + shQuote(lines...) + "; " }
+	for name, tc := range map[string]struct {
+		backend Backend
+		err     string // "" when the text is the answer
+	}{
+		"killed":                        {claude(say(said) + "kill -9 $$"), "signal: killed"},
+		"exit code":                     {claude(say(said) + "exit 143"), "exit status 143"},
+		"exit code with a reason":       {claude(say(said) + "echo no space left >&2; exit 1"), "claude: no space left"},
+		"failed result without a text":  {claude(say(said, failed) + "exit 1"), "claude: No conversation found"},
+		"killed after the next message": {claude(say(said, result, more) + "kill -9 $$"), "signal: killed"},
+		"bad exit after the result":     {claude(say(said, result) + "exit 1"), ""},
+		"clean exit without a result":   {claude(say(said)), ""},
+		"codex killed":                  {codex(say(message) + "kill -9 $$"), "signal: killed"},
+		"codex bad exit after the turn": {codex(say(message, completed) + "exit 1"), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := &progressRecorder{}
+			res := New().Run(context.Background(), tc.backend, RunOptions{}, rec.callback())
+			told := strings.Join(rec.narrationTexts(), "|")
+			if tc.err == "" {
+				if res.Error != nil || res.Text != "Checking the backup first." || told != "" {
+					t.Fatalf("whole answer: text %q, narration %q, error %v", res.Text, told, res.Error)
+				}
+				return
+			}
+			if res.Error == nil || !strings.Contains(res.Error.Error(), tc.err) || res.Text != "" {
+				t.Fatalf("cut answer: text %q, error %v, want %q", res.Text, res.Error, tc.err)
+			}
+			if !strings.HasPrefix(told, "Checking the backup first.") {
+				t.Fatalf("narration next to the error = %q", told)
+			}
+		})
+	}
+}
+
+// A process the backend has left behind holds its output open, and the run ends all the same.
+func TestRunDoesNotWaitForAProcessLeftBehind(t *testing.T) {
+	saved := outputGrace
+	outputGrace = 200 * time.Millisecond
+	defer func() { outputGrace = saved }()
+	for name, left := range map[string]string{
+		"both outputs": "setsid sleep 20 & ",
+		"stderr only":  "setsid sleep 20 >/dev/null & ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pid := filepath.Join(t.TempDir(), "pid")
+			b := &scriptBackend{shellCmd: left + "echo $! >" + pid + "; echo answer", parseAsIntermediate: true}
+			t.Cleanup(func() {
+				data, _ := os.ReadFile(pid)
+				if n, _ := strconv.Atoi(strings.TrimSpace(string(data))); n > 0 {
+					_ = syscall.Kill(n, syscall.SIGKILL)
+				}
+			})
+			started := time.Now()
+			res := New().Run(context.Background(), b, RunOptions{}, nil)
+			if res.Error != nil || res.Text != "answer" {
+				t.Fatalf("result = %+v", res)
+			}
+			if took := time.Since(started); took > 10*time.Second {
+				t.Fatalf("the run took %v", took)
+			}
+		})
+	}
+}
+
+func TestRunNamesWhatItCannotStart(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "gone")
+	res := New().Run(context.Background(), &ClaudeBackend{}, RunOptions{CWD: gone}, nil)
+	if !errors.Is(res.Error, ErrNoWorkDir) || !strings.Contains(res.Error.Error(), gone) {
+		t.Fatalf("missing directory: %v", res.Error)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	for _, b := range []Backend{&ClaudeBackend{}, &CodexBackend{}} {
+		if res := New().Run(context.Background(), b, RunOptions{}, nil); !errors.Is(res.Error, ErrNotInstalled) {
+			t.Fatalf("%s is not installed: %v", b.Name(), res.Error)
+		}
+	}
+}

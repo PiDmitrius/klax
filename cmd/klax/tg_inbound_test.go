@@ -36,12 +36,16 @@ func TestTelegramRichMessageIsAccepted(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var notices []string
+			polls := 0
 			transport := tgInboundTransport(func(r *http.Request) (*http.Response, error) {
 				var body string
 				switch r.URL.Path {
 				case "/bottest-token/getUpdates":
-					cancel() // One batch, then leave the poll loop without a real backend/network.
 					body = `{"ok":true,"result":[{"update_id":1,"message":{"message_id":7,"from":{"id":1},"chat":{"id":1,"type":"private"},"rich_message":{"blocks":[{"type":"heading","size":2,"text":"Review"},{"type":"details","summary":"Files","blocks":[{"type":"document","document":{"file_id":"doc","file_name":"report.pdf"}}]}]}}}]}`
+					if polls++; polls > 1 {
+						cancel() // One batch, then leave the poll loop without a real backend/network.
+						body = `{"ok":true,"result":[]}`
+					}
 				case "/bottest-token/getFile":
 					var payload struct {
 						FileID string `json:"file_id"`
@@ -80,7 +84,7 @@ func TestTelegramRichMessageIsAccepted(t *testing.T) {
 			klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
 			sr := d.getRunner("tg:1", klaxID)
 			sr.processing = true
-			d.channels["tg"].run(ctx)
+			d.channels["tg"].run(ctx, "tg:7")
 			log, err := sr.store.InboundLog()
 			if err != nil || len(log) != 1 {
 				t.Fatalf("inbound log: %+v, %v", log, err)

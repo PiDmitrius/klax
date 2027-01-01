@@ -1045,3 +1045,17 @@ func TestMessengerNukeWakesAPI(t *testing.T) {
 	}
 	f.release(t, "start")
 }
+
+// A session whose transcript is gone is refused by name: the agent would start over without a memory of it.
+func TestTurnWithoutItsTranscriptIsRefused(t *testing.T) {
+	f := newAPIFixture(t, "", "", "")
+	f.d.store.UpdateSession("user:test", f.klaxID, func(s *session.Session) { s.BackendID = "0198a1b2-gone" })
+	errorResponse(t, f.send("finish", "n"), turnErrTranscriptMissing)
+	if _, err := os.Stat(filepath.Join(f.dir, "runs")); err == nil {
+		t.Fatal("the agent was started")
+	}
+	turns, err := f.d.getRunner("user:test", f.klaxID).store.InboundLog()
+	if err != nil || len(turns) != 1 || turns[0].Last != "err" || turns[0].Reason != turnErrTranscriptMissing {
+		t.Fatalf("turns = %+v, %v", turns, err)
+	}
+}

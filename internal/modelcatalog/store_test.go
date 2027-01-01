@@ -11,16 +11,13 @@ import (
 
 func TestRefreshDurableAndFailuresPreserveCatalog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "models.json")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := Open(path)
 	load := func(models []Model) func(context.Context, string) ([]Model, error) {
 		return func(context.Context, string) ([]Model, error) { return models, nil }
 	}
 	original := []Model{{Value: "old", Label: "Old", Default: true, ThinkLevels: []string{"high", "max"}}}
 	for _, backend := range []string{"codex", "claude"} {
-		if _, err = s.refresh(context.Background(), backend, load(original)); err != nil {
+		if _, err := s.refresh(context.Background(), backend, load(original)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -48,10 +45,7 @@ func TestRefreshDurableAndFailuresPreserveCatalog(t *testing.T) {
 	if !reflect.DeepEqual(s.Models("codex"), original) {
 		t.Fatal("failed save published models")
 	}
-	s, err = Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s = Open(path)
 	if !reflect.DeepEqual(s.Models("codex"), original) || !reflect.DeepEqual(s.Models("claude"), original) {
 		t.Fatal("restart lost catalogs")
 	}
@@ -67,10 +61,7 @@ func TestRefreshDurableAndFailuresPreserveCatalog(t *testing.T) {
 }
 
 func TestRefreshSerializesPerBackendWithoutBlockingReaders(t *testing.T) {
-	s, err := Open(filepath.Join(t.TempDir(), "models.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := Open(filepath.Join(t.TempDir(), "models.json"))
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
 		_, err := s.refresh(context.Background(), "codex", func(context.Context, string) ([]Model, error) {
@@ -95,10 +86,7 @@ func TestRefreshSerializesPerBackendWithoutBlockingReaders(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	reloaded, err := Open(s.path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reloaded := Open(s.path)
 	if reloaded.Models("claude")[0].Value != "chat" || reloaded.Models("codex")[0].Value != "code" {
 		t.Fatal("parallel save lost a backend")
 	}
@@ -109,11 +97,28 @@ func TestOpenAdoptsEffortsAsThinkLevels(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"codex":[{"value":"gpt-a","label":"A","efforts":["low"]}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := Open(path)
 	if got := s.Models("codex"); len(got) != 1 || len(got[0].ThinkLevels) != 1 || got[0].ThinkLevels[0] != "low" {
 		t.Fatalf("efforts must become think_levels, got %+v", got)
+	}
+}
+
+func TestOpenStartsEmptyOverABrokenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.json")
+	for _, broken := range []string{"", "null", "garbage", `{"claude":[{"value":"chat","la`, `{"claude":[]}`, `{"claude":[{"label":"nameless"}]}`} {
+		if err := os.WriteFile(path, []byte(broken), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s := Open(path)
+		if got := s.Models("claude"); len(got) != 0 {
+			t.Fatalf("%q gave models %+v", broken, got)
+		}
+		fetched := []Model{{Value: "chat", Label: "chat"}}
+		if _, err := s.refresh(context.Background(), "claude", func(context.Context, string) ([]Model, error) { return fetched, nil }); err != nil {
+			t.Fatalf("refresh over %q: %v", broken, err)
+		}
+		if got := Open(path).Models("claude"); !reflect.DeepEqual(got, fetched) {
+			t.Fatalf("after a refresh over %q: %+v", broken, got)
+		}
 	}
 }

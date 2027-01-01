@@ -17,7 +17,7 @@ type pollTransport func(*http.Request) (*http.Response, error)
 
 func (f pollTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestShortPollBudgetAndDrain(t *testing.T) {
+func TestShortPollBudget(t *testing.T) {
 	b := New("test-token")
 	budget := 10 * time.Second
 	calls := 0
@@ -29,7 +29,7 @@ func TestShortPollBudgetAndDrain(t *testing.T) {
 		if r.Header.Get("Authorization") != "OAuth test-token" {
 			t.Fatal("missing authorization")
 		}
-		if calls < 2 {
+		if calls < 1 {
 			var payload map[string]int
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Fatal(err)
@@ -41,17 +41,14 @@ func TestShortPollBudgetAndDrain(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"updates":[]}`))}, nil
 	})
-	if _, err := b.GetUpdates(); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.DrainUpdates(); err != nil {
+	if _, err := b.GetUpdates(0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.GetMe(); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 3 {
-		t.Fatalf("calls = %d, want 3", calls)
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
 	}
 }
 
@@ -246,7 +243,7 @@ func TestGetUpdatesAdvancesOffset(t *testing.T) {
 		}
 	})
 
-	updates, err := b.GetUpdates()
+	updates, err := b.GetUpdates(0)
 	if err != nil {
 		t.Fatalf("GetUpdates: %v", err)
 	}
@@ -257,7 +254,7 @@ func TestGetUpdatesAdvancesOffset(t *testing.T) {
 		t.Errorf("offset = %d, want 8 (last update_id 7 + 1)", b.offset)
 	}
 
-	if _, err := b.GetUpdates(); err != nil {
+	if _, err := b.GetUpdates(0); err != nil {
 		t.Fatalf("second GetUpdates: %v", err)
 	}
 	if b.offset != 8 {
@@ -365,7 +362,7 @@ func TestGetUpdatesUsesMaxUpdateIDNotLastElement(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"updates":[{"update_id":7},{"update_id":9},{"update_id":5}]}`))
 	})
 
-	if _, err := b.GetUpdates(); err != nil {
+	if _, err := b.GetUpdates(0); err != nil {
 		t.Fatalf("GetUpdates: %v", err)
 	}
 	if b.offset != 10 {

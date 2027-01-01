@@ -340,7 +340,11 @@ func TestErrBlockCanonicalReasons(t *testing.T) {
 		{turnErrAttachmentsMissing, "Вложения недоступны, сообщение не обработано"},
 		{turnErrRunStartFailed, "Не удалось зафиксировать запуск, сообщение не обработано"},
 		{turnErrAuditStartFailed, "Ошибка инфраструктуры аудита: запрос не был запущен"},
-		{turnErrBackendFailed, "Ошибка backend"},
+		{turnErrInterrupted, "Служба остановилась посреди хода, ответ может быть неполным"},
+		{turnErrTranscriptMissing, "Журнал этой сессии у агента не найден, продолжить её нельзя. Создайте новую"},
+		{turnErrBackendMissing, "Агент не установлен, сообщение не обработано"},
+		{turnErrCWDMissing, "Рабочий каталог сессии не найден, сообщение не обработано"},
+		{turnErrBackendFailed, "Агент остановился, не закончив ответ"},
 		{"backend failed", "backend failed"},
 	}
 	for _, tt := range tests {
@@ -428,6 +432,44 @@ func TestReadModelUsesTranscriptTerminalError(t *testing.T) {
 	}
 }
 
+// A session whose transcript is gone still shows what was asked in it, and once why there are no answers.
+func TestReadModelWithoutItsTranscript(t *testing.T) {
+	d, klaxID := newReadModelDaemon(t)
+	st := d.getRunner("user:alice", klaxID).store
+	for i, text := range []string{"first", "failed", "last", "refused"} {
+		seq, _, _, _, err := st.Enqueue(sessfiles.Incoming{ChatID: "ui:alice", Text: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text != "refused" {
+			bindReadModelTurn(t, st, seq, int64(10*i), text)
+		}
+		switch text {
+		case "failed":
+			err = st.MarkErr(seq, turnErrBackendFailed, 0)
+		case "refused":
+			err = st.MarkErr(seq, turnErrTranscriptMissing, 0)
+		default:
+			err = st.MarkDone(seq, 0)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := ""
+	for _, turn := range testRM(d, klaxID, nil, false) {
+		got += turn.Text + "(" + turn.State + ")"
+		for _, b := range turn.Blocks {
+			got += " " + b.Text
+		}
+		got += "\n"
+	}
+	missing := turnErrText(turnErrTranscriptMissing)
+	if want := "first(done)\nfailed(err) Агент остановился, не закончив ответ\nlast(done) " + missing + "\nrefused(err) " + missing + "\n"; got != want {
+		t.Fatalf("page shows\n%swant\n%s", got, want)
+	}
+}
+
 // An error row the turn recovered from is not its outcome: the durable reason decides, and an
 // abort keeps its own marker no matter what the transcript carries.
 func TestReadModelRecoveredErrorIsNotTheOutcome(t *testing.T) {
@@ -438,7 +480,7 @@ func TestReadModelRecoveredErrorIsNotTheOutcome(t *testing.T) {
 		want      string
 	}{
 		{"aborted with the error row last", turnErrAborted, false, "Прервано"},
-		{"backend failed after recovery", turnErrBackendFailed, true, "Ошибка backend"},
+		{"backend failed after recovery", turnErrBackendFailed, true, "Агент остановился, не закончив ответ"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, klaxID := newReadModelDaemon(t)

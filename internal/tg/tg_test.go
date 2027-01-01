@@ -5,16 +5,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PiDmitrius/klax/internal/timing"
 )
 
 type pollTransport func(*http.Request) (*http.Response, error)
 
 func (f pollTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestPollBudgetAndDrain(t *testing.T) {
+func TestPollBudget(t *testing.T) {
 	b := New("test-token")
 	budgets := []time.Duration{30 * time.Second, 10 * time.Second, 10 * time.Second}
 	calls := 0
@@ -41,10 +44,10 @@ func TestPollBudgetAndDrain(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
-	if _, err := b.GetUpdates(); err != nil {
+	if _, err := b.GetUpdates(timing.PollHold); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.DrainUpdates(); err != nil {
+	if _, err := b.GetUpdates(0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.GetMe(); err != nil {
@@ -69,6 +72,42 @@ func newTestBot(t *testing.T, handler http.HandlerFunc) *Bot {
 	b := New("test-token")
 	b.client = ts.Client()
 	return b
+}
+
+// The first request of a process asks for everything that has not been confirmed.
+func TestGetUpdatesConfirmsTheReturned(t *testing.T) {
+	var offsets []int
+	b := newTestBot(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload struct{ Offset int }
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		offsets = append(offsets, payload.Offset)
+		_, _ = w.Write([]byte(`{"ok":true,"result":[{"update_id":7},{"update_id":8}]}`))
+	})
+	for range 2 {
+		if updates, err := b.GetUpdates(0); err != nil || len(updates) != 2 {
+			t.Fatalf("updates %v, %v", updates, err)
+		}
+	}
+	if !slices.Equal(offsets, []int{0, 9}) {
+		t.Fatalf("asked from %v, want 0 and 9", offsets)
+	}
+}
+
+// What a file server answers with an error is not the file.
+func TestDownloadFileReportsARefusal(t *testing.T) {
+	b := New("test-token")
+	b.client.Transport = pollTransport(func(r *http.Request) (*http.Response, error) {
+		resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{"file_path":"photos/a.jpg"}}`))}
+		if strings.HasPrefix(r.URL.Path, "/file/") {
+			resp.StatusCode, resp.Status = http.StatusBadGateway, "502 Bad Gateway"
+		}
+		return resp, nil
+	})
+	if data, _, err := b.DownloadFile("f"); err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
+		t.Fatalf("file %q, error %v", data, err)
+	}
 }
 
 func TestGetMeDecodesIdentity(t *testing.T) {

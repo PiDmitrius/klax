@@ -16,10 +16,10 @@ import (
 // channel is one way to reach the daemon: a messenger or the web UI. A prefix of its own names it in
 // chat ids ("tg:123") and in the maps of the daemon.
 type channel struct {
-	transport.Transport                           // delivers what klax writes
-	format              string                    // of the text klax writes itself: "html", or "" for plain
-	hello               func() error              // whether the platform accepts the bot; nil for the web UI
-	run                 func(ctx context.Context) // receives until ctx is cancelled
+	transport.Transport                                           // delivers what klax writes
+	format              string                                    // of the text klax writes itself: "html", or "" for plain
+	hello               func() (account string, err error)        // whether the platform accepts the bot, and as whom; nil for the web UI
+	run                 func(ctx context.Context, account string) // receives until ctx is cancelled
 }
 
 // messengers are the chat platforms klax can use, in the order they are listed and connected.
@@ -52,7 +52,8 @@ func (d *daemon) openChannels() error {
 	if len(tokens) > 0 {
 		d.uiHub = newUIHub()
 		d.rebuildFileTokenIndex() // load every session's links.json so existing tokens resolve at once
-		d.channels[uiPrefix] = channel{Transport: &uiTransport{d: d}, run: (&uiServer{d: d, addr: cfg.UIListen, tokens: tokens}).run}
+		server := &uiServer{d: d, addr: cfg.UIListen, tokens: tokens}
+		d.channels[uiPrefix] = channel{Transport: &uiTransport{d: d}, run: func(ctx context.Context, _ string) { server.run(ctx) }}
 	}
 	return nil
 }
@@ -88,9 +89,8 @@ type connection struct {
 // does not answer holds up nothing else. Used at startup and by `/transports on`, so enabling always
 // revalidates.
 //
-// Idempotent, and that is load-bearing: the handshake drains the platform's pending updates, which
-// DISCARDS them. Re-running it against a transport that is already polling would eat live messages
-// and mutate the bot's cursor underneath its own poll loop.
+// Idempotent, and that is load-bearing: a second poll loop of a transport would confirm the messages of
+// the first one and move the bot's cursor underneath it.
 func (d *daemon) connect(name string) {
 	c, ok := d.channels[name]
 	d.mu.Lock()
@@ -108,9 +108,13 @@ func (d *daemon) connect(name string) {
 		if last != nil {
 			<-last.done
 		}
-		if c.hello == nil || greet(conn.ctx, name, c.hello) {
+		account, ok := "", true
+		if c.hello != nil {
+			account, ok = greet(conn.ctx, name, c.hello)
+		}
+		if ok {
 			log.Printf("poll started: %s", name)
-			c.run(conn.ctx)
+			c.run(conn.ctx, account)
 			log.Printf("poll stopped: %s", name)
 		}
 	}()
@@ -128,21 +132,21 @@ func (d *daemon) disconnect(name string) {
 
 // greet repeats a platform's handshake until it succeeds and reports whether it has. A permanent error
 // (a bad or revoked token) and the end of ctx give up.
-func greet(ctx context.Context, name string, hello func() error) bool {
+func greet(ctx context.Context, name string, hello func() (string, error)) (account string, ok bool) {
 	for attempt := 0; ctx.Err() == nil; attempt++ {
-		err := hello()
+		account, err := hello()
 		if err == nil {
-			return ctx.Err() == nil
+			return account, ctx.Err() == nil
 		}
 		if isPermanentStartupError(err) {
 			log.Printf("[FAIL] %s not connected: %v — other transports are unaffected", name, err)
-			return false
+			return "", false
 		}
 		wait := retryWait(err, timing.RetryDelay(attempt))
 		log.Printf("%s unreachable: %v (retry in %v)", name, err, wait)
 		sleepCtx(ctx, wait)
 	}
-	return false
+	return "", false
 }
 
 func isPermanentStartupError(err error) bool {

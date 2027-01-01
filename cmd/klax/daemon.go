@@ -66,7 +66,9 @@ type daemon struct {
 	runnersMu    sync.Mutex
 	mu           sync.Mutex
 	draining     bool           // stop accepting new tasks, wait for current to finish
+	stopping     bool           // draining on a signal: the time for it is limited, so the queue waits for the next start
 	drainWg      sync.WaitGroup // tracks active sessionRunners and catalog refreshes for drain
+	confirmed    sync.RWMutex   // read-locked while messages confirmed to a messenger are not stored yet
 	sendPause    map[string]time.Time
 	sendFails    map[string]int
 	chatEvents   map[string]uint64
@@ -308,11 +310,13 @@ func runDaemon() {
 	if !hasConfiguredTransport(cfg) {
 		log.Fatal("no tokens configured. Run 'klax setup'.")
 	}
+	if _, err := lockData(); err != nil {
+		log.Fatal(err)
+	}
 	d, err := openDaemon(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
-	writePID()
 	log.Printf("klax %s started (pid %d)", version, os.Getpid())
 
 	// The marker distinguishes a completed install from every other kind of process start.
@@ -358,13 +362,9 @@ func openDaemon(cfg *config.Config) (*daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot load sessions: %w", err)
 	}
-	models, err := modelcatalog.Open(filepath.Join(session.StoreDir(), "models.json"))
-	if err != nil {
-		return nil, fmt.Errorf("cannot load model catalog: %w", err)
-	}
 	d := &daemon{
 		system:     newSystemState(time.Now()),
-		models:     models,
+		models:     modelcatalog.Open(filepath.Join(session.StoreDir(), "models.json")),
 		cfg:        cfg,
 		state:      session.LoadState(),
 		disabled:   make(map[string]bool),
@@ -445,9 +445,10 @@ func startupNotice(marker *restartMarker) (kind, text string) {
 }
 
 // startDrain puts the daemon into draining mode.
-// Waits for the current task AND queued tasks to finish before shutting down.
+// Waits for the current task AND, unless it is stopping, queued tasks to finish before shutting down.
 func (d *daemon) startDrain(reason string) {
 	d.mu.Lock()
+	d.stopping = d.stopping || reason == "signal"
 	if d.draining {
 		d.mu.Unlock()
 		return
@@ -536,9 +537,16 @@ func (d *daemon) saveState() {
 	}
 }
 
+// keepPosition saves how far the updates of an account are taken, for a messenger that does not keep it.
+func (d *daemon) keepPosition(account, position string) {
+	if err := d.state.SetPosition(account, position); err != nil {
+		log.Printf("save state: %v", err)
+	}
+}
+
 func (d *daemon) shutdown() {
+	d.confirmed.Lock()
 	log.Println("shutting down")
-	removePID()
 	os.Exit(0)
 }
 
@@ -546,6 +554,12 @@ func (d *daemon) isDraining() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.draining
+}
+
+func (d *daemon) isStopping() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopping
 }
 
 func (d *daemon) bumpChatActivity(chatID string) uint64 {

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/httpclient"
 	"github.com/PiDmitrius/klax/internal/timing"
@@ -213,7 +214,7 @@ func (b *Bot) GetMe() (*SelfInfo, error) {
 }
 
 type updatesResp struct {
-	Updates []Update `json:"updates"`
+	Updates transport.Updates[Update] `json:"updates"`
 }
 
 // nextOffset returns max(update_id)+1 over the page, per the documented
@@ -231,32 +232,10 @@ func nextOffset(updates []Update) int {
 	return max + 1
 }
 
-// DrainUpdates advances the offset past all currently pending updates without
-// processing them. Call once on startup to skip accumulated messages.
-// Unlike Telegram (whose getUpdates has an offset=-1 "last update only"
-// trick), Yandex Messenger has no such shortcut: this fetches one page (up to
-// the API max) and advances past it, so a backlog deeper than that is only
-// partially skipped — acceptable for the startup-drain use case.
-func (b *Bot) DrainUpdates() error {
-	raw, err := b.do(http.MethodPost, "messages/getUpdates/", map[string]interface{}{
-		"offset": b.offset,
-		"limit":  1000,
-	})
-	if err != nil {
-		return err
-	}
-	var r updatesResp
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return err
-	}
-	if len(r.Updates) > 0 {
-		b.offset = nextOffset(r.Updates)
-	}
-	return nil
-}
-
-// GetUpdates performs a short poll; the caller paces empty responses.
-func (b *Bot) GetUpdates() ([]Update, error) {
+// GetUpdates returns new updates and confirms the ones it returned before; what has not been confirmed
+// comes again, also to a new process. Yandex Messenger has no way to wait for updates: the caller paces
+// empty responses.
+func (b *Bot) GetUpdates(time.Duration) ([]Update, error) {
 	raw, err := b.do(http.MethodPost, "messages/getUpdates/", map[string]interface{}{
 		"offset": b.offset,
 		"limit":  100,

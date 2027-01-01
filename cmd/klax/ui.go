@@ -475,9 +475,19 @@ func (s *uiServer) run(ctx context.Context) {
 	if !isLoopbackAddr(s.addr) {
 		log.Printf("ui: WARNING %q is not loopback — the bearer token travels in cleartext; keep ui_listen on 127.0.0.1 or front it with a TLS proxy", s.addr)
 	}
-	log.Printf("ui: listening on %s", s.addr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Printf("ui: server error: %v", err)
+	// The address may be taken or not there yet, like one of a VPN that comes up after klax.
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		ln, err := net.Listen("tcp", s.addr)
+		if err == nil {
+			attempt = 0
+			log.Printf("ui: listening on %s", s.addr)
+			err = srv.Serve(ln)
+		}
+		if ctx.Err() == nil {
+			wait := timing.RetryDelay(attempt)
+			log.Printf("ui: server error: %v (retry in %v)", err, wait)
+			sleepCtx(ctx, wait)
+		}
 	}
 }
 

@@ -11,6 +11,23 @@ test("✕ stops the run of the session that is open", async ({ stand }) => {
   await expect.poll(() => t.sent("/api/abort")).toEqual([{ klax_id: t.byName("Texts").klax_id }]);
 });
 
+test("✕ that has not reached klax says so and can be pressed again", async ({ stand }) => {
+  const t = await stand({ ui: "groups" }), ends = [r => r.abort(), r => r.fulfill({ status: 500, body: "{}" }), r => r.fulfill({ status: 204 })];
+  t.tell("Layout", [turn(1, "run", ["Writing"])]);
+  await t.page.route("**/api/abort", r => ends.shift()(r));
+  await t.reload();
+  const stop = t.$(".stop"), said = t.page.locator("#notifications .notify-text");
+  for(const notices of [1, 2]){
+    await stop.click();
+    await expect(said).toHaveText(Array(notices).fill("Остановка не подтверждена — агент может работать дальше"));
+    await expect(stop).toBeEnabled();
+  }
+  await stop.click();
+  await expect.poll(() => ends.length).toBe(0);
+  await expect(stop).toBeDisabled();
+  await expect(said).toHaveCount(2);
+});
+
 test("a turn that waits for its file keeps its dots but cannot be stopped", async ({ stand }) => {
   const t = await stand({ ui: "groups" });
   const klax_id = t.tell("Layout", [turn(1, "run", ["Writing"])]);

@@ -1,8 +1,8 @@
 package runner
 
 import (
+	"cmp"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -77,7 +77,7 @@ func (b *ClaudeBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 
 	bin := FindBinary("claude")
 	if bin == "" {
-		return nil, errors.New("claude not found. Install: curl -fsSL https://claude.ai/install.sh | bash")
+		return nil, fmt.Errorf("claude %w. Install: curl -fsSL https://claude.ai/install.sh | bash", ErrNotInstalled)
 	}
 
 	cmd := exec.Command(bin, args...)
@@ -99,6 +99,7 @@ type claudeStreamEvent struct {
 	Input           json.RawMessage             `json:"input,omitempty"`
 	Result          string                      `json:"result,omitempty"`
 	IsError         bool                        `json:"is_error,omitempty"`
+	Errors          []string                    `json:"errors,omitempty"` // of a failed result without a text
 	SessionID       string                      `json:"session_id,omitempty"`
 	ParentToolUseID string                      `json:"parent_tool_use_id,omitempty"` // set on subagent messages
 	Model           string                      `json:"model,omitempty"`
@@ -307,9 +308,9 @@ func (b *ClaudeBackend) ParseEvent(line []byte) ([]Event, bool) {
 	case "result":
 		var e Event
 		e.Type = EventResult
-		if ev.IsError && ev.Result != "" {
-			e.Error = ev.Result
-		} else if ev.Result != "" {
+		if ev.IsError {
+			e.Error = cmp.Or(ev.Result, strings.Join(ev.Errors, "; "), ev.Subtype)
+		} else {
 			e.Text = ev.Result
 		}
 		if u := ev.Usage; u != nil {

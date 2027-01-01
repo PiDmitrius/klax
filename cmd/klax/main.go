@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const version = "0.10.130"
+const version = "0.10.131"
 
 func main() {
 	log.SetPrefix("klax: ")

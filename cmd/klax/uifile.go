@@ -249,7 +249,7 @@ func (s *uiServer) handleFile(w http.ResponseWriter, r *http.Request) {
 			name = sessfiles.DisplayName(filepath.Base(path))
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(name))
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	}
 	http.ServeContent(&jsonErrorWriter{ResponseWriter: w}, r, filepath.Base(path), fi.ModTime(), f)
 }

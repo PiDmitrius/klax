@@ -4,6 +4,7 @@
 package vk
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/httpclient"
 	"github.com/PiDmitrius/klax/internal/timing"
@@ -28,10 +30,10 @@ type Bot struct {
 	groupID int
 	client  *http.Client
 
-	// Long Poll state
 	lpServer string
 	lpKey    string
-	lpTs     string
+	// Position is the last update taken, "" when that is not known. VK keeps none itself.
+	Position string
 }
 
 func New(token string) *Bot {
@@ -143,25 +145,20 @@ func (b *Bot) initLongPoll() error {
 	}
 	b.lpServer = lp.Server
 	b.lpKey = lp.Key
-	b.lpTs = lp.Ts
+	b.Position = cmp.Or(b.Position, lp.Ts)
 	return nil
 }
 
-// DrainUpdates initializes long poll and skips pending updates.
-func (b *Bot) DrainUpdates() error {
-	return b.initLongPoll()
-}
-
-// GetUpdates performs a single long-poll call and returns new message updates.
-func (b *Bot) GetUpdates() ([]Update, error) {
+// GetUpdates returns the updates after Position, waiting for them up to hold, and moves it past them.
+func (b *Bot) GetUpdates(hold time.Duration) ([]Update, error) {
 	if b.lpServer == "" {
 		if err := b.initLongPoll(); err != nil {
 			return nil, err
 		}
 	}
 
-	u := fmt.Sprintf("%s?act=a_check&key=%s&ts=%s&wait=%d", b.lpServer, b.lpKey, b.lpTs, int(timing.PollHold.Seconds()))
-	resp, err := httpclient.Poll(b.client).Get(u)
+	u := fmt.Sprintf("%s?act=a_check&key=%s&ts=%s&wait=%d", b.lpServer, b.lpKey, b.Position, int(hold.Seconds()))
+	resp, err := httpclient.Poll(b.client, hold).Get(u)
 	if err != nil {
 		return nil, err
 	}
@@ -169,28 +166,23 @@ func (b *Bot) GetUpdates() ([]Update, error) {
 	body, _ := io.ReadAll(resp.Body)
 
 	var lpResp struct {
-		Ts      string   `json:"ts"`
-		Updates []Update `json:"updates"`
-		Failed  int      `json:"failed"`
+		Ts      json.Number               `json:"ts"`
+		Updates transport.Updates[Update] `json:"updates"`
+		Failed  int                       `json:"failed"`
 	}
 	if err := json.Unmarshal(body, &lpResp); err != nil {
 		return nil, err
 	}
 
 	switch lpResp.Failed {
-	case 0:
-		b.lpTs = lpResp.Ts
+	case 0, 1: // 1: the updates after Position are not kept any more, those after Ts are
+		b.Position = lpResp.Ts.String()
 		return lpResp.Updates, nil
-	case 1:
-		// ts outdated, update ts
-		b.lpTs = lpResp.Ts
-		return nil, nil
-	case 2, 3:
-		// key expired or lost info, reinit
-		if err := b.initLongPoll(); err != nil {
-			return nil, err
-		}
-		return nil, nil
+	case 2: // the key has expired
+		return nil, b.initLongPoll()
+	case 3: // Position is lost as well
+		b.Position = ""
+		return nil, b.initLongPoll()
 	default:
 		return nil, fmt.Errorf("vk longpoll: unknown failed=%d", lpResp.Failed)
 	}

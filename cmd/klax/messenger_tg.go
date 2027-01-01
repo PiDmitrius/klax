@@ -26,21 +26,18 @@ func (d *daemon) openTG(token string) channel {
 	return channel{
 		Transport: bot,
 		format:    "html",
-		hello: func() error {
+		hello: func() (string, error) {
 			me, err := bot.GetMe()
 			if err != nil {
-				return err
-			}
-			if err := bot.DrainUpdates(); err != nil {
-				log.Printf("warning: tg drain updates: %v", err)
+				return "", err
 			}
 			bot.SetMyCommands(tgMenuCommands)
 			registerSelfMentionTrigger(me.Username)
 			log.Printf("[OK] Telegram bot: @%s", me.Username)
-			return nil
+			return fmt.Sprintf("tg:%d", me.ID), nil
 		},
-		run: func(ctx context.Context) {
-			receive(ctx, d, "tg", 0, bot.GetUpdates, func(u tg.Update) (posting, bool) { return readTG(bot, u) })
+		run: func(ctx context.Context, account string) {
+			receive(ctx, d, account, 0, bot.GetUpdates, func(u tg.Update) (posting, bool) { return readTG(bot, u) })
 		},
 	}
 }

@@ -42,21 +42,9 @@ type uiTurn struct {
 // turn is the user's own choice, not a failure: the same block in a neutral kind.
 func errBlock(reason string) uiBlock {
 	if reason == turnErrCancelled {
-		return uiBlock{Role: "system", Kind: "cancelled", Text: "Отменено"}
+		return uiBlock{Role: "system", Kind: "cancelled", Text: turnErrText(reason)}
 	}
-	switch reason {
-	case "", turnErrAborted:
-		reason = "Прервано"
-	case turnErrAttachmentsMissing:
-		reason = "Вложения недоступны, сообщение не обработано"
-	case turnErrRunStartFailed:
-		reason = "Не удалось зафиксировать запуск, сообщение не обработано"
-	case turnErrAuditStartFailed:
-		reason = "Ошибка инфраструктуры аудита: запрос не был запущен"
-	case turnErrBackendFailed:
-		reason = "Ошибка backend"
-	}
-	return uiBlock{Role: "error", Text: reason}
+	return uiBlock{Role: "error", Text: turnErrText(reason)}
 }
 
 func appendHookWarnings(blocks []uiBlock, failures []sessfiles.HookFailure) []uiBlock {
@@ -244,6 +232,9 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 	}
 
 	var missing []uiTurn
+	// A turn is bound to a record of the transcript: when there are no records, the transcript is gone. What
+	// klax itself holds of the session is still shown, and the last turn it answered says what has happened.
+	gone, lastBound := len(grouped) == 0, -1
 	for _, t := range queueTurns {
 		if seen[t.Seq] {
 			continue
@@ -263,11 +254,17 @@ func (d *daemon) buildReadModel(sk string, klaxID string, grouped []groupedTurn,
 			ut.Blocks = append(ut.Blocks, errBlock(t.Reason))
 			missing = append(missing, ut)
 		case "done":
-			if !t.Bound {
+			if !t.Bound || gone {
 				ut.Blocks = appendHookWarnings(ut.Blocks, t.HookFailures)
 				missing = append(missing, ut)
 			}
 		}
+		if gone && t.Bound {
+			lastBound = len(missing) - 1
+		}
+	}
+	if lastBound >= 0 {
+		missing[lastBound].Blocks = append(missing[lastBound].Blocks, errBlock(turnErrTranscriptMissing))
 	}
 	return mergeQueueOnlyTurns(turns, missing)
 }

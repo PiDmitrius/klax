@@ -345,7 +345,8 @@ be present for an error or aborted turn.
 - `code` is a stable machine-readable classification.
 - `message` is diagnostic and must not be used for grouping.
 
-Known v2 codes are `aborted`, `run-start-failed`, and `backend-failed`.
+Known v2 codes are `aborted`, `run-start-failed`, `backend-missing` (not installed), `cwd-missing`
+(no working directory), and `backend-failed`.
 `audit-start-failed` is a durable queue reason, not a `turn.finish` result code,
 because a denied start produces no finish event. Consumers display unknown
 future v2 codes as generic errors.
