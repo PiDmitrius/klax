@@ -160,7 +160,7 @@
           "required": ["stage", "code", "message"],
           "properties": {
             "stage": {"type": "string", "description": "Subsystem that produced the error. Known v2 values are klax and backend."},
-            "code": {"type": "string", "description": "Stable machine-readable error classification. Known v2 values are aborted, run-start-failed, and backend-failed; consumers treat unknown future v2 values as generic errors."},
+            "code": {"type": "string", "description": "Stable machine-readable error classification. Known v2 values are aborted, run-start-failed, backend-missing, cwd-missing, and backend-failed; consumers treat unknown future v2 values as generic errors."},
             "message": {"type": "string", "description": "Diagnostic error text."}
           }
         },

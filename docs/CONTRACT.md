@@ -16,12 +16,15 @@ expresses it, so an entry can be checked and can be proven stale.
    displayed state. Terminality is that state, and `explainedByTranscript`
    (`cmd/klax/readmodel.go`) is the only place a transcript row is allowed to stand in for the
    turn's terminal block — for the reason `backend-failed` alone, and only when the row is the
-   turn's last. Forbidden: inferring "this turn is over" from the content, role or position of a
-   backend transcript row.
+   turn's last. A `run` that klax did not live to close is closed as `interrupted` by the next start
+   (`replayDurableQueues`, `cmd/klax/queue.go`) and is not run again. Forbidden: inferring "this turn
+   is over" from the content, role or position of a backend transcript row.
 
 2. **The reason a turn failed is classified by klax; the detail text belongs to the backend.**
    `turnErrorReason` (`cmd/klax/error_reason.go`) maps a run failure onto the fixed set of reasons
-   stored in the queue. The exact message lives only in the backend's own transcript and is parsed
+   stored in the queue, and `turnErrText` there words them for the page and the messengers alike. A
+   backend that exits with a failure or is killed has given no answer unless a successful `result` was
+   its last word (`Run`, `internal/runner/runner.go`). The exact message lives only in the backend's own transcript and is parsed
    in one place per backend (`runner.ParseCodexTerminalError` for codex). Forbidden: persisting a
    copy of the message into the queue, and forbidden: a second formatter for it — the messenger and
    the reconstructed UI render the same parse.

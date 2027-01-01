@@ -3,7 +3,6 @@ package runner
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -43,7 +42,7 @@ func (b *CodexBackend) BuildCmd(opts RunOptions) (*exec.Cmd, error) {
 
 	bin := FindBinary("codex")
 	if bin == "" {
-		return nil, errors.New("codex not found. Install: curl -fsSL https://chatgpt.com/codex/install.sh | sh")
+		return nil, fmt.Errorf("codex %w. Install: curl -fsSL https://chatgpt.com/codex/install.sh | sh", ErrNotInstalled)
 	}
 
 	cmd := exec.Command(bin, args...)

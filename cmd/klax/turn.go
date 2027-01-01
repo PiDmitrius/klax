@@ -98,7 +98,11 @@ func (d *daemon) runBackend(msg queuedMsg) {
 	t.prompt = promptcanon.Canonical(prompt)
 	if err := t.prepare(); err != nil {
 		log.Printf("start run (%s/%s): %v", sk, sess.KlaxID, err)
-		t.fail(turnErrRunStartFailed)
+		code := turnErrRunStartFailed
+		if errors.Is(err, errTranscriptMissing) {
+			code = turnErrTranscriptMissing
+		}
+		t.fail(code)
 		return
 	}
 	if !t.passStartGate() {
@@ -143,6 +147,9 @@ func (t *turnRun) prepare() error {
 	var fromEvent int64
 	if t.sess.BackendID != "" {
 		_, cursor, err := history.Snapshot(name, t.sess.BackendID)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %w", errTranscriptMissing, err)
+		}
 		if err != nil {
 			return fmt.Errorf("transcript cursor: %w", err)
 		}
@@ -388,38 +395,26 @@ func (d *daemon) buildTurnPrompt(sr *sessionRunner, msg queuedMsg) (prompt, tmpD
 	return prompt, tmpDir, nil
 }
 
+// formatRunFailureChunks ends the log of a turn with why it failed. Details follow the reason unless it is
+// klax's own, which has none.
 func formatRunFailureChunks(logItems []runner.ProgressEvent, format string, err error) []string {
-	// In rich mode each trailing marker must be its own block, and the error text
+	reason := turnErrorReason(err)
+	line := "❌ " + turnErrText(reason)
+	if reason == turnErrAborted || reason == err.Error() {
+		line += "."
+	} else {
+		line += ": " + err.Error()
+	}
+	// In rich mode the trailing marker must be its own block, and the error text
 	// must be escaped so stray <, > or & don't break the rich parser.
-	mark := func(s string) string {
-		if format == "rich" {
-			return "<p>" + s + "</p>"
-		}
-		return s
+	switch format {
+	case "rich":
+		line = "<p>" + htmlEscapeLogText(line) + "</p>"
+	case "html":
+		line = htmlEscapeLogText(line)
 	}
-	errLine := func(e error) string {
-		s := fmt.Sprintf("❌ Ошибка: %v", e)
-		switch format {
-		case "rich":
-			return "<p>" + htmlEscapeLogText(s) + "</p>"
-		case "html":
-			return htmlEscapeLogText(s)
-		}
-		return s
-	}
-
-	if errors.Is(err, context.Canceled) {
-		if len(logItems) > 0 {
-			return formatLogChunks(logItems, mark("❌ Прервано."), format, maxMessageLen)
-		}
-		return splitMessage(mark("❌ Прервано."), maxMessageLen, format)
-	}
-	if err.Error() == turnErrAuditStartFailed {
-		return splitMessage(mark("❌ Ошибка инфраструктуры аудита: запрос не был запущен."), maxMessageLen, format)
-	}
-
 	if len(logItems) > 0 {
-		return formatLogChunks(logItems, errLine(err), format, maxMessageLen)
+		return formatLogChunks(logItems, line, format, maxMessageLen)
 	}
-	return splitMessage(errLine(err), maxMessageLen, format)
+	return splitMessage(line, maxMessageLen, format)
 }

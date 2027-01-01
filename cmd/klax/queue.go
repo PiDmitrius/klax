@@ -219,9 +219,8 @@ func (d *daemon) syncQueueNotices(sr *sessionRunner) {
 // replayDurableQueues runs once at startup, before transports begin polling (so the
 // session store and runner map are accessed single-threaded here). For every
 // session it re-enqueues messages that were durably accepted but never started
-// (enq without run — safe to run). A run without terminal is never auto-rerun
-// because the backend may already have written a transcript answer; the read model
-// resolves idle run records to done instead of showing a permanent spinner.
+// (enq without run — safe to run). A run without terminal is never auto-rerun, because the
+// backend may already have done its work: it is closed as interrupted.
 func (d *daemon) replayDurableQueues() {
 	var repair []bindingRepair
 	var warm []transcriptRef
@@ -239,13 +238,22 @@ func (d *daemon) replayDurableQueues() {
 				d.dropRunner(sk, sess.KlaxID)
 				continue
 			}
-			for _, t := range recovered {
-				log.Printf("durable replay: recovered run without terminal for %s/%s turn %d", sk, sess.KlaxID, t.Seq)
-			}
-			if turns, err := sr.store.InboundLog(); err != nil {
+			turns, err := sr.store.InboundLog()
+			if err != nil {
 				log.Printf("durable replay queue (%s/%s): %v", sk, sess.KlaxID, err)
-			} else {
-				repair = append(repair, bindingRepairs(sk, sess.KlaxID, turns)...)
+			}
+			repair = append(repair, bindingRepairs(sk, sess.KlaxID, turns)...)
+			for _, t := range recovered {
+				log.Printf("durable replay: interrupted turn %d of %s/%s", t.Seq, sk, sess.KlaxID)
+				if err := sr.store.MarkErr(t.Seq, turnErrInterrupted, sess.ContextWindow); err != nil {
+					log.Printf("durable replay (%s/%s): %v", sk, sess.KlaxID, err)
+					continue
+				}
+				// A chat that has since gone on to other turns needs no word about this one.
+				if later := slices.ContainsFunc(turns, func(n sessfiles.Turn) bool { return n.Seq > t.Seq && n.Last != "enq" }); !later && transportPrefix(t.ChatID) != uiPrefix {
+					format := d.answerFormat(t.ChatID)
+					go d.deliverOutcome(t.ChatID, t.MsgID, nil, formatRunFailureChunks(nil, format, errors.New(turnErrInterrupted)), format)
+				}
 			}
 			if len(reenq) == 0 {
 				d.dropRunner(sk, sess.KlaxID) // no pending work — don't keep the runner

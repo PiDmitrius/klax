@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -35,12 +36,42 @@ func TestFormatRunFailureIsTerminal(t *testing.T) {
 	}, "", errors.New("codex exited"))
 	got := strings.Join(chunks, "\n\n")
 
-	want := "`⚙️ Exec: 'true'`\n`❓ error`\n\n❌ Ошибка: codex exited"
+	want := "`⚙️ Exec: 'true'`\n`❓ error`\n\n❌ Агент остановился, не закончив ответ: codex exited"
 	if got != want {
 		t.Fatalf("unexpected failure text:\nwant: %q\ngot:  %q", want, got)
 	}
 	if strings.Contains(got, "...") {
 		t.Fatalf("terminal failure retains a working marker: %q", got)
+	}
+}
+
+// A messenger says the reason in the words of the page. Only what comes from outside klax follows it.
+func TestFormatRunFailureSpeaksLikeThePage(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		reason string
+		detail string
+	}{
+		{errors.New(turnErrAttachmentsMissing), turnErrAttachmentsMissing, ""},
+		{errors.New(turnErrRunStartFailed), turnErrRunStartFailed, ""},
+		{errTranscriptMissing, turnErrTranscriptMissing, ""},
+		{errors.New(turnErrInterrupted), turnErrInterrupted, ""},
+		{errors.New(turnErrAuditStartFailed), turnErrAuditStartFailed, ""},
+		{fmt.Errorf("claude: %w", context.Canceled), turnErrAborted, ""},
+		{fmt.Errorf("claude %w. Install: it", runner.ErrNotInstalled), turnErrBackendMissing, "claude not found. Install: it"},
+		{fmt.Errorf("/gone: %w", runner.ErrNoWorkDir), turnErrCWDMissing, "/gone: no such directory"},
+		{errors.New("claude exited: signal: killed"), turnErrBackendFailed, "claude exited: signal: killed"},
+	} {
+		if got := turnErrorReason(tc.err); got != tc.reason {
+			t.Errorf("reason of %q = %q, want %q", tc.err, got, tc.reason)
+		}
+		want := "❌ " + errBlock(tc.reason).Text + "."
+		if tc.detail != "" {
+			want = "❌ " + errBlock(tc.reason).Text + ": " + tc.detail
+		}
+		if got := strings.Join(formatRunFailureChunks(nil, "", tc.err), "|"); got != want {
+			t.Errorf("messenger text = %q, want %q", got, want)
+		}
 	}
 }
 

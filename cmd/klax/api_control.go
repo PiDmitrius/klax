@@ -40,6 +40,8 @@ func apiFailure(code string) *apiError {
 		message = "Стартовый гейт отклонил выполнение"
 	case "attachments-missing":
 		message = "Не удалось подготовить вложения"
+	case turnErrTranscriptMissing:
+		message = turnErrText(code)
 	case "result-save-failed":
 		message = "Не удалось сохранить результат хода"
 	case "enqueue-failed":

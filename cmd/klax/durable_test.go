@@ -2,9 +2,11 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PiDmitrius/klax/internal/inbound"
 	"github.com/PiDmitrius/klax/internal/sessfiles"
@@ -112,30 +114,57 @@ func TestEnqueueToSessionPersistsDurably(t *testing.T) {
 	}
 }
 
-func TestReplayDurableQueuesLeavesRecoveredRunUnchanged(t *testing.T) {
+// A turn cut by the end of klax is closed, never run again, and its messenger hears of it unless the chat has
+// gone on since.
+func TestReplayClosesInterruptedRuns(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
-	d := newTestDeliveryDaemon(&fakeTransport{})
-	d.store = newStoreWithChat("tg:1", "one")
+	tp := newStuckTransport(t)
+	tp.release()
+	d := newTestDeliveryDaemon(tp)
+	d.channels[uiPrefix] = channel{Transport: tp}
+	d.store = newStoreWithChat("user:alice", "one", "two", "three")
 	d.runners = make(map[runnerKey]*sessionRunner)
-
-	klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
-	sr := d.getRunner("tg:1", klaxID)
-	seq, _, _, _, err := sr.store.Enqueue(sessfiles.Incoming{ChatID: "tg:1", Nonce: "n", Text: "already ran"})
-	if err != nil {
-		t.Fatal(err)
+	sessions := d.store.SessionsFor("user:alice")
+	cut := func(i int, chatID string, later bool) {
+		st := d.getRunner("user:alice", sessions[i].KlaxID).store
+		for n := range map[bool]int{false: 1, true: 2}[later] {
+			seq, _, _, _, err := st.Enqueue(sessfiles.Incoming{ChatID: chatID, MsgID: fmt.Sprint(10*i + n), Text: "work"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.MarkRunMeta(seq, "", "", "", 0); err != nil {
+				t.Fatal(err)
+			}
+			if n == 1 {
+				if err := st.MarkDone(seq, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
-	if err := sr.store.MarkRunMeta(seq, "", "", "", 0); err != nil {
-		t.Fatal(err)
-	}
+	cut(0, "ui:alice", false)
+	cut(1, "tg:1", true)
+	cut(2, "tg:1", false)
 
 	d.replayDurableQueues()
 
-	log, err := sessfiles.Open("tg:1", klaxID).InboundLog()
-	if err != nil {
-		t.Fatal(err)
+	const told = "send ❌ Служба остановилась посреди хода, ответ может быть неполным."
+	tp.ops(t, told)
+	time.Sleep(50 * time.Millisecond)
+	if got := tp.ops(t, told); len(got) != 1 {
+		t.Fatalf("messenger was told %q, want the last turn of its chat only", got)
 	}
-	if len(log) != 1 || log[0].Last != "run" || log[0].Reason != "" {
-		t.Fatalf("recovered run must stay run for transcript/readmodel reconciliation: %+v", log)
+	for _, sess := range sessions {
+		log, err := sessfiles.Open("user:alice", sess.KlaxID).InboundLog()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if log[0].Last != "err" || log[0].Reason != turnErrInterrupted {
+			t.Fatalf("%s: interrupted turn = %+v", sess.Name, log[0])
+		}
+		if len(log) == 2 && log[1].Last != "done" {
+			t.Fatalf("%s: finished turn = %+v", sess.Name, log[1])
+		}
 	}
 }
 

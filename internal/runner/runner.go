@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +27,16 @@ import (
 // on its own after SIGTERM before following up with SIGKILL. Tune if backends
 // start doing meaningful cleanup on shutdown.
 const killGracePeriod = 3 * time.Second
+
+// outputGrace is how long the output of a backend that has exited is still read. A process it has left
+// behind can hold that output open for good. A var so tests can shrink it.
+var outputGrace = 5 * time.Second
+
+// A run that ends with one of these has not started its backend.
+var (
+	ErrNotInstalled = errors.New("not found")
+	ErrNoWorkDir    = errors.New("no such directory")
+)
 
 // Narration look-ahead tuning. These gate when the runner is allowed to leak
 // a partial assistant reply out as ProgressKindNarration *before* the usual
@@ -794,19 +806,30 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 		codexStartOffset = codexSessionSize(opts.SessionID)
 	}
 
-	stdout, err := cmd.StdoutPipe()
+	stdout, childStdout, err := os.Pipe() // not StdoutPipe: its reader must be done before Wait
 	if err != nil {
 		return RunResult{Error: fmt.Errorf("pipe: %w", err)}
 	}
+	defer stdout.Close()
 	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-
-	if err := cmd.Start(); err != nil {
+	cmd.Stdout, cmd.Stderr, cmd.WaitDelay = childStdout, &stderrBuf, outputGrace
+	err = cmd.Start()
+	childStdout.Close()
+	if err != nil {
+		if _, statErr := os.Stat(cmd.Dir); cmd.Dir != "" && statErr != nil {
+			return RunResult{Error: fmt.Errorf("%s: %w", cmd.Dir, ErrNoWorkDir)}
+		}
 		return RunResult{Error: fmt.Errorf("start: %w", err)}
 	}
 
 	stopWatcher := watchCancel(ctx, cmd.Process.Pid, stdout)
 	defer stopWatcher()
+	exited := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		_ = stdout.SetReadDeadline(time.Now().Add(outputGrace))
+		exited <- err
+	}()
 
 	st := &eventStream{
 		runner:    r,
@@ -819,14 +842,16 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 	readErr := st.read(stdout, backend)
 
 	// A real stdout read failure (ctx cancellation is watchCancel's) means we can no longer drain
-	// the pipe. Force the backend down so cmd.Wait() cannot hang on a child blocked writing into a
-	// now-unread pipe.
+	// the pipe. Force the backend down so that it cannot hang writing into a now-unread pipe.
 	if readErr != nil && ctx.Err() == nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = stdout.Close()
 	}
 
-	waitErr := cmd.Wait()
+	waitErr := <-exited
+	if errors.Is(waitErr, exec.ErrWaitDelay) {
+		waitErr = nil // the backend itself has exited well
+	}
 
 	if ctx.Err() != nil {
 		return st.fail(fmt.Errorf("%s: %w", backend.Name(), ctx.Err()))
@@ -864,15 +889,22 @@ func (r *Runner) Run(ctx context.Context, backend Backend, opts RunOptions, onPr
 		return st.fail(fmt.Errorf("%s: stdout read error: %w", backend.Name(), readErr))
 	}
 
+	if waitErr != nil {
+		waitErr = fmt.Errorf("%s exited: %w", backend.Name(), waitErr)
+		if stderr := strings.TrimSpace(stderrBuf.String()); stderr != "" {
+			waitErr = fmt.Errorf("%s: %s", backend.Name(), stderr)
+		}
+		// Killed or failed on its way, the backend has not given an answer, whatever it has said.
+		if !st.complete {
+			return st.fail(waitErr)
+		}
+	}
+
 	result := st.finish()
 	result.Usage.Model = cmp.Or(result.Usage.Model, codexMeta.Model)
 	result.Usage.ContextWindow = cmp.Or(result.Usage.ContextWindow, codexMeta.ContextWindow)
-	if result.Text == "" && waitErr != nil {
-		if stderr := strings.TrimSpace(stderrBuf.String()); stderr != "" {
-			result.Error = fmt.Errorf("%s: %s", backend.Name(), stderr)
-		} else {
-			result.Error = fmt.Errorf("%s exited: %w", backend.Name(), waitErr)
-		}
+	if result.Text == "" {
+		result.Error = waitErr
 	}
 	return result
 }
@@ -900,13 +932,15 @@ type eventStream struct {
 	// to avoid duplicating the tail of the answer in RunResult.Text.
 	sawText bool
 	results []string // texts of results that came without text blocks
+	// complete tells that nothing of the turn has come after a successful result.
+	complete bool
 	// err is the first failure the backend reported mid-stream (an errored `result`/error event). It
 	// is recorded but reading goes on, so the stream still drains to EOF and every run reaches the
 	// single cmd.Wait(): returning early would skip it and could orphan a backend still writing.
 	err error
 }
 
-// read handles events until the stream ends; the error is a failure to read it, not its end.
+// read handles events until the stream ends or outputGrace is over; the error is a failure to read it.
 //
 // It reads with a bufio.Reader, not a bufio.Scanner: codex can emit a single JSON event far larger
 // than any fixed scanner buffer (a file_read with big contents, a command's aggregated output). A
@@ -918,7 +952,7 @@ func (st *eventStream) read(stdout io.Reader, backend Backend) error {
 	for {
 		line, err := readEventLine(reader)
 		if len(line) == 0 && err != nil {
-			if err == io.EOF {
+			if err == io.EOF || errors.Is(err, os.ErrDeadlineExceeded) {
 				return nil
 			}
 			log.Printf("runner: %s stdout read error: %v", st.backend, err)
@@ -956,6 +990,7 @@ func (st *eventStream) handle(ev Event) {
 		}
 
 	case EventTool:
+		st.complete = false
 		st.runner.setTool(ev.Tool)
 		// A tool call is the chronological boundary between
 		// narration and what comes after. Flush pending BEFORE
@@ -966,6 +1001,7 @@ func (st *eventStream) handle(ev Event) {
 		st.pending.emitTool(ProgressEvent{Kind: ProgressKindTool, Text: tool.String(), Tool: &tool, Usage: st.usage})
 
 	case EventToolBoundary:
+		st.complete = false
 		st.runner.setTool(ToolUse{})
 		st.pending.demote()
 
@@ -973,6 +1009,7 @@ func (st *eventStream) handle(ev Event) {
 		// Codex emits one `agent_message` (intermediate) per assistant text fragment within a turn;
 		// deltas are the raw-concat token stream from --include-partial-messages. The boundary is
 		// the next tool/end-of-stream for all of them.
+		st.complete = false
 		st.runner.setTool(ToolUse{})
 		st.usage.merge(ev.Usage)
 		if st.pending.append(ev.Text, ev.Type == EventTextDelta) {
@@ -1012,6 +1049,7 @@ func (st *eventStream) handle(ev Event) {
 		// → another `result`. We let those subsequent events flow
 		// through normally; the run ends when the CLI exits and the
 		// read loop hits EOF.
+		st.complete = ev.Error == ""
 		if ev.Error != "" {
 			if st.err == nil {
 				st.err = fmt.Errorf("%s: %s", st.backend, ev.Error)

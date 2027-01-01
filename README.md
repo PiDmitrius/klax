@@ -565,6 +565,7 @@ ready. Every `/api/*` error has this shape:
 | `not-queued` | 409 | The turn has already started or settled; queue cancellation cannot apply. |
 | `enqueue-failed` | 500 | Durable acceptance failed. |
 | `attachments-missing`, `run-start-failed`, `audit-start-failed` | 500 | Preparation, registration or start gate failed. |
+| `transcript-missing` | 500 | The agent no longer has this session, so it cannot go on. |
 | `result-save-failed`, `settings-save-failed` | 500 | Result or settings persistence failed. |
 | `read-save-failed`, `reorder-save-failed`, `close-save-failed`, `cancel-failed` | 500 | Read-marker, tab-order, closure or queue-cancellation persistence failed. |
 | `models-refresh-failed` | 409, 502 | The model catalog refresh is already running or failed. |
