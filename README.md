@@ -681,6 +681,7 @@ The daemon watches for the restart marker, finishes the current task, notifies c
 - `StartLimitIntervalSec=60`
 
 `klax stop` and `klax restart` wait for the running turns, for up to systemd's stop timeout.
+Queued messages wait for the next start.
 One klax at a time works on a data directory: another one refuses to start.
 
 ### Troubleshooting

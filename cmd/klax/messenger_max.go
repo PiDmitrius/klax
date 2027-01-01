@@ -16,22 +16,20 @@ import (
 
 func (d *daemon) openMAX(token string) channel {
 	bot := max.New(token)
-	var account string
 	return channel{
 		Transport: bot,
 		format:    "html",
-		hello: func() error {
+		hello: func() (string, error) {
 			me, err := bot.GetMe()
 			if err != nil {
-				return err
+				return "", err
 			}
-			account = fmt.Sprintf("mx:%d", me.UserID)
-			bot.Position = cmp.Or(bot.Position, d.state.Position(account))
 			log.Printf("[OK] MAX bot: [%d] %s (@%s)", me.UserID, me.Name, me.Username)
-			return nil
+			return fmt.Sprintf("mx:%d", me.UserID), nil
 		},
-		run: func(ctx context.Context) {
-			receive(ctx, d, "mx", 0, func(hold time.Duration) ([]max.Update, error) {
+		run: func(ctx context.Context, account string) {
+			bot.Position = cmp.Or(bot.Position, d.state.Position(account))
+			receive(ctx, d, account, 0, func(hold time.Duration) ([]max.Update, error) {
 				d.keepPosition(account, bot.Position)
 				return bot.GetUpdates(hold)
 			}, func(u max.Update) (posting, bool) { return readMAX(bot, u) })

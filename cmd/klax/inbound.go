@@ -20,6 +20,7 @@ type posting struct {
 	text   string
 	files  []postedFile
 	origin inbound.Origin
+	nonce  string // the same when the message is delivered again, "" when it cannot be recognized
 }
 
 // postedFile is an attachment the messenger still holds. kind names it in the log and label to the
@@ -36,41 +37,51 @@ func fileLabel(kind, name string) string {
 	return fmt.Sprintf("%s %q", kind, name)
 }
 
-// receive feeds a messenger's updates to the daemon until ctx is cancelled; read turns one into a
-// posting, or refuses what is not a message. updates waits for new ones up to hold and confirms those
-// it returned before. pause follows an empty answer of a platform that does not hold the request open.
+// receive feeds the updates of a messenger's bot to the daemon until ctx is cancelled; read turns one into
+// a posting, or refuses what is not a message. updates waits for new ones up to hold and confirms those it
+// returned before. pause follows an empty answer of a platform that does not hold the request open.
 //
-// What came while klax was away is confirmed as a whole before it is handled: a message that brings klax
-// down is repeated after the restart once, not for ever.
-func receive[U any](ctx context.Context, d *daemon, name string, pause time.Duration, updates func(hold time.Duration) ([]U, error), read func(U) (posting, bool)) {
-	var missed []U
-	var hold time.Duration
-	attempt := 0
-	for d.waitOutboundReady(ctx, name) && ctx.Err() == nil {
-		batch, err := updates(hold)
-		if err != nil {
-			wait := retryWait(err, timing.RetryDelay(attempt))
-			attempt++
-			log.Printf("%s: getUpdates error: %v (retry in %v)", name, err, wait)
-			if !sleepCtx(ctx, wait) {
-				return
+// An update is handled and then confirmed by the next request. What came while klax was away is confirmed
+// first, page by page: a message that brings klax down comes again once, not for ever.
+func receive[U any](ctx context.Context, d *daemon, account string, pause time.Duration, updates func(hold time.Duration) ([]U, error), read func(U) (posting, bool)) {
+	name := transportPrefix(account)
+	ask := func(hold time.Duration) []U {
+		for attempt := 0; d.waitOutboundReady(ctx, name) && ctx.Err() == nil && (hold > 0 || !d.isDraining()); attempt++ {
+			batch, err := updates(hold)
+			if err == nil {
+				return batch
 			}
-			continue
+			wait := retryWait(err, timing.RetryDelay(attempt))
+			log.Printf("%s: getUpdates error: %v (retry in %v)", name, err, wait)
+			sleepCtx(ctx, wait)
 		}
-		attempt = 0
-		if hold == 0 {
-			if missed = append(missed, batch...); len(batch) > 0 {
+		return nil
+	}
+	handle := func(batch []U) {
+		for _, u := range batch {
+			p, ok := read(u)
+			if !ok {
 				continue
 			}
-			batch, missed, hold = missed, nil, timing.PollHold
-		}
-		for _, u := range batch {
-			if p, ok := read(u); ok {
-				d.handlePosting(p)
+			// A message that klax has not confirmed in time comes again. VK numbers every one of a group chat 0.
+			if id := p.origin.Message.ID; id != "" && id != "0" {
+				p.nonce = account + " " + p.chatID + " " + id
 			}
+			d.handlePosting(p)
 		}
-		if len(batch) == 0 && pause > 0 && !sleepCtx(ctx, pause) {
-			return
+	}
+	for missed := ask(0); len(missed) > 0; {
+		d.confirmed.RLock()
+		next := ask(0)
+		handle(missed)
+		d.confirmed.RUnlock()
+		missed = next
+	}
+	for ctx.Err() == nil {
+		batch := ask(timing.PollHold)
+		handle(batch)
+		if len(batch) == 0 && pause > 0 {
+			sleepCtx(ctx, pause)
 		}
 	}
 }
@@ -88,15 +99,10 @@ func (d *daemon) handlePosting(p posting) {
 		return
 	}
 	msgID := p.origin.Message.ID
-	// A message klax has not confirmed in time comes again. VK numbers every message of a group chat 0.
-	var nonce string
-	if msgID != "" && msgID != "0" {
-		nonce = p.chatID + ":" + msgID
-	}
 	allowed := slices.ContainsFunc(d.cfg.AllowedChats(), func(chat string) bool { return strings.EqualFold(chat, p.sender) })
 	if !d.isGroupChat(p.chatID) {
 		if allowed {
-			d.handleInbound(Inbound{ChatID: p.chatID, MsgID: msgID, Text: p.text, Attachments: d.fetchFiles(p), Origin: p.origin, Nonce: nonce})
+			d.handleInbound(Inbound{ChatID: p.chatID, MsgID: msgID, Text: p.text, Attachments: d.fetchFiles(p), Origin: p.origin, Nonce: p.nonce})
 		}
 		return
 	}
@@ -120,7 +126,7 @@ func (d *daemon) handlePosting(p posting) {
 		return
 	}
 	d.ensureSession(p.chatID, d.sessionKey(p.chatID))
-	d.enqueueToSessionOrigin(p.chatID, msgID, prompt, p.text, attachments, "", nonce, p.origin, nil)
+	d.enqueueToSessionOrigin(p.chatID, msgID, prompt, p.text, attachments, "", p.nonce, p.origin, nil)
 }
 
 // fetchFiles downloads the files of a posting and tells its sender which of them could not be.

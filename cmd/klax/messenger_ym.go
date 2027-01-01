@@ -18,17 +18,17 @@ func (d *daemon) openYM(token string) channel {
 	bot := ym.New(token)
 	return channel{
 		Transport: bot,
-		hello: func() error {
+		hello: func() (string, error) {
 			me, err := bot.GetMe()
 			if err != nil {
-				return err
+				return "", err
 			}
 			registerSelfMentionTrigger(me.Login)
 			log.Printf("[OK] Yandex Messenger bot: [%s] %s", me.ID, me.Login)
-			return nil
+			return "ym:" + me.ID, nil
 		},
-		run: func(ctx context.Context) {
-			receive(ctx, d, "ym", timing.ShortPollPause, bot.GetUpdates, func(u ym.Update) (posting, bool) { return d.readYM(bot, u) })
+		run: func(ctx context.Context, account string) {
+			receive(ctx, d, account, timing.ShortPollPause, bot.GetUpdates, func(u ym.Update) (posting, bool) { return d.readYM(bot, u) })
 		},
 	}
 }

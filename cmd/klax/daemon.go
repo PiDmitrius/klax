@@ -66,7 +66,9 @@ type daemon struct {
 	runnersMu    sync.Mutex
 	mu           sync.Mutex
 	draining     bool           // stop accepting new tasks, wait for current to finish
+	stopping     bool           // draining on a signal: the time for it is limited, so the queue waits for the next start
 	drainWg      sync.WaitGroup // tracks active sessionRunners and catalog refreshes for drain
+	confirmed    sync.RWMutex   // read-locked while messages confirmed to a messenger are not stored yet
 	sendPause    map[string]time.Time
 	sendFails    map[string]int
 	chatEvents   map[string]uint64
@@ -443,9 +445,10 @@ func startupNotice(marker *restartMarker) (kind, text string) {
 }
 
 // startDrain puts the daemon into draining mode.
-// Waits for the current task AND queued tasks to finish before shutting down.
+// Waits for the current task AND, unless it is stopping, queued tasks to finish before shutting down.
 func (d *daemon) startDrain(reason string) {
 	d.mu.Lock()
+	d.stopping = d.stopping || reason == "signal"
 	if d.draining {
 		d.mu.Unlock()
 		return
@@ -542,6 +545,7 @@ func (d *daemon) keepPosition(account, position string) {
 }
 
 func (d *daemon) shutdown() {
+	d.confirmed.Lock()
 	log.Println("shutting down")
 	os.Exit(0)
 }
@@ -550,6 +554,12 @@ func (d *daemon) isDraining() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.draining
+}
+
+func (d *daemon) isStopping() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopping
 }
 
 func (d *daemon) bumpChatActivity(chatID string) uint64 {

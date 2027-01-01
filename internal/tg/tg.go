@@ -203,7 +203,7 @@ func (b *Bot) GetUpdates(hold time.Duration) ([]Update, error) {
 	if err != nil {
 		return nil, err
 	}
-	var updates []Update
+	var updates transport.Updates[Update]
 	if err := json.Unmarshal(raw, &updates); err != nil {
 		return nil, err
 	}

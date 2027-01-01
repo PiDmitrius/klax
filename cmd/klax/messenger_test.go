@@ -182,38 +182,48 @@ func TestTelegramFileNames(t *testing.T) {
 	}
 }
 
-// A platform that fails is asked again later and later, one that answers at once with nothing after
-// a pause; every update is read once. What came while klax was away is read when the platform has
-// nothing more of it to confirm.
+// A platform that fails is asked again later and later, one that answers at once with nothing after a
+// pause. Every update is read once: one that came while klax was away after the request that confirms it,
+// and klax does not end in between.
 func TestReceivePacesItself(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newTestDeliveryDaemon(&fakeTransport{})
+		canEnd := func() bool {
+			free := d.confirmed.TryLock()
+			if free {
+				d.confirmed.Unlock()
+			}
+			return free
+		}
 		ctx, cancel := context.WithCancel(t.Context())
+		down := errors.New("down")
 		answers := []struct {
-			hold  time.Duration // asked for
-			read  string        // by the request
-			batch []string
-			err   error
-			pause time.Duration // before the next request
+			hold   time.Duration // asked for
+			read   string        // by the request
+			canEnd bool          // klax, while it is asked
+			batch  []string
+			err    error
+			pause  time.Duration // before the next request
 		}{
-			{err: errors.New("down"), pause: timing.RetryDelay(0)},
-			{err: errors.New("down"), pause: timing.RetryDelay(1)},
-			{batch: []string{"a", "b"}},
+			{canEnd: true, err: down, pause: timing.RetryDelay(0)},
+			{canEnd: true, err: down, pause: timing.RetryDelay(1)},
+			{canEnd: true, batch: []string{"a", "b"}},
+			{err: down, pause: timing.RetryDelay(0)},
 			{batch: []string{"c"}},
-			{},
-			{hold: timing.PollHold, read: "abc", pause: time.Second},
-			{hold: timing.PollHold, read: "abc", err: errors.New("down"), pause: timing.RetryDelay(0)},
-			{hold: timing.PollHold, read: "abc", batch: []string{"d"}},
+			{read: "ab"},
+			{hold: timing.PollHold, read: "abc", canEnd: true, pause: time.Second},
+			{hold: timing.PollHold, read: "abc", canEnd: true, err: down, pause: timing.RetryDelay(0)},
+			{hold: timing.PollHold, read: "abc", canEnd: true, batch: []string{"d"}},
 		}
 		var read string
 		last, want := time.Now(), time.Duration(0)
-		receive(ctx, d, "tg", time.Second, func(hold time.Duration) ([]string, error) {
+		receive(ctx, d, "tg:7", time.Second, func(hold time.Duration) ([]string, error) {
 			if got := time.Since(last); got != want {
 				t.Errorf("asked again after %v, want %v (%d answers left)", got, want, len(answers))
 			}
 			a := answers[0]
-			if hold != a.hold || read != a.read {
-				t.Errorf("asked to hold %v with %q read, want %v and %q (%d answers left)", hold, read, a.hold, a.read, len(answers))
+			if hold != a.hold || read != a.read || canEnd() != a.canEnd {
+				t.Errorf("asked to hold %v with %q read and klax free to end: %v; want %v, %q, %v (%d answers left)", hold, read, canEnd(), a.hold, a.read, a.canEnd, len(answers))
 			}
 			if answers = answers[1:]; len(answers) == 0 {
 				cancel()
@@ -221,6 +231,9 @@ func TestReceivePacesItself(t *testing.T) {
 			last, want = time.Now(), a.pause
 			return a.batch, a.err
 		}, func(u string) (posting, bool) {
+			if missed := u < "d"; canEnd() == missed {
+				t.Errorf("klax is free to end while it reads %q: %v", u, !missed)
+			}
 			read += u
 			return posting{}, false
 		})
@@ -230,7 +243,30 @@ func TestReceivePacesItself(t *testing.T) {
 	})
 }
 
-// A messenger that has not heard klax confirm a message delivers it again.
+// While klax is ending, messages are left to the messenger until they are stored.
+func TestReceiveConfirmsNothingUnstoredWhileEnding(t *testing.T) {
+	d := newTestDeliveryDaemon(&fakeTransport{})
+	ctx, cancel := context.WithCancel(t.Context())
+	var got []string
+	receive(ctx, d, "tg:7", 0, func(hold time.Duration) ([]string, error) {
+		got = append(got, fmt.Sprint("ask ", hold > 0))
+		if d.draining {
+			cancel()
+			return nil, nil
+		}
+		d.draining = true
+		return []string{"a"}, nil
+	}, func(u string) (posting, bool) {
+		got = append(got, "read "+u)
+		return posting{}, false
+	})
+	if want := []string{"ask false", "read a", "ask true"}; !slices.Equal(got, want) {
+		t.Fatalf("%q, want %q", got, want)
+	}
+}
+
+// A messenger that has not heard klax confirm a message delivers it again. The same number from another
+// bot is another message.
 func TestRepeatedMessageIsTakenOnce(t *testing.T) {
 	t.Setenv("KLAX_DATA_DIR", t.TempDir())
 	d := newTestDeliveryDaemon(&fakeTransport{})
@@ -242,14 +278,22 @@ func TestRepeatedMessageIsTakenOnce(t *testing.T) {
 	if d.store, err = session.LoadStore(); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range []struct{ chatID, id, text string }{
-		{"tg:1", "7", "a"}, {"tg:1", "7", "a"}, {"tg:1", "8", "a"},
-		{"tg:-3", "7", "кл, a"}, {"tg:-3", "7", "кл, a"}, {"tg:-3", "8", "кл, a"},
-		{"vk:5", "7", "b"}, {"vk:5", "0", "b"}, {"vk:5", "0", "b"}, // VK does not number every message
-	} {
-		d.handlePosting(posting{chatID: m.chatID, sender: m.chatID, text: m.text, origin: inbound.Origin{Message: inbound.Message{ID: m.id}}})
+	type message struct{ chatID, id string }
+	deliver := func(account string, messages ...message) {
+		ctx, cancel := context.WithCancel(t.Context())
+		receive(ctx, d, account, 0, func(time.Duration) ([]message, error) {
+			cancel()
+			return messages, nil
+		}, func(m message) (posting, bool) {
+			return posting{chatID: m.chatID, sender: m.chatID, text: "кл, a", origin: inbound.Origin{Message: inbound.Message{ID: m.id}}}, true
+		})
 	}
-	for chatID, want := range map[string]int{"tg:1": 2, "tg:-3": 2, "vk:5": 3} {
+	for range 2 {
+		deliver("tg:7", message{"tg:1", "7"}, message{"tg:1", "8"}, message{"tg:-3", "7"}, message{"tg:-3", "8"})
+	}
+	deliver("tg:8", message{"tg:1", "7"})
+	deliver("vk:7", message{"vk:5", "7"}, message{"vk:5", "0"}, message{"vk:5", "0"}) // VK does not number every message
+	for chatID, want := range map[string]int{"tg:1": 3, "tg:-3": 2, "vk:5": 3} {
 		turns, err := d.sessionStore(chatID, d.store.Active(chatID).KlaxID).InboundLog()
 		if err != nil || len(turns) != want {
 			t.Errorf("%s: %d messages taken, want %d (%v)", chatID, len(turns), want, err)
@@ -285,10 +329,11 @@ func TestReceivingGoesOnFromItsPosition(t *testing.T) {
 			body := fmt.Sprintf(`{"response":{"groups":[{"id":%d}],"server":"https://lp.test/","key":"k","ts":"%d"},"ts":"%[2]d"}`, group, last)
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
-		if err := c.hello(); err != nil {
+		account, err := c.hello()
+		if err != nil {
 			t.Fatal(err)
 		}
-		c.run(ctx)
+		c.run(ctx, account)
 		return strings.Join(from, " ")
 	}
 	c := klax()

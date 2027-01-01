@@ -14,21 +14,19 @@ import (
 
 func (d *daemon) openVK(token string) channel {
 	bot := vk.New(token)
-	var account string
 	return channel{
 		Transport: bot,
-		hello: func() error {
+		hello: func() (string, error) {
 			group, err := bot.GetMe()
 			if err != nil {
-				return err
+				return "", err
 			}
-			account = fmt.Sprintf("vk:%d", group.ID)
-			bot.Position = cmp.Or(bot.Position, d.state.Position(account))
 			log.Printf("[OK] VK group: [%d] %s", group.ID, group.Name)
-			return nil
+			return fmt.Sprintf("vk:%d", group.ID), nil
 		},
-		run: func(ctx context.Context) {
-			receive(ctx, d, "vk", 0, func(hold time.Duration) ([]vk.Update, error) {
+		run: func(ctx context.Context, account string) {
+			bot.Position = cmp.Or(bot.Position, d.state.Position(account))
+			receive(ctx, d, account, 0, func(hold time.Duration) ([]vk.Update, error) {
 				d.keepPosition(account, bot.Position)
 				return bot.GetUpdates(hold)
 			}, readVK)

@@ -363,7 +363,7 @@ func (d *daemon) processSessionQueue(sr *sessionRunner) {
 	for {
 		sr.acceptMu.Lock()
 		sr.mu.Lock()
-		if len(sr.queue) == 0 {
+		if len(sr.queue) == 0 || d.isStopping() {
 			sr.mu.Unlock()
 			sr.acceptMu.Unlock()
 			return

@@ -20,7 +20,10 @@ import (
 func messengerWith(hello func() error) (d *daemon, begun, going *atomic.Int32) {
 	begun, going = new(atomic.Int32), new(atomic.Int32)
 	d = &daemon{disabled: map[string]bool{}, conns: map[string]*connection{}}
-	d.channels = map[string]channel{"tg": {hello: hello, run: func(ctx context.Context) {
+	d.channels = map[string]channel{"tg": {hello: func() (string, error) { return "tg:7", hello() }, run: func(ctx context.Context, account string) {
+		if account != "tg:7" {
+			return
+		}
 		begun.Add(1)
 		going.Add(1)
 		<-ctx.Done()

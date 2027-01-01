@@ -84,7 +84,7 @@ func TestTelegramRichMessageIsAccepted(t *testing.T) {
 			klaxID := d.store.SessionsFor("tg:1")[0].KlaxID
 			sr := d.getRunner("tg:1", klaxID)
 			sr.processing = true
-			d.channels["tg"].run(ctx)
+			d.channels["tg"].run(ctx, "tg:7")
 			log, err := sr.store.InboundLog()
 			if err != nil || len(log) != 1 {
 				t.Fatalf("inbound log: %+v, %v", log, err)

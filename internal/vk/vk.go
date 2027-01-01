@@ -166,9 +166,9 @@ func (b *Bot) GetUpdates(hold time.Duration) ([]Update, error) {
 	body, _ := io.ReadAll(resp.Body)
 
 	var lpResp struct {
-		Ts      json.Number `json:"ts"`
-		Updates []Update    `json:"updates"`
-		Failed  int         `json:"failed"`
+		Ts      json.Number               `json:"ts"`
+		Updates transport.Updates[Update] `json:"updates"`
+		Failed  int                       `json:"failed"`
 	}
 	if err := json.Unmarshal(body, &lpResp); err != nil {
 		return nil, err

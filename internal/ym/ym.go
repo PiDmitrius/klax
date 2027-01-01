@@ -214,7 +214,7 @@ func (b *Bot) GetMe() (*SelfInfo, error) {
 }
 
 type updatesResp struct {
-	Updates []Update `json:"updates"`
+	Updates transport.Updates[Update] `json:"updates"`
 }
 
 // nextOffset returns max(update_id)+1 over the page, per the documented

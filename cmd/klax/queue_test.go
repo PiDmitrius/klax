@@ -544,3 +544,14 @@ func TestCancelQueuedDropsOnlyThatMessage(t *testing.T) {
 		t.Fatal("already cancelled message cancelled again")
 	}
 }
+
+// A stop on a signal gives klax a limited time: what is queued is not begun, the next start runs it.
+func TestStopLeavesTheQueueToTheNextStart(t *testing.T) {
+	d := newTestDaemon(t)
+	sr := &sessionRunner{queue: []queuedMsg{{chatID: "tg:1", sessKey: "tg:1", klaxID: "none", text: "a"}}}
+	d.draining, d.stopping = true, true
+	d.processSessionQueue(sr)
+	if len(sr.queue) != 1 || sr.processing {
+		t.Fatalf("%d messages are left, processing %v; want the one untouched", len(sr.queue), sr.processing)
+	}
+}
